@@ -2991,8 +2991,11 @@ class RemoteGatewayService {
         final icon = r.selected ? '🟢 [当前选中]' : '⚪';
         buffer.writeln('[${i + 1}] $icon ${r.name} (${r.id})');
         if (!r.selected) {
+          final selector = r.id.toLowerCase().startsWith('estk:')
+              ? r.id
+              : '${i + 1}';
           rows.add([
-            _TelegramButton('🔀 切换至 [${i + 1}] ${r.name}', 'reader:${i + 1}'),
+            _TelegramButton('🔀 切换至 [${i + 1}] ${r.name}', 'reader:$selector'),
           ]);
         }
       }

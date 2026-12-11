@@ -1,0 +1,484 @@
+import 'dart:typed_data';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:logging/logging.dart';
+import 'package:nlpa2/adapter/euicc_adapter.dart';
+import 'package:nlpa2/models/asn1/rsp_definitions.g.dart';
+import 'package:nlpa2/services/remote_gateway_service.dart';
+import 'package:nlpa2/services/remote_profile_controller.dart';
+import 'package:nlpa2/services/sms_relay_service.dart';
+import 'package:nlpa2/settings/app_settings.dart';
+import 'package:nlpa2/utils/hex_utils.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+const _estkAtr = '3B9F96801FC78031E073FE211B6573746B6D6520900075';
+const _nonEstkAtr = '3B9F96801FC78031E073FE211B66746B6D6500900000';
+const _estkAidSe0 = 'A06573746B6D65FFFF4953442D522030';
+const _estkAidSe1 = 'A06573746B6D65FFFF4953442D522031';
+const _standardIsdrAid = 'A0000005591010FFFFFFFF8900000100';
+
+const _eidSe0 = '89049032000001000000000000000001';
+const _eidSe1 = '89049032000001000000000000000002';
+const _eidSim1 = '89049032000001000000000000000099';
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  group('Telegram ESTKme MAX dual-chip (SE0 <-> SE1) switching', () {
+    const chatId = '10000001';
+
+    setUp(() async {
+      SharedPreferences.setMockInitialValues({});
+      await AppSettings().init();
+    });
+
+    test(
+      'cold-start /readers detects ESTK MAX and inline buttons switch SE0 <-> SE1',
+      () async {
+        final adapter = _FakeDualSlotEstkAdapter(
+          slots: {
+            'omapi:SIM1': _FakeSlotCard.estkMax(),
+          },
+        );
+        final controller = LpaRemoteProfileControl(adapter: adapter);
+        final service = RemoteGatewayService(
+          smsRelay: const _NoopSmsRelay(),
+          profiles: controller,
+        );
+        await service.start();
+        addTearDown(service.stop);
+
+        // 1. Send /readers as the very first Telegram command (before /list).
+        final readersPayload = await service.handleTelegramUpdateForTesting({
+          'update_id': 1,
+          'message': {
+            'chat': {'id': 10000001, 'type': 'private'},
+            'from': {'id': 10000001, 'is_bot': false},
+            'text': '/readers',
+          },
+        }, chatId);
+
+        expect(readersPayload, isNotNull);
+        final readersText = '${readersPayload!['text']}';
+        expect(readersText, contains('ESTK Max SE0 (主芯片)'));
+        expect(readersText, contains('ESTK Max SE1 (副芯片)'));
+
+        final markup =
+            readersPayload['reply_markup'] as Map<String, Object?>;
+        final keyboard = markup['inline_keyboard'] as List;
+        final callbacks = keyboard
+            .expand((row) => row as List)
+            .map((btn) => '${(btn as Map)['callback_data']}')
+            .toList();
+        expect(callbacks, contains('reader:estk:SE1'));
+
+        // 2. Click the generated Telegram inline button to switch to SE1.
+        final switchSe1Payload = await service.handleTelegramUpdateForTesting({
+          'update_id': 2,
+          'callback_query': {
+            'id': 'cb_se1',
+            'from': {'id': 10000001, 'is_bot': false},
+            'message': {
+              'chat': {'id': 10000001, 'type': 'private'},
+            },
+            'data': 'reader:estk:SE1',
+          },
+        }, chatId);
+
+        expect(switchSe1Payload, isNotNull);
+        final se1ListText = '${switchSe1Payload!['text']}';
+        expect(se1ListText, contains('已切换当前活动读卡器为：【ESTK Max SE1 (副芯片)】'));
+        expect(se1ListText, contains('SE1 Secondary HK'));
+        expect(se1ListText, isNot(contains('SE0 Primary UK')));
+        expect(se1ListText, contains(_eidSe1));
+
+        // 3. Re-check /readers: SE1 must be marked active and SE0 button offered.
+        final readersAfterSe1 = await service.handleTelegramUpdateForTesting({
+          'update_id': 3,
+          'message': {
+            'chat': {'id': 10000001, 'type': 'private'},
+            'from': {'id': 10000001, 'is_bot': false},
+            'text': '/readers',
+          },
+        }, chatId);
+        final afterSe1Text = '${readersAfterSe1!['text']}';
+        expect(
+          afterSe1Text,
+          contains('🟢 [当前选中] ESTK Max SE1 (副芯片)'),
+        );
+
+        // 4. Switch back to SE0 via numeric index (`/reader 2`, matching [2] estk:SE0).
+        final switchSe0Payload = await service.handleTelegramUpdateForTesting({
+          'update_id': 4,
+          'message': {
+            'chat': {'id': 10000001, 'type': 'private'},
+            'from': {'id': 10000001, 'is_bot': false},
+            'text': '/reader 2',
+          },
+        }, chatId);
+        final se0ListText = '${switchSe0Payload!['text']}';
+        expect(se0ListText, contains('已切换当前活动读卡器为：【ESTK Max SE0 (主芯片)】'));
+        expect(se0ListText, contains('SE0 Primary UK'));
+        expect(se0ListText, contains(_eidSe0));
+      },
+    );
+
+    test(
+      'dual-SIM phone (SIM1 standard + SIM2 ESTK MAX) switches physical slots and chips cleanly',
+      () async {
+        final adapter = _FakeDualSlotEstkAdapter(
+          slots: {
+            'omapi:SIM1': _FakeSlotCard.standardSim1(),
+            'omapi:SIM2': _FakeSlotCard.estkMax(),
+          },
+        );
+        await AppSettings().setLastSelectedReader('omapi:SIM1');
+
+        final controller = LpaRemoteProfileControl(adapter: adapter);
+        final service = RemoteGatewayService(
+          smsRelay: const _NoopSmsRelay(),
+          profiles: controller,
+        );
+        await service.start();
+        addTearDown(service.stop);
+
+        // On SIM1 (non-ESTK), /readers should NOT show ESTK SE0/SE1.
+        final sim1Readers = await service.handleTelegramUpdateForTesting({
+          'update_id': 10,
+          'message': {
+            'chat': {'id': 10000001, 'type': 'private'},
+            'from': {'id': 10000001, 'is_bot': false},
+            'text': '/readers',
+          },
+        }, chatId);
+        expect('${sim1Readers!['text']}', isNot(contains('ESTK Max')));
+
+        // Switch to SIM2 via button `reader:2`.
+        await service.handleTelegramUpdateForTesting({
+          'update_id': 11,
+          'callback_query': {
+            'id': 'cb_sim2',
+            'from': {'id': 10000001, 'is_bot': false},
+            'message': {
+              'chat': {'id': 10000001, 'type': 'private'},
+            },
+            'data': 'reader:2',
+          },
+        }, chatId);
+
+        // Now /readers on SIM2 must detect ESTK MAX and offer SE1 button.
+        final sim2Readers = await service.handleTelegramUpdateForTesting({
+          'update_id': 12,
+          'message': {
+            'chat': {'id': 10000001, 'type': 'private'},
+            'from': {'id': 10000001, 'is_bot': false},
+            'text': '/readers',
+          },
+        }, chatId);
+        expect('${sim2Readers!['text']}', contains('ESTK Max SE0 (主芯片)'));
+        expect('${sim2Readers['text']}', contains('ESTK Max SE1 (副芯片)'));
+
+        // Switch to SE1 via button `reader:estk:SE1` and verify SE1 profiles load.
+        final se1Reply = await service.handleTelegramUpdateForTesting({
+          'update_id': 13,
+          'callback_query': {
+            'id': 'cb_sim2_se1',
+            'from': {'id': 10000001, 'is_bot': false},
+            'message': {
+              'chat': {'id': 10000001, 'type': 'private'},
+            },
+            'data': 'reader:estk:SE1',
+          },
+        }, chatId);
+        expect('${se1Reply!['text']}', contains('SE1 Secondary HK'));
+        expect('${se1Reply['text']}', contains(_eidSe1));
+      },
+    );
+
+    test(
+      'syncs App UI preferred ESTK chip with Telegram /readers and /list',
+      () async {
+        final adapter = _FakeDualSlotEstkAdapter(
+          slots: {
+            'omapi:SIM1': _FakeSlotCard.estkMax(),
+          },
+        );
+        // Simulate App UI having switched this ESTK MAX card to SE1.
+        await AppSettings().setPreferredEstkAid(
+          'omapi:SIM1',
+          _estkAtr,
+          _estkAidSe1,
+        );
+
+        final controller = LpaRemoteProfileControl(adapter: adapter);
+        final service = RemoteGatewayService(
+          smsRelay: const _NoopSmsRelay(),
+          profiles: controller,
+        );
+        await service.start();
+        addTearDown(service.stop);
+
+        // /readers reflects SE1 saved by App UI.
+        final readersReply = await service.handleTelegramUpdateForTesting({
+          'update_id': 20,
+          'message': {
+            'chat': {'id': 10000001, 'type': 'private'},
+            'from': {'id': 10000001, 'is_bot': false},
+            'text': '/readers',
+          },
+        }, chatId);
+        expect(
+          '${readersReply!['text']}',
+          contains('🟢 [当前选中] ESTK Max SE1 (副芯片)'),
+        );
+
+        // /list reads SE1 profiles directly.
+        final listReply = await service.handleTelegramUpdateForTesting({
+          'update_id': 21,
+          'message': {
+            'chat': {'id': 10000001, 'type': 'private'},
+            'from': {'id': 10000001, 'is_bot': false},
+            'text': '/list',
+          },
+        }, chatId);
+        expect('${listReply!['text']}', contains('SE1 Secondary HK'));
+
+        // Clicking SE0 button in Telegram switches back to SE0 and updates AppSettings.
+        final se0Reply = await service.handleTelegramUpdateForTesting({
+          'update_id': 22,
+          'callback_query': {
+            'id': 'cb_sync_se0',
+            'from': {'id': 10000001, 'is_bot': false},
+            'message': {
+              'chat': {'id': 10000001, 'type': 'private'},
+            },
+            'data': 'reader:estk:SE0',
+          },
+        }, chatId);
+        expect('${se0Reply!['text']}', contains('SE0 Primary UK'));
+        expect('${se0Reply['text']}', contains(_eidSe0));
+        expect(
+          AppSettings().getPreferredEstkAid('omapi:SIM1', _estkAtr),
+          equals(_estkAidSe0),
+        );
+      },
+    );
+  });
+}
+
+class _NoopSmsRelay extends SmsRelayService {
+  const _NoopSmsRelay() : super();
+
+  @override
+  Future<RemoteGatewayConfiguration> loadGatewayConfiguration() async {
+    return const RemoteGatewayConfiguration(
+      enabled: true,
+      apiToken: 'abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG',
+      telegramToken: null,
+      telegramChatId: null,
+      canScheduleExactAlarms: false,
+    );
+  }
+
+  @override
+  Future<void> stopGateway() async {}
+
+  @override
+  Future<void> scheduleGatewayRevert(DateTime deadline) async {}
+
+  @override
+  Future<void> cancelGatewayRevert() async {}
+
+  @override
+  Future<int> retryFailedHistory({String? id}) async => 0;
+
+  @override
+  Future<DeviceHealthStatus> getDeviceHealth() async =>
+      const DeviceHealthStatus(
+        batteryPercent: 95,
+        charging: true,
+        powerSource: 'AC',
+        temperatureCelsius: 30.0,
+        networkType: 'Wi-Fi',
+      );
+}
+
+class _FakeChipData {
+  const _FakeChipData({
+    required this.eidHex,
+    required this.iccidBcdHex,
+    required this.nickname,
+  });
+
+  final String eidHex;
+  final String iccidBcdHex;
+  final String nickname;
+}
+
+class _FakeSlotCard {
+  const _FakeSlotCard({
+    required this.atr,
+    required this.chipsByAid,
+  });
+
+  factory _FakeSlotCard.estkMax({bool exposeAtr = true}) {
+    const se0 = _FakeChipData(
+      eidHex: _eidSe0,
+      iccidBcdHex: '98100000000000000010',
+      nickname: 'SE0 Primary UK',
+    );
+    const se1 = _FakeChipData(
+      eidHex: _eidSe1,
+      iccidBcdHex: '98100000000000000020',
+      nickname: 'SE1 Secondary HK',
+    );
+    return _FakeSlotCard(
+      atr: exposeAtr ? _estkAtr : null,
+      chipsByAid: {
+        _estkAidSe0: se0,
+        _estkAidSe1: se1,
+        _standardIsdrAid: se0,
+      },
+    );
+  }
+
+  factory _FakeSlotCard.standardSim1() {
+    return const _FakeSlotCard(
+      atr: _nonEstkAtr,
+      chipsByAid: {
+        _standardIsdrAid: _FakeChipData(
+          eidHex: _eidSim1,
+          iccidBcdHex: '98100000000000000099',
+          nickname: 'SIM1 Regular Card',
+        ),
+      },
+    );
+  }
+
+  final String? atr;
+  final Map<String, _FakeChipData> chipsByAid;
+}
+
+class _FakeDualSlotEstkAdapter extends BaseAdapter {
+  _FakeDualSlotEstkAdapter({required this.slots})
+    : super(Logger('FakeDualSlotEstkAdapter'));
+
+  final Map<String, _FakeSlotCard> slots;
+  String? _lastAtr;
+
+  @override
+  Stream<EuiccPortState> get stateStream => const Stream.empty();
+
+  @override
+  bool get requiresRefresh => true;
+
+  @override
+  bool get supportsRawApdu => false;
+
+  @override
+  String? get lastAtr => _lastAtr;
+
+  @override
+  Future<List<Reader>> listReaders({bool force = false}) async {
+    var index = 1;
+    return [
+      for (final id in slots.keys)
+        Reader(id: id, name: 'SIM ${index++}', source: this),
+    ];
+  }
+
+  @override
+  Future<void> connect(Reader reader) async {
+    await disconnect();
+    final card = slots[reader.id];
+    if (card == null) throw StateError('unknown_reader:${reader.id}');
+    _lastAtr = card.atr;
+    updateConnectedReader(reader);
+  }
+
+  @override
+  Future<void> disconnect() async {
+    _lastAtr = null;
+    updateConnectedReader(null);
+  }
+
+  @override
+  Future<Channel> openChannel({List<String>? aids}) async {
+    final reader = connectedReader;
+    if (reader == null) throw StateError('not_connected');
+    final card = slots[reader.id]!;
+    final candidates = aids ?? const [_standardIsdrAid];
+    for (final candidate in candidates) {
+      final upper = candidate.toUpperCase();
+      final chip = card.chipsByAid[upper];
+      if (chip != null) {
+        return _FakeEstkChannel(this, upper, chip);
+      }
+    }
+    throw StateError('no_matching_aid:$candidates');
+  }
+
+  @override
+  Future<Uint8List> sendRawApdu(Uint8List apdu) =>
+      throw UnsupportedError('sendRawApdu');
+}
+
+class _FakeEstkChannel implements Channel {
+  _FakeEstkChannel(this.adapter, this._aid, this._chip);
+
+  @override
+  final Adapter adapter;
+  final String _aid;
+  final _FakeChipData _chip;
+
+  @override
+  String? get aid => _aid;
+
+  @override
+  int get channelNumber => 1;
+
+  @override
+  Future<void> close() async {}
+
+  @override
+  Future<Uint8List> transmit(
+    int cla,
+    int ins,
+    int p1,
+    int p2, [
+    Uint8List? data,
+    int? le,
+  ]) async {
+    // SGP.22 STORE DATA (80 E2 91 00 <ASN.1 command>)
+    if (ins == 0xE2 && data != null && data.length >= 2) {
+      // BF2D: ProfileInfoListRequest
+      if (data[0] == 0xBF && data[1] == 0x2D) {
+        final payload = ProfileInfoListResponse(
+          profileInfoListOk: [
+            ProfileInfo(
+              iccid: HexUtils.hexToBytes(_chip.iccidBcdHex),
+              profileState: ProfileState.enabled,
+              profileNickname: _chip.nickname,
+              serviceProviderName: 'ESTK Carrier',
+              profileName: _chip.nickname,
+              profileClass: ProfileClass.operational,
+            ),
+          ],
+        ).encode();
+        return _withSw9000(payload);
+      }
+      // BF3E: GetEuiccDataRequest (GetEID)
+      if (data[0] == 0xBF && data[1] == 0x3E) {
+        final payload = GetEuiccDataResponse(
+          eidValue: HexUtils.hexToBytes(_chip.eidHex),
+        ).encode();
+        return _withSw9000(payload);
+      }
+    }
+    // Unsupported optional command (e.g. GetEuiccInfo2): return 6A88 cleanly.
+    return Uint8List.fromList([0x6A, 0x88]);
+  }
+
+  static Uint8List _withSw9000(Uint8List payload) =>
+      Uint8List.fromList([...payload, 0x90, 0x00]);
+}

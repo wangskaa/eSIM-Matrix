@@ -1,0 +1,145 @@
+name: Build eSIM-Matrix Multi APK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+      - 'wsk/**'
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-esim-matrix-multi-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FLUTTER_VERSION: '3.47.2'
+  GM_PSK_URL: https://key.9esim.com/psk
+  UPDATE_FEED_URL: https://raw.githubusercontent.com/hg552/eSIM-Matrix/main/update_feed.json
+
+jobs:
+  build-apk:
+    name: Build & 3-Cert Sign eSIM-Matrix APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: '17'
+          cache: gradle
+
+      - name: Set up Rust toolchain for Android arm64
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Set up Flutter ${{ env.FLUTTER_VERSION }}
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Install Android SDK 36, Build-Tools 36.0.0 & NDK
+        run: |
+          set -euo pipefail
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358'
+
+      - name: Install Dart dependencies & run tests
+        run: |
+          flutter pub get
+          dart analyze
+          flutter test test/services/estk_max_telegram_switch_test.dart test/services/remote_gateway_service_test.dart
+
+      - name: Fetch public community ARA-M keystores (9eSIM & SakuraSIM)
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://raw.githubusercontent.com/9esim/9eSIMCommunityKey/main/9eSIMCommunityKey.jks" \
+            -o android/app/9eSIMCommunityKey.jks
+          curl -fsSL "https://raw.githubusercontent.com/alvislin/sakurasim_key/main/sakurasim.jks" \
+            -o android/app/sakurasim.jks
+
+          # Verify all 3 certificates match official v1.4.x multi-signer digests
+          keytool -list -v -keystore android/app/community.jks -storepass CommunityKey \
+            | grep -i "C4:73:50:C7:BA:68:2B:34:A3:E5:84:A0:D5:84:63:EA:42:B1:AD:73"
+          keytool -list -v -keystore android/app/9eSIMCommunityKey.jks -storepass 147258369 \
+            | grep -i "D1:C0:F4:8B:37:0E:74:D4:EA:47:70:ED:4C:3C:D7:0A:31:98:D3:1F"
+          keytool -list -v -keystore android/app/sakurasim.jks -storepass sakurasim \
+            | grep -i "65:D0:57:18:54:AF:EC:51:9A:90:F9:2D:7C:5D:8C:F8:14:8D:A3:73"
+
+      - name: Build eSIM-Matrix release APK (flavor m, arm64-v8a)
+        run: |
+          set -euo pipefail
+          flutter build apk --release --flavor m --target-platform android-arm64 --no-pub \
+            --dart-define=APP_VARIANT=multi \
+            --dart-define=APP_DISPLAY_NAME=eSIM-Matrix \
+            --dart-define=GM_PSK_URL=${{ env.GM_PSK_URL }} \
+            --dart-define=APP_UPDATE_FEED_URL=${{ env.UPDATE_FEED_URL }}
+
+          UNSIGNED="build/app/outputs/flutter-apk/app-m-release.apk"
+          test -f "$UNSIGNED"
+          unzip -Z1 "$UNSIGNED" | grep -Fx "lib/arm64-v8a/librust_lib_nlpa2.so"
+
+      - name: Sign APK with all 3 release certificates (ESTK + 9eSIM + SakuraSIM)
+        id: sign
+        run: |
+          set -euo pipefail
+          VERSION="$(awk '/^version:/ { split($2, a, "+"); print a[1]; exit }' pubspec.yaml)"
+          UNSIGNED="build/app/outputs/flutter-apk/app-m-release.apk"
+          mkdir -p dist
+          OUT="dist/eSIM-Matrix-v${VERSION}.apk"
+
+          APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          if [ ! -x "$APKSIGNER" ]; then
+            APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n1)"
+          fi
+
+          "$APKSIGNER" sign \
+            --v1-signing-enabled false --v2-signing-enabled true --v3-signing-enabled false \
+            --ks android/app/community.jks --ks-pass pass:CommunityKey --ks-key-alias communitykey --key-pass pass:CommunityKey \
+            --next-signer \
+            --ks android/app/9eSIMCommunityKey.jks --ks-pass pass:147258369 --ks-key-alias key0 --key-pass pass:147258369 \
+            --next-signer \
+            --ks android/app/sakurasim.jks --ks-pass pass:sakurasim --ks-key-alias sakurasim --key-pass pass:sakurasim \
+            --out "$OUT" "$UNSIGNED"
+
+          CERTS="$("$APKSIGNER" verify --print-certs "$OUT")"
+          echo "$CERTS"
+          echo "$CERTS" | grep -qi "c47350c7ba682b34a3e584a0d58463ea42b1ad73"
+          echo "$CERTS" | grep -qi "d1c0f48b370e74d4ea4770ed4c3cd70a3198d31f"
+          echo "$CERTS" | grep -qi "65d0571854afec519a90f92d7c5d8cf8148da373"
+
+          sha256sum "$OUT" | tee "dist/eSIM-Matrix-v${VERSION}.apk.sha256"
+          echo "apk_path=$OUT" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Upload signed APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: eSIM-Matrix-v${{ steps.sign.outputs.version }}-multi-arm64
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Attach APK to GitHub Release on tag push
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF#refs/tags/}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --title "eSIM-Matrix $TAG" --generate-notes
+          fi

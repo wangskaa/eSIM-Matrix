@@ -98,9 +98,12 @@ class ProfileManager {
   }
 
   void setWorkingAid(String readerId, String aid) {
-    // Force update. Binds to whatever current ATR is or empty if not yet connected (will be validated/discarded on connect if mismatch)
-    // Actually, if we are switching, we are likely connected.
-    _workingAidCache[readerId] = {'aid': aid, 'atr': adapter.lastAtr ?? ''};
+    // Only bind lastAtr when the adapter is currently connected to this reader;
+    // otherwise leave ATR empty until connect() populates and validates it.
+    final boundAtr = adapter.connectedReader?.id == readerId
+        ? (adapter.lastAtr ?? '')
+        : '';
+    _workingAidCache[readerId] = {'aid': aid, 'atr': boundAtr};
   }
 
   void _logAsn1Request(dynamic request) {
@@ -193,9 +196,16 @@ class ProfileManager {
       final currentAtr = adapter.lastAtr;
 
       final cachedAtr = cached?['atr'] ?? '';
-      final atrMatches = currentAtr != null
-          ? cachedAtr == currentAtr
-          : cachedAtr.isEmpty;
+      final isCachedEstkAid = (cached?['aid'] ?? '')
+          .toUpperCase()
+          .startsWith('A06573746B');
+      final isKnownNonEstkAtr =
+          currentAtr != null &&
+          currentAtr.isNotEmpty &&
+          !RegExp(r'6573746B', caseSensitive: false).hasMatch(currentAtr);
+      final atrMatches = cachedAtr.isEmpty
+          ? !(isCachedEstkAid && isKnownNonEstkAtr)
+          : (currentAtr != null ? cachedAtr == currentAtr : cachedAtr.isEmpty);
       if (cached != null && atrMatches) {
         final workingAidHex = cached['aid'];
         if (workingAidHex != null) {
