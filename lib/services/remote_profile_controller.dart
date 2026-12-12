@@ -112,6 +112,8 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
   String? _cachedWorkingAid;
   DateTime? _profilesCachedAt;
   DateTime? _resourceCachedAt;
+  final Map<String, String> _lastOpenedAidByReader = {};
+  final Map<String, bool> _estkSe1ProbeCache = {};
   @override
   String? get selectedReaderId => AppSettings().lastSelectedReader;
 
@@ -556,12 +558,27 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
 
   Future<bool> _detectEstkOnReader(Reader reader) async {
     if (reader.source is SeHalAdapter) return false;
+    if (reader.isEstkMax) return true;
+
+    String activeAidFor(Reader r) =>
+        (_lastOpenedAidByReader[r.id] ??
+                (_adapter.connectedReader?.id == r.id
+                    ? _adapter.connectedReader?.aid
+                    : null) ??
+                _manager.getWorkingAid(r.id) ??
+                '')
+            .toUpperCase();
+
+    final initialAid = activeAidFor(reader);
+    if (initialAid == _estkAidSe0 || initialAid == _estkAidSe1) {
+      return true;
+    }
+
     if (_adapter.connectedReader?.id != reader.id &&
         !ForegroundCardSession.isOpen &&
         reader.id.toLowerCase().startsWith('omapi:')) {
-      // Only do a lightweight session connect (ATR check only, no logical
-      // channel open) for local built-in OMAPI slots when no card transaction
-      // is running. Never auto-connect BLE or remote readers during /readers.
+      // Lightweight session connect for local built-in OMAPI slots when no
+      // card transaction is running. Never auto-connect BLE or remote readers.
       try {
         await _adapter.runExclusive(() async {
           await _adapter.connect(reader);
@@ -569,27 +586,58 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
       } catch (_) {}
     }
 
-    if (_adapter.connectedReader?.id == reader.id) {
-      final atr = (_adapter.lastAtr ?? '').toUpperCase();
-      if (atr.isNotEmpty) {
-        return atr.contains('6573746B6D65');
-      }
-      final activeAid =
-          (_adapter.connectedReader?.aid ??
-                  _manager.getWorkingAid(reader.id) ??
-                  '')
-              .toUpperCase();
-      if (activeAid == _estkAidSe0 || activeAid == _estkAidSe1) {
-        return true;
-      }
-      final cachedEid = _cachedReaderId == reader.id
-          ? _cachedResourceInfo?.eid
-          : null;
-      return _isEstkMaxByPluginOrSettings(cachedEid, activeAid);
+    final connected = _adapter.connectedReader?.id == reader.id;
+    final atr = connected ? (_adapter.lastAtr ?? '').toUpperCase() : '';
+    if (atr.contains('6573746B')) {
+      return true;
     }
 
-    final working = (_manager.getWorkingAid(reader.id) ?? '').toUpperCase();
-    return working == _estkAidSe0 || working == _estkAidSe1;
+    final activeAid = activeAidFor(reader);
+    if (activeAid == _estkAidSe0 || activeAid == _estkAidSe1) {
+      return true;
+    }
+
+    final candidateEid =
+        (_cachedReaderId == reader.id ? _cachedResourceInfo?.eid : null) ??
+        (connected ? _adapter.currentEid : null) ??
+        reader.eid ??
+        AppSettings().getPersistedEid(reader.id);
+    if (await _isEstkMaxByPluginOrSettings(candidateEid, activeAid)) {
+      return true;
+    }
+
+    // Some Android ROMs hide session.atr (empty) or ESTK MAX runs with a
+    // standard/masked ATR that does not contain "estk". Probe SE1 AID once per
+    // reader/ATR/EID so dual-chip ESTK MAX is still detected reliably.
+    if (!ForegroundCardSession.isOpen &&
+        reader.id.toLowerCase().startsWith('omapi:')) {
+      final probeKey = '${reader.id}|$atr|${candidateEid ?? ''}';
+      final cachedProbe = _estkSe1ProbeCache[probeKey];
+      if (cachedProbe != null) return cachedProbe;
+      var detected = false;
+      try {
+        detected = await _adapter.runExclusive(() async {
+          await _adapter.connect(reader);
+          final probe = await _adapter.openChannel(aids: const [_estkAidSe1]);
+          try {
+            return probe.aid?.toUpperCase() == _estkAidSe1;
+          } finally {
+            try {
+              await probe.close();
+            } catch (_) {}
+          }
+        });
+      } catch (_) {
+        detected = false;
+      }
+      _estkSe1ProbeCache[probeKey] = detected;
+      if (detected && candidateEid != null && candidateEid.isNotEmpty) {
+        await AppSettings().markAsEstkMax(candidateEid);
+      }
+      return detected;
+    }
+
+    return false;
   }
 
   Future<RemoteReaderEntry> _selectEstkChip(
@@ -598,16 +646,19 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
   }) async {
     final targetAid = isSe1 ? _estkAidSe1 : _estkAidSe0;
     final previousAid = _manager.getWorkingAid(current.id);
-    _manager.setWorkingAid(current.id, targetAid);
     try {
       await _adapter.runExclusive(() async {
         await _adapter.connect(current);
+        // Bind working AID AFTER connect() so it pairs with the reader's live
+        // ATR even when the card uses a standard/masked ATR without "estk".
+        _manager.setWorkingAid(current.id, targetAid);
         final channel = await _manager.openSession();
         try {
           final openedAid = channel.aid?.toUpperCase();
           if (openedAid != targetAid) {
             throw StateError('estk_chip_unavailable');
           }
+          _lastOpenedAidByReader[current.id] = targetAid;
         } finally {
           await channel.close();
         }
@@ -664,9 +715,12 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
         : readers.where((r) => r.id == selectedId).firstOrNull;
     if (selectedReader != null && await _detectEstkOnReader(selectedReader)) {
       final syncedAid = _syncEstkWorkingAidFromSettings(selectedReader.id);
-      final connectedAid = _adapter.connectedReader?.id == selectedReader.id
-          ? _adapter.connectedReader?.aid?.toUpperCase()
-          : null;
+      final connectedAid =
+          (_lastOpenedAidByReader[selectedReader.id] ??
+                  (_adapter.connectedReader?.id == selectedReader.id
+                      ? _adapter.connectedReader?.aid
+                      : null))
+              ?.toUpperCase();
       final workingAid =
           (syncedAid ??
                   ((connectedAid == _estkAidSe0 || connectedAid == _estkAidSe1)
@@ -810,6 +864,9 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
         _cachedReaderId = reader.id;
         _resourceCachedAt = DateTime.now();
         final openedAid = channel.aid?.toUpperCase();
+        if (openedAid != null && openedAid.isNotEmpty) {
+          _lastOpenedAidByReader[reader.id] = openedAid;
+        }
         final eid = _cachedResourceInfo?.eid;
         if (eid != null &&
             eid.isNotEmpty &&

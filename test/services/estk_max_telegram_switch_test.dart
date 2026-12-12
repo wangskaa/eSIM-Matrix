@@ -487,6 +487,69 @@ void main() {
         expect(revertRes['profile'], equals('SE1 Secondary HK'));
       },
     );
+
+    test(
+      'detects and switches ESTK MAX when OMAPI reports a standard/masked ATR without estk signature',
+      () async {
+        final adapter = _FakeDualSlotEstkAdapter(
+          slots: {
+            'omapi:SIM1': _FakeSlotCard.estkMax(atrOverride: _nonEstkAtr),
+          },
+        );
+        final controller = LpaRemoteProfileControl(adapter: adapter);
+        final service = RemoteGatewayService(
+          smsRelay: const _NoopSmsRelay(),
+          profiles: controller,
+        );
+        await service.start();
+        addTearDown(service.stop);
+
+        // Cold-start /readers with no prior AppSettings recognition must still
+        // detect ESTK MAX by probing SE1 AID directly.
+        final readersReply = await service.handleTelegramUpdateForTesting({
+          'update_id': 60,
+          'message': {
+            'chat': {'id': 10000001, 'type': 'private'},
+            'from': {'id': 10000001, 'is_bot': false},
+            'text': '/readers',
+          },
+        }, chatId);
+        expect('${readersReply!['text']}', contains('ESTK Max SE0 (主芯片)'));
+        expect('${readersReply['text']}', contains('ESTK Max SE1 (副芯片)'));
+
+        // Switch to SE1 even with a masked/standard ATR.
+        final se1Reply = await service.handleTelegramUpdateForTesting({
+          'update_id': 61,
+          'callback_query': {
+            'id': 'cb_masked_se1',
+            'from': {'id': 10000001, 'is_bot': false},
+            'message': {
+              'chat': {'id': 10000001, 'type': 'private'},
+            },
+            'data': 'reader:estk:SE1',
+          },
+        }, chatId);
+        expect('${se1Reply!['text']}', contains('ESTK Max SE1 (副芯片)'));
+        expect('${se1Reply['text']}', contains('SE1 Secondary HK'));
+        expect('${se1Reply['text']}', contains(_eidSe1));
+
+        // Switch back to SE0 via one-click /list button.
+        final se0Reply = await service.handleTelegramUpdateForTesting({
+          'update_id': 62,
+          'callback_query': {
+            'id': 'cb_masked_se0',
+            'from': {'id': 10000001, 'is_bot': false},
+            'message': {
+              'chat': {'id': 10000001, 'type': 'private'},
+            },
+            'data': 'reader:estk:SE0',
+          },
+        }, chatId);
+        expect('${se0Reply!['text']}', contains('ESTK Max SE0 (主芯片)'));
+        expect('${se0Reply['text']}', contains('SE0 Primary UK'));
+        expect('${se0Reply['text']}', contains(_eidSe0));
+      },
+    );
   });
 }
 
@@ -565,7 +628,7 @@ class _FakeSlotCard {
     required this.chipsByAid,
   });
 
-  factory _FakeSlotCard.estkMax({bool exposeAtr = true}) {
+  factory _FakeSlotCard.estkMax({bool exposeAtr = true, String? atrOverride}) {
     final se0 = _FakeChipData(
       eidHex: _eidSe0,
       iccidBcdHex: '98100000000000000010',
@@ -577,7 +640,7 @@ class _FakeSlotCard {
       nickname: 'SE1 Secondary HK',
     );
     return _FakeSlotCard(
-      atr: exposeAtr ? _estkAtr : null,
+      atr: atrOverride ?? (exposeAtr ? _estkAtr : null),
       chipsByAid: {
         _estkAidSe0: se0,
         _estkAidSe1: se1,
