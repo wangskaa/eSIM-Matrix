@@ -175,11 +175,12 @@ class ProfileManager {
     }
 
     final readerName = adapter.connectedReader;
-    // Prioritize the persisted AID when a saved eSTKme preference is found.(Persistent, tied to ATR)
+    // Prioritize the persisted AID when a saved eSTKme preference is found.
     if (readerName != null) {
-      final persistedAid = currentAtr.isEmpty
-          ? null
-          : AppSettings().getPreferredEstkAid(readerName.id, currentAtr)?.toUpperCase();
+      final atrKey = currentAtr.isNotEmpty ? currentAtr : '__NO_ATR__';
+      final persistedAid = AppSettings()
+          .getPreferredEstkAid(readerName.id, atrKey)
+          ?.toUpperCase();
       if (persistedAid != null) {
         final persistedBytes = HexUtils.hexToBytes(persistedAid);
         aids.removeWhere((aid) => listEquals(aid, persistedBytes));

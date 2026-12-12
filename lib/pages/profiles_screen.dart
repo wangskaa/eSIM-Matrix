@@ -1074,9 +1074,10 @@ class _ProfilesScreenState extends State<ProfilesScreen>
       }
     } else if (_adapter.connectedReader?.id == reader.id) {
       final atr = _adapter.lastAtr ?? '';
-      final persisted = atr.isEmpty
-          ? null
-          : AppSettings().getPreferredEstkAid(reader.id, atr)?.toUpperCase();
+      final atrKey = atr.isNotEmpty ? atr : '__NO_ATR__';
+      final persisted = AppSettings()
+          .getPreferredEstkAid(reader.id, atrKey)
+          ?.toUpperCase();
       if (persisted != null && persisted.isNotEmpty) {
         _pendingRemoteEstkAid = persisted;
         _manager.setWorkingAid(reader.id, persisted);
@@ -1501,8 +1502,9 @@ class _ProfilesScreenState extends State<ProfilesScreen>
 
       final activeAid = _adapter.connectedReader?.aid?.toUpperCase();
       final atr = _adapter.lastAtr;
-      if (activeAid == targetAid && atr != null && atr.isNotEmpty) {
-        await AppSettings().setPreferredEstkAid(reader.id, atr, targetAid);
+      if (activeAid == targetAid) {
+        final atrKey = (atr != null && atr.isNotEmpty) ? atr : '__NO_ATR__';
+        await AppSettings().setPreferredEstkAid(reader.id, atrKey, targetAid);
         _log.info("Persisted eSTKme slot for ${reader.id}: $targetAid");
       }
 

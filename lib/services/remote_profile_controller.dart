@@ -113,6 +113,7 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
   DateTime? _profilesCachedAt;
   DateTime? _resourceCachedAt;
   final Map<String, String> _lastOpenedAidByReader = {};
+  final Map<String, String> _lastOpenedAtrByReader = {};
   final Map<String, bool> _estkSe1ProbeCache = {};
   @override
   String? get selectedReaderId => AppSettings().lastSelectedReader;
@@ -425,9 +426,11 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
     try {
       final reader = await _selectedReader();
       _syncEstkWorkingAidFromSettings(reader.id);
+      final currentWorkingAid = _manager.getWorkingAid(reader.id)?.toUpperCase();
       final now = DateTime.now();
       if (_cachedResourceInfo != null &&
           _cachedReaderId == reader.id &&
+          _cachedWorkingAid == currentWorkingAid &&
           _resourceCachedAt != null &&
           now.difference(_resourceCachedAt!) < const Duration(seconds: 30)) {
         return _cachedResourceInfo!;
@@ -440,6 +443,7 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
           final info = await _readResourceInfoOnChannel(channel);
           _cachedResourceInfo = info;
           _cachedReaderId = reader.id;
+          _cachedWorkingAid = _manager.getWorkingAid(reader.id)?.toUpperCase();
           _resourceCachedAt = DateTime.now();
           return info;
         } finally {
@@ -513,19 +517,52 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
 
   static const String _estkAidSe0 = 'A06573746B6D65FFFF4953442D522030';
   static const String _estkAidSe1 = 'A06573746B6D65FFFF4953442D522031';
+  static const String _noAtrFallbackKey = '__NO_ATR__';
+
+  bool _hasAtrChangedForReader(String readerId) {
+    if (_adapter.connectedReader?.id != readerId) return false;
+    final liveAtr = (_adapter.lastAtr ?? '').toUpperCase();
+    final savedAtr = (_lastOpenedAtrByReader[readerId] ?? '').toUpperCase();
+    return liveAtr.isNotEmpty && savedAtr.isNotEmpty && liveAtr != savedAtr;
+  }
+
+  String? _validLastOpenedAid(String readerId) {
+    final cachedAid = _lastOpenedAidByReader[readerId];
+    if (cachedAid == null) return null;
+    if (_hasAtrChangedForReader(readerId)) {
+      _lastOpenedAidByReader.remove(readerId);
+      _lastOpenedAtrByReader.remove(readerId);
+      if (_cachedReaderId == readerId) {
+        _cachedProfiles = null;
+        _cachedResourceInfo = null;
+        _cachedWorkingAid = null;
+        _profilesCachedAt = null;
+        _resourceCachedAt = null;
+      }
+      return null;
+    }
+    return cachedAid;
+  }
 
   String? _syncEstkWorkingAidFromSettings(String readerId) {
-    final atr = _adapter.connectedReader?.id == readerId
-        ? (_adapter.lastAtr ?? '')
-        : '';
-    final persisted = atr.isEmpty
-        ? null
-        : AppSettings().getPreferredEstkAid(readerId, atr)?.toUpperCase();
+    final connected = _adapter.connectedReader?.id == readerId;
+    final atr = connected ? (_adapter.lastAtr ?? '').toUpperCase() : '';
+    final atrKey = atr.isNotEmpty ? atr : _noAtrFallbackKey;
+    final persisted = connected
+        ? AppSettings().getPreferredEstkAid(readerId, atrKey)?.toUpperCase()
+        : AppSettings()
+              .getPreferredEstkAid(readerId, _noAtrFallbackKey)
+              ?.toUpperCase();
     final currentWorking = _manager.getWorkingAid(readerId)?.toUpperCase();
     if (persisted != null &&
         (persisted == _estkAidSe0 || persisted == _estkAidSe1)) {
-      if (currentWorking != persisted) {
+      final lastOpened = _validLastOpenedAid(readerId)?.toUpperCase();
+      if (currentWorking != persisted || lastOpened != persisted) {
         _manager.setWorkingAid(readerId, persisted);
+        _lastOpenedAidByReader[readerId] = persisted;
+        if (atr.isNotEmpty) {
+          _lastOpenedAtrByReader[readerId] = atr;
+        }
         _cachedProfiles = null;
         _cachedResourceInfo = null;
         _cachedWorkingAid = null;
@@ -560,20 +597,6 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
     if (reader.source is SeHalAdapter) return false;
     if (reader.isEstkMax) return true;
 
-    String activeAidFor(Reader r) =>
-        (_lastOpenedAidByReader[r.id] ??
-                (_adapter.connectedReader?.id == r.id
-                    ? _adapter.connectedReader?.aid
-                    : null) ??
-                _manager.getWorkingAid(r.id) ??
-                '')
-            .toUpperCase();
-
-    final initialAid = activeAidFor(reader);
-    if (initialAid == _estkAidSe0 || initialAid == _estkAidSe1) {
-      return true;
-    }
-
     if (_adapter.connectedReader?.id != reader.id &&
         !ForegroundCardSession.isOpen &&
         reader.id.toLowerCase().startsWith('omapi:')) {
@@ -588,20 +611,27 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
 
     final connected = _adapter.connectedReader?.id == reader.id;
     final atr = connected ? (_adapter.lastAtr ?? '').toUpperCase() : '';
+    final atrChanged = _hasAtrChangedForReader(reader.id);
     if (atr.contains('6573746B')) {
       return true;
     }
 
-    final activeAid = activeAidFor(reader);
+    final activeAid =
+        (_validLastOpenedAid(reader.id) ??
+                (connected ? _adapter.connectedReader?.aid : null) ??
+                (atrChanged ? null : _manager.getWorkingAid(reader.id)) ??
+                '')
+            .toUpperCase();
     if (activeAid == _estkAidSe0 || activeAid == _estkAidSe1) {
       return true;
     }
 
-    final candidateEid =
-        (_cachedReaderId == reader.id ? _cachedResourceInfo?.eid : null) ??
-        (connected ? _adapter.currentEid : null) ??
-        reader.eid ??
-        AppSettings().getPersistedEid(reader.id);
+    final candidateEid = atrChanged
+        ? null
+        : ((_cachedReaderId == reader.id ? _cachedResourceInfo?.eid : null) ??
+              (connected ? _adapter.currentEid : null) ??
+              reader.eid ??
+              AppSettings().getPersistedEid(reader.id));
     if (await _isEstkMaxByPluginOrSettings(candidateEid, activeAid)) {
       return true;
     }
@@ -659,6 +689,10 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
             throw StateError('estk_chip_unavailable');
           }
           _lastOpenedAidByReader[current.id] = targetAid;
+          final liveAtr = (_adapter.lastAtr ?? '').toUpperCase();
+          if (liveAtr.isNotEmpty) {
+            _lastOpenedAtrByReader[current.id] = liveAtr;
+          }
         } finally {
           await channel.close();
         }
@@ -675,9 +709,8 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
     final atr = _adapter.connectedReader?.id == current.id
         ? _adapter.lastAtr
         : null;
-    if (atr != null && atr.isNotEmpty) {
-      await AppSettings().setPreferredEstkAid(current.id, atr, targetAid);
-    }
+    final atrKey = (atr != null && atr.isNotEmpty) ? atr : _noAtrFallbackKey;
+    await AppSettings().setPreferredEstkAid(current.id, atrKey, targetAid);
     _cachedProfiles = null;
     _cachedResourceInfo = null;
     _cachedWorkingAid = null;
@@ -716,7 +749,7 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
     if (selectedReader != null && await _detectEstkOnReader(selectedReader)) {
       final syncedAid = _syncEstkWorkingAidFromSettings(selectedReader.id);
       final connectedAid =
-          (_lastOpenedAidByReader[selectedReader.id] ??
+          (_validLastOpenedAid(selectedReader.id) ??
                   (_adapter.connectedReader?.id == selectedReader.id
                       ? _adapter.connectedReader?.aid
                       : null))
@@ -866,6 +899,12 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
         final openedAid = channel.aid?.toUpperCase();
         if (openedAid != null && openedAid.isNotEmpty) {
           _lastOpenedAidByReader[reader.id] = openedAid;
+          final liveAtr = (_adapter.lastAtr ?? '').toUpperCase();
+          if (liveAtr.isNotEmpty) {
+            _lastOpenedAtrByReader[reader.id] = liveAtr;
+          } else {
+            _lastOpenedAtrByReader.remove(reader.id);
+          }
         }
         final eid = _cachedResourceInfo?.eid;
         if (eid != null &&

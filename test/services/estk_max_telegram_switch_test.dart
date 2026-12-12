@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -690,6 +691,261 @@ void main() {
         expect(allCallbacks.where((cb) => cb.startsWith('del:')), isEmpty);
       },
     );
+
+    test(
+      'supports cross-chip KeepAlive on SE1 while running on SE0 and reverts to SE0',
+      () async {
+        final adapter = _FakeDualSlotEstkAdapter(
+          slots: {
+            'omapi:SIM1': _FakeSlotCard.estkMaxWithDisabledSe1(),
+          },
+        );
+        final controller = LpaRemoteProfileControl(adapter: adapter);
+        final service = RemoteGatewayService(
+          smsRelay: const _NoopSmsRelay(),
+          profiles: controller,
+        );
+        await service.start();
+        addTearDown(service.stop);
+
+        // 1. Set SE0 card as default.
+        await service.setDefaultProfile();
+
+        // 2. Switch to SE1 and register a 90-day keep-alive rule on SE1 Secondary HK.
+        await service.selectReader('estk:SE1');
+        final setRes = await service.setKeepAliveRule(
+          'SE1 Secondary HK',
+          intervalDays: 90,
+        );
+        final se1Iccid = '${setRes['iccid']}';
+
+        // 3. Switch back to SE0 for daily usage.
+        await service.selectReader('estk:SE0');
+
+        // /keepalive on SE0 shows the SE1 rule and offers one-click SE1 switch.
+        final kaReply = await service.handleTelegramUpdateForTesting({
+          'update_id': 90,
+          'message': {
+            'chat': {'id': 10000001, 'type': 'private'},
+            'from': {'id': 10000001, 'is_bot': false},
+            'text': '/keepalive',
+          },
+        }, chatId);
+        expect('${kaReply!['text']}', contains('SE1 Secondary HK'));
+        expect('${kaReply['text']}', contains('SE1 副芯片'));
+        final kaCallbacks = ((kaReply['reply_markup'] as Map)['inline_keyboard'] as List)
+            .expand((row) => row as List)
+            .map((btn) => '${(btn as Map)['callback_data']}')
+            .toList();
+        expect(kaCallbacks, contains('ka_chip:estk:SE1'));
+
+        // 4. Scheduled/manual KeepAlive fires while on SE0 -> auto-switches to SE1!
+        final kaRun = await service.runKeepAliveNow(se1Iccid);
+        expect(kaRun['state'], equals('waiting_for_service'));
+        expect(kaRun['target'], equals('SE1 Secondary HK'));
+        expect(service.cardStateChange.value.estkAid, equals(_estkAidSe1));
+
+        // 5. After dwell finishes, revert returns to SE0 default card.
+        final revertRes = await service.revertProfile();
+        expect(revertRes['state'], equals('reverted'));
+        expect(revertRes['profile'], equals('SE0 Primary UK'));
+        expect(service.cardStateChange.value.estkAid, equals(_estkAidSe0));
+      },
+    );
+
+    test(
+      'hot-swapping SIM1 from ESTK MAX to single-chip card resets detection and rollback safely',
+      () async {
+        final adapter = _FakeDualSlotEstkAdapter(
+          slots: {
+            'omapi:SIM1': _FakeSlotCard.estkMax(),
+          },
+        );
+        final controller = LpaRemoteProfileControl(adapter: adapter);
+        final service = RemoteGatewayService(
+          smsRelay: const _NoopSmsRelay(),
+          profiles: controller,
+        );
+        await service.start();
+        addTearDown(service.stop);
+
+        // 1. Initialize on ESTK MAX and set SE0 default (stores chipSelector: estk:SE0).
+        await service.setDefaultProfile();
+
+        // 2. Physically swap SIM1 to a single-chip 9eSIM-like card with different ATR.
+        await adapter.disconnect();
+        adapter.slots['omapi:SIM1'] = _FakeSlotCard.standardSim1WithTwoProfiles();
+
+        // /readers must NOT falsely show SE0/SE1 from stale ESTK cache.
+        final readersAfterSwap = await service.handleTelegramUpdateForTesting({
+          'update_id': 95,
+          'message': {
+            'chat': {'id': 10000001, 'type': 'private'},
+            'from': {'id': 10000001, 'is_bot': false},
+            'text': '/readers',
+          },
+        }, chatId);
+        expect('${readersAfterSwap!['text']}', isNot(contains('estk:SE0')));
+        expect('${readersAfterSwap['text']}', isNot(contains('SE0 (主芯片)')));
+
+        // Switching profile on the new single-chip card must NOT try cross-chip ESTK revert.
+        final switchRes = await service.switchProfile('SIM1 Backup Card');
+        expect(switchRes['state'], equals('waiting_for_service'));
+
+        final revertRes = await service.revertProfile();
+        expect(revertRes['state'], equals('reverted'));
+        expect(revertRes['profile'], equals('SIM1 Regular Card'));
+      },
+    );
+
+    test(
+      'App UI SE0 -> SE1 switch invalidates 30s resource cache and syncs on no-ATR ROMs',
+      () async {
+        final adapter = _FakeDualSlotEstkAdapter(
+          slots: {
+            'omapi:SIM1': _FakeSlotCard.estkMax(exposeAtr: false),
+          },
+        );
+        await AppSettings().markAsEstkMax(_eidSe0);
+        final controller = LpaRemoteProfileControl(adapter: adapter);
+        final service = RemoteGatewayService(
+          smsRelay: const _NoopSmsRelay(),
+          profiles: controller,
+        );
+        await service.start();
+        addTearDown(service.stop);
+
+        // Warm SE0 profile + 30s resource info cache in Telegram.
+        final listSe0 = await service.handleTelegramUpdateForTesting({
+          'update_id': 100,
+          'message': {
+            'chat': {'id': 10000001, 'type': 'private'},
+            'from': {'id': 10000001, 'is_bot': false},
+            'text': '/list',
+          },
+        }, chatId);
+        expect('${listSe0!['text']}', contains(_eidSe0));
+
+        // Simulate App UI switching to SE1 on a ROM that hides ATR (__NO_ATR__ fallback).
+        await AppSettings().setPreferredEstkAid(
+          'omapi:SIM1',
+          '__NO_ATR__',
+          _estkAidSe1,
+        );
+
+        // Immediate /status and /list must reflect SE1 EID (not stale 30s SE0 cache).
+        final statusSe1 = await service.handleTelegramUpdateForTesting({
+          'update_id': 101,
+          'message': {
+            'chat': {'id': 10000001, 'type': 'private'},
+            'from': {'id': 10000001, 'is_bot': false},
+            'text': '/status',
+          },
+        }, chatId);
+        expect('${statusSe1!['text']}', contains('SE1 (副芯片)'));
+        expect('${statusSe1['text']}', contains(_eidSe1));
+      },
+    );
+
+    test(
+      'returns friendly Chinese errors for /default on 0-active chip and cross-slot mismatch',
+      () async {
+        final adapter = _FakeDualSlotEstkAdapter(
+          slots: {
+            'omapi:SIM1': _FakeSlotCard.estkMaxWithDisabledSe1(),
+            'omapi:SIM2': _FakeSlotCard.standardSim1WithTwoProfiles(),
+          },
+        );
+        final controller = LpaRemoteProfileControl(adapter: adapter);
+        final service = RemoteGatewayService(
+          smsRelay: const _NoopSmsRelay(),
+          profiles: controller,
+        );
+        await service.start();
+        addTearDown(service.stop);
+
+        // 1. /default on 0-active SE1 returns friendly Chinese guidance.
+        await service.selectReader('estk:SE1');
+        final defZeroReply = await service.handleTelegramUpdateForTesting({
+          'update_id': 110,
+          'message': {
+            'chat': {'id': 10000001, 'type': 'private'},
+            'from': {'id': 10000001, 'is_bot': false},
+            'text': '/default',
+          },
+        }, chatId);
+        expect('${defZeroReply!['text']}', contains('当前芯片暂无已激活的 eSIM'));
+        expect(
+          '${defZeroReply['text']}',
+          isNot(contains('exactly_one_profile_must_be_enabled')),
+        );
+
+        // 2. Set default on SIM1 SE0, switch to SIM2, try enabling card -> friendly Chinese error.
+        await service.selectReader('estk:SE0');
+        await service.setDefaultProfile();
+        await service.selectReader('omapi:SIM2');
+        final mismatchReply = await service.handleTelegramUpdateForTesting({
+          'update_id': 111,
+          'callback_query': {
+            'id': 'cb_slot_mismatch',
+            'from': {'id': 10000001, 'is_bot': false},
+            'message': {
+              'chat': {'id': 10000001, 'type': 'private'},
+            },
+            'data': 'use:2',
+          },
+        }, chatId);
+        expect('${mismatchReply!['text']}', contains('默认回滚主卡位于其他物理卡槽'));
+        expect(
+          '${mismatchReply['text']}',
+          isNot(contains('default_profile_reader_mismatch')),
+        );
+      },
+    );
+
+    test(
+      'migrates legacy default (without chipSelector) smoothly for cross-chip 5-min switch',
+      () async {
+        final adapter = _FakeDualSlotEstkAdapter(
+          slots: {
+            'omapi:SIM1': _FakeSlotCard.estkMaxWithDisabledSe1(),
+          },
+        );
+        final controller = LpaRemoteProfileControl(adapter: adapter);
+        final service = RemoteGatewayService(
+          smsRelay: const _NoopSmsRelay(),
+          profiles: controller,
+        );
+        await service.start();
+        addTearDown(service.stop);
+
+        // Persist a legacy default saved by an older version (no chipSelector field).
+        final se0Profiles = await controller.listProfiles();
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setString(
+          'remote_gateway.default.v1',
+          jsonEncode({
+            'iccid': se0Profiles.first.iccid,
+            'alias': se0Profiles.first.alias,
+            'readerId': 'omapi:SIM1',
+          }),
+        );
+
+        // Jump directly to 0-active SE1 without running /list on SE0 first.
+        await service.selectReader('estk:SE1');
+        final tempRes = await service.switchProfile(
+          'SE1 Secondary HK',
+          duration: const Duration(minutes: 5),
+        );
+        expect(tempRes['state'], equals('waiting_for_service'));
+
+        // Revert automatically switches back to SE0 and restores SE0 Primary UK!
+        final revertRes = await service.revertProfile();
+        expect(revertRes['state'], equals('reverted'));
+        expect(revertRes['profile'], equals('SE0 Primary UK'));
+        expect(service.cardStateChange.value.estkAid, equals(_estkAidSe0));
+      },
+    );
   });
 }
 
@@ -878,6 +1134,31 @@ class _FakeSlotCard {
           eidHex: _eidSim1,
           iccidBcdHex: '98100000000000000099',
           nickname: 'SIM1 Regular Card',
+        ),
+      },
+    );
+  }
+
+  factory _FakeSlotCard.standardSim1WithTwoProfiles() {
+    return _FakeSlotCard(
+      atr: _nonEstkAtr,
+      chipsByAid: {
+        _standardIsdrAid: _FakeChipData(
+          eidHex: _eidSim1,
+          iccidBcdHex: '98100000000000000099',
+          nickname: 'SIM1 Regular Card',
+          profiles: [
+            _FakeProfileEntry(
+              iccidBcdHex: '98100000000000000099',
+              nickname: 'SIM1 Regular Card',
+              enabled: true,
+            ),
+            _FakeProfileEntry(
+              iccidBcdHex: '98100000000000000098',
+              nickname: 'SIM1 Backup Card',
+              enabled: false,
+            ),
+          ],
         ),
       },
     );
