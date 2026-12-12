@@ -109,6 +109,7 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
   List<RemoteProfileEntry>? _cachedProfiles;
   RemoteCardResourceInfo? _cachedResourceInfo;
   String? _cachedReaderId;
+  String? _cachedWorkingAid;
   DateTime? _profilesCachedAt;
   DateTime? _resourceCachedAt;
   @override
@@ -186,6 +187,7 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
     final profiles = await _readProfiles(reader);
     _cachedProfiles = profiles;
     _cachedReaderId = reader.id;
+    _cachedWorkingAid = _manager.getWorkingAid(reader.id)?.toUpperCase();
     _profilesCachedAt = DateTime.now();
     return profiles;
   }
@@ -195,9 +197,12 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
     try {
       final reader = await _selectedReader();
       _syncEstkWorkingAidFromSettings(reader.id);
+      final currentWorkingAid = _manager.getWorkingAid(reader.id)?.toUpperCase();
       final now = DateTime.now();
       final profiles = (_cachedProfiles != null &&
               _cachedReaderId == reader.id &&
+              _adapter.connectedReader?.id == reader.id &&
+              _cachedWorkingAid == currentWorkingAid &&
               _profilesCachedAt != null &&
               now.difference(_profilesCachedAt!) < const Duration(seconds: 10))
           ? _cachedProfiles!
@@ -521,6 +526,9 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
         _manager.setWorkingAid(readerId, persisted);
         _cachedProfiles = null;
         _cachedResourceInfo = null;
+        _cachedWorkingAid = null;
+        _profilesCachedAt = null;
+        _resourceCachedAt = null;
       }
       return persisted;
     }
@@ -589,16 +597,30 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
     required bool isSe1,
   }) async {
     final targetAid = isSe1 ? _estkAidSe1 : _estkAidSe0;
-    if (_adapter.connectedReader?.id != current.id &&
-        !ForegroundCardSession.isOpen &&
-        current.id.toLowerCase().startsWith('omapi:')) {
-      try {
-        await _adapter.runExclusive(() async {
-          await _adapter.connect(current);
-        });
-      } catch (_) {}
-    }
+    final previousAid = _manager.getWorkingAid(current.id);
     _manager.setWorkingAid(current.id, targetAid);
+    try {
+      await _adapter.runExclusive(() async {
+        await _adapter.connect(current);
+        final channel = await _manager.openSession();
+        try {
+          final openedAid = channel.aid?.toUpperCase();
+          if (openedAid != targetAid) {
+            throw StateError('estk_chip_unavailable');
+          }
+        } finally {
+          await channel.close();
+        }
+      });
+    } catch (_) {
+      _manager.setWorkingAid(current.id, previousAid ?? _estkAidSe0);
+      _cachedProfiles = null;
+      _cachedResourceInfo = null;
+      _cachedWorkingAid = null;
+      _profilesCachedAt = null;
+      _resourceCachedAt = null;
+      rethrow;
+    }
     final atr = _adapter.connectedReader?.id == current.id
         ? _adapter.lastAtr
         : null;
@@ -607,6 +629,7 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
     }
     _cachedProfiles = null;
     _cachedResourceInfo = null;
+    _cachedWorkingAid = null;
     _profilesCachedAt = null;
     _resourceCachedAt = null;
     return RemoteReaderEntry(
@@ -713,6 +736,7 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
     _cachedProfiles = null;
     _cachedResourceInfo = null;
     _cachedReaderId = null;
+    _cachedWorkingAid = null;
     _profilesCachedAt = null;
     _resourceCachedAt = null;
     try {
@@ -789,7 +813,7 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
         final eid = _cachedResourceInfo?.eid;
         if (eid != null &&
             eid.isNotEmpty &&
-            (openedAid == _estkAidSe0 || openedAid == _estkAidSe1)) {
+            openedAid == _estkAidSe1) {
           await AppSettings().markAsEstkMax(eid);
         }
         return profiles

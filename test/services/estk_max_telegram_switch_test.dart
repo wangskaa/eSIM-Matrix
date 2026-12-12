@@ -357,6 +357,136 @@ void main() {
         expect('${se1Reply['text']}', contains(_eidSe1));
       },
     );
+
+    test(
+      '/list shows active ESTK chip and offers one-click SE0 <-> SE1 switch button',
+      () async {
+        final adapter = _FakeDualSlotEstkAdapter(
+          slots: {
+            'omapi:SIM1': _FakeSlotCard.estkMax(),
+          },
+        );
+        final controller = LpaRemoteProfileControl(adapter: adapter);
+        final service = RemoteGatewayService(
+          smsRelay: const _NoopSmsRelay(),
+          profiles: controller,
+        );
+        await service.start();
+        addTearDown(service.stop);
+
+        final listSe0 = await service.handleTelegramUpdateForTesting({
+          'update_id': 40,
+          'message': {
+            'chat': {'id': 10000001, 'type': 'private'},
+            'from': {'id': 10000001, 'is_bot': false},
+            'text': '/list',
+          },
+        }, chatId);
+        expect('${listSe0!['text']}', contains('ESTK Max SE0 (主芯片)'));
+        final se0Callbacks = ((listSe0['reply_markup'] as Map)['inline_keyboard'] as List)
+            .expand((row) => row as List)
+            .map((btn) => '${(btn as Map)['callback_data']}')
+            .toList();
+        expect(se0Callbacks, contains('reader:estk:SE1'));
+
+        final listSe1 = await service.handleTelegramUpdateForTesting({
+          'update_id': 41,
+          'callback_query': {
+            'id': 'cb_list_se1',
+            'from': {'id': 10000001, 'is_bot': false},
+            'message': {
+              'chat': {'id': 10000001, 'type': 'private'},
+            },
+            'data': 'reader:estk:SE1',
+          },
+        }, chatId);
+        expect('${listSe1!['text']}', contains('ESTK Max SE1 (副芯片)'));
+        final se1Callbacks = ((listSe1['reply_markup'] as Map)['inline_keyboard'] as List)
+            .expand((row) => row as List)
+            .map((btn) => '${(btn as Map)['callback_data']}')
+            .toList();
+        expect(se1Callbacks, contains('reader:estk:SE0'));
+      },
+    );
+
+    test(
+      'single-chip ESTK card rejects SE1 switch without polluting AppSettings',
+      () async {
+        final adapter = _FakeDualSlotEstkAdapter(
+          slots: {
+            'omapi:SIM1': _FakeSlotCard.singleChipEstk(),
+          },
+        );
+        final controller = LpaRemoteProfileControl(adapter: adapter);
+        final service = RemoteGatewayService(
+          smsRelay: const _NoopSmsRelay(),
+          profiles: controller,
+        );
+        await service.start();
+        addTearDown(service.stop);
+
+        final failReply = await service.handleTelegramUpdateForTesting({
+          'update_id': 50,
+          'callback_query': {
+            'id': 'cb_single_se1',
+            'from': {'id': 10000001, 'is_bot': false},
+            'message': {
+              'chat': {'id': 10000001, 'type': 'private'},
+            },
+            'data': 'reader:estk:SE1',
+          },
+        }, chatId);
+        expect('${failReply!['text']}', contains('当前卡片不支持切换到该 ESTK 芯片'));
+        expect(
+          AppSettings().getPreferredEstkAid('omapi:SIM1', _estkAtr),
+          isNull,
+        );
+        expect(AppSettings().isEstkMax(_eidSe0), isFalse);
+
+        final listReply = await service.handleTelegramUpdateForTesting({
+          'update_id': 51,
+          'message': {
+            'chat': {'id': 10000001, 'type': 'private'},
+            'from': {'id': 10000001, 'is_bot': false},
+            'text': '/list',
+          },
+        }, chatId);
+        expect('${listReply!['text']}', contains('SE0 Primary UK'));
+      },
+    );
+
+    test(
+      'switching profiles on SE1 after setting SE0 default rebinds rollback safely',
+      () async {
+        final adapter = _FakeDualSlotEstkAdapter(
+          slots: {
+            'omapi:SIM1': _FakeSlotCard.estkMaxWithTwoSe1Profiles(),
+          },
+        );
+        final controller = LpaRemoteProfileControl(adapter: adapter);
+        final service = RemoteGatewayService(
+          smsRelay: const _NoopSmsRelay(),
+          profiles: controller,
+        );
+        await service.start();
+        addTearDown(service.stop);
+
+        // 1. Set SE0 card as default.
+        await service.setDefaultProfile();
+
+        // 2. Switch to SE1, where SE1 Secondary HK is enabled and SE1 Backup JP is disabled.
+        await service.selectReader('estk:SE1');
+
+        // 3. Switch to SE1 Backup JP (default rollback must rebind to SE1 Secondary HK).
+        final switchRes = await service.switchProfile('SE1 Backup JP');
+        expect(switchRes['state'], equals('waiting_for_service'));
+
+        // 4. Revert must succeed on SE1 without failing with profile_not_found.
+        final revertRes = await service.revertProfile();
+        expect(revertRes['state'], equals('reverted'));
+        expect(revertRes['profile'], equals('SE1 Secondary HK'));
+      },
+    );
   });
 }
 
@@ -397,16 +527,36 @@ class _NoopSmsRelay extends SmsRelayService {
       );
 }
 
-class _FakeChipData {
-  const _FakeChipData({
-    required this.eidHex,
+class _FakeProfileEntry {
+  _FakeProfileEntry({
     required this.iccidBcdHex,
     required this.nickname,
+    required this.enabled,
   });
 
-  final String eidHex;
   final String iccidBcdHex;
   final String nickname;
+  bool enabled;
+}
+
+class _FakeChipData {
+  _FakeChipData({
+    required this.eidHex,
+    required String iccidBcdHex,
+    required String nickname,
+    List<_FakeProfileEntry>? profiles,
+  }) : profiles =
+           profiles ??
+           [
+             _FakeProfileEntry(
+               iccidBcdHex: iccidBcdHex,
+               nickname: nickname,
+               enabled: true,
+             ),
+           ];
+
+  final String eidHex;
+  final List<_FakeProfileEntry> profiles;
 }
 
 class _FakeSlotCard {
@@ -416,12 +566,12 @@ class _FakeSlotCard {
   });
 
   factory _FakeSlotCard.estkMax({bool exposeAtr = true}) {
-    const se0 = _FakeChipData(
+    final se0 = _FakeChipData(
       eidHex: _eidSe0,
       iccidBcdHex: '98100000000000000010',
       nickname: 'SE0 Primary UK',
     );
-    const se1 = _FakeChipData(
+    final se1 = _FakeChipData(
       eidHex: _eidSe1,
       iccidBcdHex: '98100000000000000020',
       nickname: 'SE1 Secondary HK',
@@ -436,8 +586,56 @@ class _FakeSlotCard {
     );
   }
 
+  factory _FakeSlotCard.singleChipEstk() {
+    final se0 = _FakeChipData(
+      eidHex: _eidSe0,
+      iccidBcdHex: '98100000000000000010',
+      nickname: 'SE0 Primary UK',
+    );
+    return _FakeSlotCard(
+      atr: _estkAtr,
+      chipsByAid: {
+        _estkAidSe0: se0,
+        _standardIsdrAid: se0,
+      },
+    );
+  }
+
+  factory _FakeSlotCard.estkMaxWithTwoSe1Profiles() {
+    final se0 = _FakeChipData(
+      eidHex: _eidSe0,
+      iccidBcdHex: '98100000000000000010',
+      nickname: 'SE0 Primary UK',
+    );
+    final se1 = _FakeChipData(
+      eidHex: _eidSe1,
+      iccidBcdHex: '98100000000000000020',
+      nickname: 'SE1 Secondary HK',
+      profiles: [
+        _FakeProfileEntry(
+          iccidBcdHex: '98100000000000000020',
+          nickname: 'SE1 Secondary HK',
+          enabled: true,
+        ),
+        _FakeProfileEntry(
+          iccidBcdHex: '98100000000000000021',
+          nickname: 'SE1 Backup JP',
+          enabled: false,
+        ),
+      ],
+    );
+    return _FakeSlotCard(
+      atr: _estkAtr,
+      chipsByAid: {
+        _estkAidSe0: se0,
+        _estkAidSe1: se1,
+        _standardIsdrAid: se0,
+      },
+    );
+  }
+
   factory _FakeSlotCard.standardSim1() {
-    return const _FakeSlotCard(
+    return _FakeSlotCard(
       atr: _nonEstkAtr,
       chipsByAid: {
         _standardIsdrAid: _FakeChipData(
@@ -549,15 +747,41 @@ class _FakeEstkChannel implements Channel {
       if (data[0] == 0xBF && data[1] == 0x2D) {
         final payload = ProfileInfoListResponse(
           profileInfoListOk: [
-            ProfileInfo(
-              iccid: HexUtils.hexToBytes(_chip.iccidBcdHex),
-              profileState: ProfileState.enabled,
-              profileNickname: _chip.nickname,
-              serviceProviderName: 'ESTK Carrier',
-              profileName: _chip.nickname,
-              profileClass: ProfileClass.operational,
-            ),
+            for (final p in _chip.profiles)
+              ProfileInfo(
+                iccid: HexUtils.hexToBytes(p.iccidBcdHex),
+                profileState: p.enabled
+                    ? ProfileState.enabled
+                    : ProfileState.disabled,
+                profileNickname: p.nickname,
+                serviceProviderName: 'ESTK Carrier',
+                profileName: p.nickname,
+                profileClass: ProfileClass.operational,
+              ),
           ],
+        ).encode();
+        return _withSw9000(payload);
+      }
+      // BF31: EnableProfileRequest
+      if (data[0] == 0xBF && data[1] == 0x31) {
+        final req = EnableProfileRequest.decode(data);
+        final targetBytes = req.profileIdentifier?.iccid;
+        final targetHex = targetBytes == null
+            ? null
+            : HexUtils.bytesToHex(targetBytes).toUpperCase();
+        final exists = targetHex != null &&
+            _chip.profiles.any((p) => p.iccidBcdHex.toUpperCase() == targetHex);
+        if (!exists) {
+          final payload = const EnableProfileResponse(
+            enableResult: EnableProfileResponse_enableResult.iccidOrAidNotFound,
+          ).encode();
+          return _withSw9000(payload);
+        }
+        for (final p in _chip.profiles) {
+          p.enabled = p.iccidBcdHex.toUpperCase() == targetHex;
+        }
+        final payload = const EnableProfileResponse(
+          enableResult: EnableProfileResponse_enableResult.ok,
         ).encode();
         return _withSw9000(payload);
       }

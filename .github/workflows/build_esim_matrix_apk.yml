@@ -77,13 +77,26 @@ jobs:
             else
               VERSION_NAME="$PUBSPEC_NAME"
             fi
-            BUILD_NUMBER="$PUBSPEC_BUILD"
             TARGET_REF="${GITHUB_REF_NAME}"
           else
             VERSION_NAME="${INPUT_VERSION_NAME:-$PUBSPEC_NAME}"
-            BUILD_NUMBER="${INPUT_BUILD_NUMBER:-$PUBSPEC_BUILD}"
             TARGET_REF="${INPUT_BRANCH:-$GITHUB_REF_NAME}"
           fi
+
+          BASE_SEMVER="${VERSION_NAME%%-*}"
+          DERIVED_BUILD="$PUBSPEC_BUILD"
+          if [[ "$BASE_SEMVER" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            MAJOR=$((10#${BASH_REMATCH[1]}))
+            MINOR=$((10#${BASH_REMATCH[2]}))
+            PATCH=$((10#${BASH_REMATCH[3]}))
+            if [ "$MINOR" -lt 10 ] && [ "$PATCH" -lt 10 ]; then
+              CANDIDATE=$((MAJOR * 100 + MINOR * 10 + PATCH))
+              if [ "$CANDIDATE" -gt "$DERIVED_BUILD" ]; then
+                DERIVED_BUILD="$CANDIDATE"
+              fi
+            fi
+          fi
+          BUILD_NUMBER="${INPUT_BUILD_NUMBER:-$DERIVED_BUILD}"
           COMMIT_SHA="$(git rev-parse HEAD)"
           SHORT_SHA="$(git rev-parse --short=7 HEAD)"
 
@@ -113,12 +126,33 @@ jobs:
         with:
           targets: aarch64-linux-android
 
+      - name: Cache Rust Cargo & Cargokit build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            build/rust_lib_nlpa2/build
+          key: rust-android-arm64-${{ hashFiles('rust/Cargo.lock', 'rust/Cargo.toml', 'rust/src/**') }}
+          restore-keys: |
+            rust-android-arm64-${{ hashFiles('rust/Cargo.lock') }}
+            rust-android-arm64-
+
       - name: Set up Flutter ${{ env.FLUTTER_VERSION }}
         uses: subosito/flutter-action@v2
         with:
           channel: stable
           flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
+
+      - name: Cache Dart pub dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.pub-cache
+          key: pub-cache-${{ env.FLUTTER_VERSION }}-${{ hashFiles('pubspec.lock') }}
+          restore-keys: |
+            pub-cache-${{ env.FLUTTER_VERSION }}-
 
       - name: Install Android SDK 36, Build-Tools 36.0.0 & NDK
         run: |

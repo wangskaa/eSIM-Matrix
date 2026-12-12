@@ -754,6 +754,21 @@ class RemoteGatewayService {
     if (savedDefault.readerId != readerId) {
       throw const RemoteGatewayException('default_profile_reader_mismatch');
     }
+    final defaultOnCurrentChip = profiles.any(
+      (profile) => profile.iccid == savedDefault!.iccid,
+    );
+    if (!defaultOnCurrentChip) {
+      // Switched between ESTK MAX SE0 <-> SE1 on the same physical slot (or
+      // physically swapped cards): bind rollback to the currently active
+      // profile on this chip so auto-revert never fails with profile_not_found.
+      final current = active.single;
+      savedDefault = _RemoteDefault(
+        iccid: current.iccid,
+        alias: current.alias,
+        readerId: readerId,
+      );
+      await _saveDefault(savedDefault);
+    }
 
     final target = _resolveProfileSelector(profiles, selector);
     if (target.enabled) {
@@ -903,6 +918,10 @@ class RemoteGatewayService {
     }
     if (session == null) {
       final profiles = await _profiles.listProfiles();
+      final defaultPresent = profiles.any((p) => p.iccid == targetDefaultIccid);
+      if (!defaultPresent) {
+        throw const RemoteGatewayException('default_profile_reader_mismatch');
+      }
       final alreadyEnabled = profiles.any(
         (p) => p.iccid == targetDefaultIccid && p.enabled,
       );
@@ -2854,18 +2873,38 @@ class RemoteGatewayService {
     try {
       cardInfo = await _profiles.getCardResourceInfo();
     } catch (_) {}
+    RemoteReaderEntry? activeEstkChip;
+    RemoteReaderEntry? otherEstkChip;
+    try {
+      final readers = await _profiles.listReaders();
+      final estkEntries = readers
+          .where((r) => r.id.toLowerCase().startsWith('estk:'))
+          .toList();
+      if (estkEntries.length >= 2) {
+        activeEstkChip = estkEntries.where((r) => r.selected).firstOrNull;
+        otherEstkChip = estkEntries.where((r) => !r.selected).firstOrNull;
+      }
+    } catch (_) {}
     if (profiles.isEmpty) {
+      final emptyKeyboard = <List<_TelegramButton>>[
+        if (otherEstkChip != null)
+          [
+            _TelegramButton(
+              '🔀 一键切至 ${otherEstkChip.name}',
+              'reader:${otherEstkChip.id}',
+            ),
+          ],
+        const [
+          _TelegramButton('🚀 一键下载 Speedtest 测试 eSIM', 'cmd:download_test'),
+        ],
+        const [
+          _TelegramButton('🔀 切换读卡器/卡槽', 'cmd:readers'),
+          _TelegramButton('📡 基带状态', 'cmd:status'),
+        ],
+      ];
       return _TelegramReply(
         '${prefixHeader != null ? "$prefixHeader\n\n" : ""}⚠️ 未在当前卡槽发现任何 Profile。\n可点击下方按钮下载测试 eSIM 或切换读卡器卡槽。',
-        keyboard: const [
-          [
-            _TelegramButton('🚀 一键下载 Speedtest 测试 eSIM', 'cmd:download_test'),
-          ],
-          [
-            _TelegramButton('🔀 切换读卡器/卡槽', 'cmd:readers'),
-            _TelegramButton('📡 基带状态', 'cmd:status'),
-          ],
-        ],
+        keyboard: emptyKeyboard,
       );
     }
     final buffer = StringBuffer();
@@ -2875,10 +2914,15 @@ class RemoteGatewayService {
     }
     buffer.writeln('📋 卡内所有 eSIM Profile 列表（共 ${profiles.length} 张）：');
     if (_profiles.selectedReaderId != null) {
-      buffer.writeln('💳 当前读卡器：${_profiles.selectedReaderId}');
+      final chipSuffix =
+          activeEstkChip != null ? ' · ${activeEstkChip.name}' : '';
+      buffer.writeln('💳 当前读卡器：${_profiles.selectedReaderId}$chipSuffix');
     }
     if (savedDefault != null) {
-      buffer.writeln('🏠 默认回滚主卡：【${savedDefault.alias}】');
+      final defaultOnCurrentList =
+          rawProfiles.any((p) => p.iccid == savedDefault.iccid);
+      final chipHint = defaultOnCurrentList ? '' : '（位于其他芯片/卡槽）';
+      buffer.writeln('🏠 默认回滚主卡：【${savedDefault.alias}】$chipHint');
     }
     if (cardInfo.freeNonVolatileMemoryBytes != null) {
       final kb = (cardInfo.freeNonVolatileMemoryBytes! / 1024.0).toStringAsFixed(1);
@@ -2919,6 +2963,14 @@ class RemoteGatewayService {
       }
     }
     buffer.writeln('\n💡 支持直接发送 eSIM 二维码图片或粘贴 LPA:1\$... 远程下卡；点击「⏱️ 5分接码」切卡后将在 5 分钟后自动切回默认主卡：');
+    if (otherEstkChip != null) {
+      rows.add([
+        _TelegramButton(
+          '🔀 一键切至 ${otherEstkChip.name}',
+          'reader:${otherEstkChip.id}',
+        ),
+      ]);
+    }
     rows.add(const [
       _TelegramButton('🛡️ 定时保号管理', 'cmd:keepalive'),
       _TelegramButton('🔀 切换卡槽/读卡器', 'cmd:readers'),
@@ -3574,10 +3626,25 @@ class RemoteGatewayService {
           if (argument.trim().isEmpty) {
             return await _buildReadersReply();
           }
-          final sel = await selectReader(argument.trim());
-          return await _buildListReply(
-            prefixHeader: '🔀 已切换当前活动读卡器为：【${sel['name']}】(${sel['id']})',
-          );
+          try {
+            final sel = await selectReader(argument.trim());
+            return await _buildListReply(
+              prefixHeader: '🔀 已切换当前活动读卡器为：【${sel['name']}】(${sel['id']})',
+            );
+          } on RemoteGatewayException catch (e) {
+            if (e.code == 'estk_chip_unavailable') {
+              return const _TelegramReply(
+                '⚠️ 当前卡片不支持切换到该 ESTK 芯片（可能为单芯片卡或副芯片未响应），已保留原有设置。',
+                keyboard: [
+                  [
+                    _TelegramButton('🔀 查看读卡器列表', 'cmd:readers'),
+                    _TelegramButton('📋 返回卡列表', 'cmd:list'),
+                  ],
+                ],
+              );
+            }
+            rethrow;
+          }
         case 'retry_sms':
           final count = await _retryFailedSms(automatic: false);
           return _TelegramReply(
