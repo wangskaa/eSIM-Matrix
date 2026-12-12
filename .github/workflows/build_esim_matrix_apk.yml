@@ -43,7 +43,8 @@ concurrency:
 env:
   FLUTTER_VERSION: '3.47.2'
   GM_PSK_URL: https://key.9esim.com/psk
-  UPDATE_FEED_URL: https://raw.githubusercontent.com/hg552/eSIM-Matrix/main/update_feed.json
+  UPDATE_FEED_TAG: update-feed
+  UPDATE_FEED_URL: https://github.com/${{ github.repository }}/releases/download/update-feed/update_feed.json
 
 jobs:
   build-apk:
@@ -287,9 +288,44 @@ jobs:
           fi
 
           APK_FILE="$(basename "$APK_PATH")"
+          RELEASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
           DIRECT_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${APK_FILE}"
+
+          python3 - "$VERSION" "$BUILD_NUMBER" "$RELEASE_URL" "$DIRECT_URL" "$NOTES" <<'PY' > dist/update_feed.json
+          import json, sys
+          version, build_num, release_url, download_url, notes = sys.argv[1:6]
+          payload = {
+              "android": {
+                  "multi": [
+                      {
+                          "version": version,
+                          "build": int(build_num),
+                          "url": release_url,
+                          "download_url": download_url,
+                          "changelog": f"eSIM-Matrix v{version} (build {build_num})\n\n{notes}",
+                          "signatures": [
+                              "C47350C7BA682B34A3E584A0D58463EA42B1AD73",
+                              "D1C0F48B370E74D4EA4770ED4C3CD70A3198D31F",
+                              "65D0571854AFEC519A90F92D7C5D8CF8148DA373",
+                          ],
+                      }
+                  ]
+              }
+          }
+          print(json.dumps(payload, ensure_ascii=False, indent=2))
+          PY
+
+          FEED_TAG="${UPDATE_FEED_TAG}"
+          if gh release view "$FEED_TAG" >/dev/null 2>&1; then
+            gh release upload "$FEED_TAG" dist/update_feed.json --clobber
+            gh release edit "$FEED_TAG" --target "$COMMIT_SHA" --notes "Latest: v${VERSION}+${BUILD_NUMBER} (${TAG})" --prerelease
+          else
+            gh release create "$FEED_TAG" dist/update_feed.json --target "$COMMIT_SHA" --title "App Update Feed" --notes "Latest: v${VERSION}+${BUILD_NUMBER} (${TAG})" --prerelease
+          fi
+
           {
             echo "### 直接下载 APK（无需解压）"
             echo "- [${APK_FILE}](${DIRECT_URL})"
             echo "- Version: \`${VERSION}+${BUILD_NUMBER}\` · Ref: \`${TARGET_REF}\` · Commit: \`${SHORT_SHA}\`"
+            echo "- Update Feed: \`${UPDATE_FEED_URL}\`"
           } >> "$GITHUB_STEP_SUMMARY"
