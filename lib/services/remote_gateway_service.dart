@@ -208,6 +208,15 @@ class RemoteGatewayService {
     );
   }
 
+  Future<void> _notifyCurrentCardStateChanged({String? readerId}) async {
+    final liveChip = await _currentChipSelector();
+    final liveAid = _estkAidForChipSelector(liveChip);
+    _notifyCardStateChanged(
+      readerId: readerId ?? _profiles.selectedReaderId,
+      estkAid: liveAid ?? '',
+    );
+  }
+
   Future<String?> _currentChipSelector() async {
     try {
       final readers = await _profiles.listReaders();
@@ -579,7 +588,7 @@ class RemoteGatewayService {
       rules[ruleIdx] = rules[ruleIdx].copyWith(alias: cleanAlias);
       await _saveKeepAliveRules(rules);
     }
-    _notifyCardStateChanged();
+    await _notifyCurrentCardStateChanged();
     return {
       'state': 'renamed',
       'iccid': target.iccid,
@@ -773,7 +782,7 @@ class RemoteGatewayService {
       confirmationCode: confirmationCode,
       onStatus: onStatus,
     );
-    _notifyCardStateChanged();
+    await _notifyCurrentCardStateChanged();
     return {
       'state': 'downloaded',
       'iccid': iccid,
@@ -855,7 +864,13 @@ class RemoteGatewayService {
       throw const RemoteGatewayException('cannot_delete_default_profile');
     }
     await _profiles.deleteProfile(pending.iccid);
-    _notifyCardStateChanged();
+    final rules = await _loadKeepAliveRules();
+    final beforeCount = rules.length;
+    rules.removeWhere((r) => r.iccid == pending.iccid);
+    if (rules.length != beforeCount) {
+      await _saveKeepAliveRules(rules);
+    }
+    await _notifyCurrentCardStateChanged();
     return {
       'state': 'deleted',
       'target': pending.alias,
@@ -1192,7 +1207,7 @@ class RemoteGatewayService {
         if (AppSettings().mockLocationAutoRestore) {
           await stopMockLocation().catchError((Object _) => false);
         }
-        _notifyCardStateChanged();
+        await _notifyCurrentCardStateChanged(readerId: targetDefaultReader);
       }
       return {'state': 'reverted', 'profile': targetDefaultAlias};
     }
@@ -1207,7 +1222,7 @@ class RemoteGatewayService {
       rethrow;
     }
     await _recordSwitchTime();
-    _notifyCardStateChanged();
+    await _notifyCurrentCardStateChanged(readerId: targetDefaultReader);
     await _restoreDataGuard(
       subscriptionId: session.guardSubscriptionId,
       dataEnabled: session.guardDataEnabledBefore,
@@ -1241,7 +1256,7 @@ class RemoteGatewayService {
           ? '\n📍 虚拟定位：已恢复真实系统 GPS 定位'
           : '';
       unawaited(
-        _sendTelegramReply(
+        _sendTelegramReplyWithRetry(
           _TelegramReply(
             '🏠 临时接码/保号驻网时间已到，已自动为您切回默认主卡：【$targetDefaultAlias】。$guardText$proxyText$locText',
             keyboard: const [
@@ -1251,7 +1266,7 @@ class RemoteGatewayService {
               ],
             ],
           ),
-        ).catchError((Object _) {}),
+        ),
       );
     }
     unawaited(
@@ -1720,11 +1735,25 @@ class RemoteGatewayService {
             ? '\n🌐 代理联动：已切换至【$_lastLinkedProxyNode】'
             : '\n🌐 代理联动：已就绪')
         : '';
+    final String readyFooter;
+    if (session.deadlineEpochMillis > 0) {
+      final remSec = max(
+        0,
+        (session.deadlineEpochMillis - DateTime.now().millisecondsSinceEpoch) ~/ 1000,
+      );
+      final remMin = remSec ~/ 60;
+      final remLeft = remSec % 60;
+      final countdown = remMin > 0 ? '$remMin 分 $remLeft 秒' : '$remLeft 秒';
+      readyFooter =
+          '👉 临时接码/保号卡片已就绪，现在可以前往目标平台接收验证码了（约 $countdown 后自动切回默认主卡【${session.defaultAlias}】）！';
+    } else {
+      readyFooter = '👉 卡片切换成功并已持久生效，现在可以前往目标平台接收验证码了！';
+    }
     unawaited(
-      _sendTelegramReply(
+      _sendTelegramReplyWithRetry(
         _TelegramReply(
           '📡 搜网就绪！\n已成功连接到基站$carrier$roaming$signal。$guardText$proxyStatusText\n\n'
-          '👉 卡片切换成功并已持久生效，现在可以前往目标平台接收验证码了！',
+          '$readyFooter',
           keyboard: const [
             [
               _TelegramButton('🏠 接码完成，切回默认主卡', 'cmd:back'),
@@ -1735,7 +1764,7 @@ class RemoteGatewayService {
             ],
           ],
         ),
-      ).catchError((Object _) {}),
+      ),
     );
     unawaited(
       Future<void>.delayed(const Duration(seconds: 3), () async {
@@ -1758,6 +1787,7 @@ class RemoteGatewayService {
         _session = _session!.copyWith(
           defaultIccid: savedDefault.iccid,
           defaultAlias: savedDefault.alias,
+          defaultChipSelector: savedDefault.chipSelector,
         );
         await _saveSession(_session);
       }
@@ -1828,7 +1858,7 @@ class RemoteGatewayService {
           final targetAlias = session?.targetAlias ?? '临时卡';
           final defaultAlias = session?.defaultAlias ?? '默认主卡';
           unawaited(
-            _sendTelegramReply(
+            _sendTelegramReplyWithRetry(
               _TelegramReply(
                 '🚨 自动切回默认主卡失败！\n'
                 '已连续尝试 ${_autoRevertRetryBackoffs.length + 1} 次仍无法从【$targetAlias】'
@@ -1843,7 +1873,7 @@ class RemoteGatewayService {
                   ],
                 ],
               ),
-            ).catchError((Object _) {}),
+            ),
           );
         }
       }));
@@ -2090,7 +2120,7 @@ class RemoteGatewayService {
           continue;
         }
         unawaited(
-          _sendTelegramReply(
+          _sendTelegramReplyWithRetry(
             _TelegramReply(
               '🛡️ 【定时保号任务自动触发】\n'
               '已按计划（每 ${rule.intervalDays} 天）自动切换至：【${res['target']}】。\n'
@@ -2102,7 +2132,7 @@ class RemoteGatewayService {
                 ],
               ],
             ),
-          ).catchError((Object _) {}),
+          ),
         );
         // Only one switch can be in flight; the rest wait for the next tick.
         break;
@@ -2702,26 +2732,7 @@ class RemoteGatewayService {
             );
           }
           if (reply != null) {
-            const retryDelays = <Duration>[
-              Duration(seconds: 2),
-              Duration(seconds: 5),
-            ];
-            var sent = false;
-            for (var attempt = 0; attempt <= retryDelays.length && !sent; attempt++) {
-              try {
-                await _sendTelegramReply(reply);
-                sent = true;
-              } catch (sendError) {
-                if (attempt < retryDelays.length) {
-                  _log.warning(
-                    'Failed to send telegram reply (attempt ${attempt + 1}), retrying in ${retryDelays[attempt].inSeconds}s: $sendError',
-                  );
-                  await Future<void>.delayed(retryDelays[attempt]);
-                } else {
-                  _log.warning('Telegram reply failed after retries: $sendError');
-                }
-              }
-            }
+            await _sendTelegramReplyWithRetry(reply);
             if (_session != null &&
                 _session!.state == 'waiting_for_service' &&
                 _networkStatus != null) {
@@ -2748,7 +2759,7 @@ class RemoteGatewayService {
           {'command': 'status', 'description': '📡 基带漫游、电量温度与芯片空间状态'},
           {'command': 'keepalive', 'description': '🛡️ 定时自动切卡保号管理'},
           {'command': 'kick', 'description': '⚡ 快速刷新基带重搜网络 (防跨国漫游搜网卡顿)'},
-          {'command': 'readers', 'description': '🔀 切换物理卡槽 / 读卡器 (SIM 1 / SIM 2)'},
+          {'command': 'readers', 'description': '🔀 切换物理卡槽 / 双芯片 (SIM 1 / SE0 / SE1)'},
           {'command': 'rename', 'description': '✏️ 修改卡片备注名 (例: /rename 2 英国卡)'},
           {'command': 'use', 'description': '🔄 持久切换卡位 (例: /use 2)'},
           {'command': 'use_temp', 'description': '⏱️ 临时接码5分钟后回主卡 (例: /use_temp 2)'},
@@ -3228,6 +3239,7 @@ class RemoteGatewayService {
     }
     buffer.writeln();
 
+    const maxButtonProfiles = 40;
     final rows = <List<_TelegramButton>>[];
     for (var i = 0; i < profiles.length; i++) {
       final p = profiles[i];
@@ -3243,18 +3255,25 @@ class RemoteGatewayService {
       final kaBadge = kaRule != null ? ' 🛡️[每${kaRule.intervalDays}天保号]' : '';
       buffer.writeln('[${i + 1}] $icon $alias (尾号 $suffix)$defBadge$kaBadge');
 
-      final shortName = _shortAlias(alias, maxLen: 20);
-      if (active) {
-        rows.add([
-          _TelegramButton('📌 设为主卡 #${i + 1}', 'cmd:default'),
-          _TelegramButton('✏️ 改名 #${i + 1}', 'ren_hint:${i + 1}'),
-        ]);
-      } else {
-        rows.add([
-          _TelegramButton('🔄 #${i + 1} $shortName', 'use:${i + 1}'),
-          _TelegramButton('⏱️ 5分接码 #${i + 1}', 'use_temp:${i + 1}'),
-        ]);
+      if (i < maxButtonProfiles) {
+        final shortName = _shortAlias(alias, maxLen: 20);
+        if (active) {
+          rows.add([
+            _TelegramButton('📌 设为主卡 #${i + 1}', 'cmd:default'),
+            _TelegramButton('✏️ 改名 #${i + 1}', 'ren_hint:${i + 1}'),
+          ]);
+        } else {
+          rows.add([
+            _TelegramButton('🔄 #${i + 1} $shortName', 'use:${i + 1}'),
+            _TelegramButton('⏱️ 5分接码 #${i + 1}', 'use_temp:${i + 1}'),
+          ]);
+        }
       }
+    }
+    if (profiles.length > maxButtonProfiles) {
+      buffer.writeln(
+        '\n⚠️ 快捷按钮仅展示前 $maxButtonProfiles 个卡位，更多卡位请直接发 /use <序号> 或 /use_temp <序号> 切换。',
+      );
     }
     buffer.writeln('\n💡 发二维码或 LPA:1\$... 可远程下卡；「⏱️ 5分接码」支持跨 SE0/SE1 5 分钟后自动切回默认主卡；删卡请发 /delete 序号：');
     if (otherEstkChip != null) {
@@ -3307,6 +3326,7 @@ class RemoteGatewayService {
       buffer.writeln('💳 当前读卡器：${_profiles.selectedReaderId}$chipSuffix');
     }
     buffer.writeln('到期后将自动切到目标卡（支持跨 SE0/SE1）漫游驻网 3 分钟，随后自动切回默认主卡。\n');
+    const maxButtonProfiles = 40;
     final rows = <List<_TelegramButton>>[];
     final currentIccids = <String>{};
     for (var i = 0; i < rawProfiles.length; i++) {
@@ -3319,17 +3339,26 @@ class RemoteGatewayService {
             .toIso8601String()
             .substring(0, 10);
         buffer.writeln('[${i + 1}] 🟢 ${p.alias}：每 ${rule.intervalDays} 天保号（下次：$nextDate）');
-        rows.add([
-          _TelegramButton('⚡ 立即保号 #${i + 1} $shortName', 'ka_now:${i + 1}'),
-          _TelegramButton('❌ 关闭 #${i + 1} 保号', 'ka_off:${i + 1}'),
-        ]);
+        if (i < maxButtonProfiles) {
+          rows.add([
+            _TelegramButton('⚡ 立即保号 #${i + 1} $shortName', 'ka_now:${i + 1}'),
+            _TelegramButton('❌ 关闭 #${i + 1} 保号', 'ka_off:${i + 1}'),
+          ]);
+        }
       } else {
         buffer.writeln('[${i + 1}] ⚪ ${p.alias}：未开启定时保号');
-        rows.add([
-          _TelegramButton('🛡️ 设 #${i + 1} 每90天保号', 'ka_set:${i + 1}:90'),
-          _TelegramButton('⚡ 立即保号 #${i + 1}', 'ka_now:${i + 1}'),
-        ]);
+        if (i < maxButtonProfiles) {
+          rows.add([
+            _TelegramButton('🛡️ 设 #${i + 1} 每90天保号', 'ka_set:${i + 1}:90'),
+            _TelegramButton('⚡ 立即保号 #${i + 1}', 'ka_now:${i + 1}'),
+          ]);
+        }
       }
+    }
+    if (rawProfiles.length > maxButtonProfiles) {
+      buffer.writeln(
+        '\n⚠️ 快捷按钮仅展示前 $maxButtonProfiles 个卡位，更多卡位请发 /keepalive <序号> <天数> 设置。',
+      );
     }
     final otherRules = rules.where((r) => !currentIccids.contains(r.iccid)).toList();
     if (otherRules.isNotEmpty) {
@@ -4652,6 +4681,30 @@ class RemoteGatewayService {
     });
   }
 
+  Future<void> _sendTelegramReplyWithRetry(_TelegramReply reply) async {
+    const retryDelays = <Duration>[
+      Duration(seconds: 2),
+      Duration(seconds: 5),
+    ];
+    for (var attempt = 0; attempt <= retryDelays.length; attempt++) {
+      try {
+        await _sendTelegramReply(reply);
+        return;
+      } catch (sendError) {
+        if (attempt < retryDelays.length && _running) {
+          _log.warning(
+            'Failed to send telegram reply (attempt ${attempt + 1}), '
+            'retrying in ${retryDelays[attempt].inSeconds}s: $sendError',
+          );
+          await Future<void>.delayed(retryDelays[attempt]);
+        } else {
+          _log.warning('Telegram reply failed after retries: $sendError');
+          return;
+        }
+      }
+    }
+  }
+
   Future<void> _sendTelegramReply(_TelegramReply reply) async {
     final config = _configuration;
     if (config?.webhookEndpoint != null && config?.webhookToken != null) {
@@ -4674,11 +4727,19 @@ class RemoteGatewayService {
     request.write(jsonEncode(reply.toPayload(chatId)));
     final response = await request.close().timeout(const Duration(seconds: 10));
     final body = await response.transform(utf8.decoder).join().timeout(const Duration(seconds: 10));
+    Object? decoded;
+    try {
+      decoded = jsonDecode(body);
+    } catch (_) {}
+    final description = decoded is Map ? decoded['description']?.toString() : null;
     if (response.statusCode < 200 || response.statusCode >= 300) {
+      _log.warning(
+        'Telegram sendMessage HTTP ${response.statusCode}: ${description ?? body}',
+      );
       throw const RemoteGatewayException('telegram_send_failed');
     }
-    final decoded = jsonDecode(body);
     if (decoded is! Map || decoded['ok'] != true) {
+      _log.warning('Telegram sendMessage rejected: ${description ?? body}');
       throw const RemoteGatewayException('telegram_send_failed');
     }
   }
@@ -5265,19 +5326,33 @@ class _TelegramReply {
     this.keyboard = const <List<_TelegramButton>>[],
   });
 
+  static const int _maxTelegramTextLength = 4000;
+  static const int _maxTelegramButtons = 96;
+
   final String text;
   final List<List<_TelegramButton>> keyboard;
 
-  Map<String, Object?> toPayload(String chatId) => {
-    'chat_id': chatId,
-    'text': text,
-    if (keyboard.isNotEmpty)
-      'reply_markup': {
-        'inline_keyboard': keyboard
-            .map((row) => row.map((btn) => btn.toJson()).toList())
-            .toList(),
-      },
-  };
+  Map<String, Object?> toPayload(String chatId) {
+    final safeText = text.length <= _maxTelegramTextLength
+        ? text
+        : '${text.substring(0, _maxTelegramTextLength - 16)}\n…（内容过长已截断）';
+    final safeKeyboard = <List<Map<String, Object?>>>[];
+    var buttonCount = 0;
+    for (final row in keyboard) {
+      if (row.isEmpty) continue;
+      if (buttonCount + row.length > _maxTelegramButtons) break;
+      safeKeyboard.add(row.map((btn) => btn.toJson()).toList());
+      buttonCount += row.length;
+    }
+    return {
+      'chat_id': chatId,
+      'text': safeText,
+      if (safeKeyboard.isNotEmpty)
+        'reply_markup': {
+          'inline_keyboard': safeKeyboard,
+        },
+    };
+  }
 }
 
 class _KeepAliveRule {

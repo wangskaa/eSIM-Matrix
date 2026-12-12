@@ -856,6 +856,7 @@ void main() {
             'omapi:SIM2': _FakeSlotCard.standardSim1WithTwoProfiles(),
           },
         );
+        await AppSettings().setLastSelectedReader('omapi:SIM1');
         final controller = LpaRemoteProfileControl(adapter: adapter);
         final service = RemoteGatewayService(
           smsRelay: const _NoopSmsRelay(),
@@ -946,6 +947,111 @@ void main() {
         expect(service.cardStateChange.value.estkAid, equals(_estkAidSe0));
       },
     );
+
+    test(
+      'renaming a profile after App UI chip switch emits live SE1 AID instead of stale SE0',
+      () async {
+        final adapter = _FakeDualSlotEstkAdapter(
+          slots: {
+            'omapi:SIM1': _FakeSlotCard.estkMax(),
+          },
+        );
+        final controller = LpaRemoteProfileControl(adapter: adapter);
+        final service = RemoteGatewayService(
+          smsRelay: const _NoopSmsRelay(),
+          profiles: controller,
+        );
+        await service.start();
+        addTearDown(service.stop);
+
+        // 1. Select SE0 via Telegram (sets cardStateChange.estkAid to SE0).
+        await service.selectReader('estk:SE0');
+        expect(service.cardStateChange.value.estkAid, equals(_estkAidSe0));
+
+        // 2. User manually switches to SE1 in App UI (updates AppSettings).
+        await AppSettings().setPreferredEstkAid(
+          'omapi:SIM1',
+          _estkAtr,
+          _estkAidSe1,
+        );
+
+        // 3. Rename profile #1 via Telegram -> cardStateChange must carry SE1, NOT stale SE0.
+        final renameRes = await service.renameProfile('1', 'SE1 Renamed HK');
+        expect(renameRes['newAlias'], equals('SE1 Renamed HK'));
+        expect(service.cardStateChange.value.estkAid, equals(_estkAidSe1));
+      },
+    );
+
+    test(
+      'deleting a profile removes its KeepAlive rule so no ghost rule remains',
+      () async {
+        final adapter = _FakeDualSlotEstkAdapter(
+          slots: {
+            'omapi:SIM1': _FakeSlotCard.estkMaxWithDisabledSe1(),
+          },
+        );
+        final controller = LpaRemoteProfileControl(adapter: adapter);
+        final service = RemoteGatewayService(
+          smsRelay: const _NoopSmsRelay(),
+          profiles: controller,
+        );
+        await service.start();
+        addTearDown(service.stop);
+
+        await service.selectReader('estk:SE1');
+        await service.setKeepAliveRule('SE1 Backup JP', intervalDays: 60);
+        expect(await service.listKeepAliveRules(), hasLength(1));
+
+        final pending = await service.requestDeleteProfile('SE1 Backup JP');
+        final token = '${pending['token']}';
+        final deleted = await service.confirmDeleteProfile(token);
+        expect(deleted['state'], equals('deleted'));
+        expect(await service.listKeepAliveRules(), isEmpty);
+      },
+    );
+
+    test(
+      '/list with >40 profiles caps buttons below Telegram 100-button limit and keeps bottom controls',
+      () async {
+        final adapter = _FakeDualSlotEstkAdapter(
+          slots: {
+            'omapi:SIM1': _FakeSlotCard.estkMaxWithManySe1Profiles(50),
+          },
+        );
+        final controller = LpaRemoteProfileControl(adapter: adapter);
+        final service = RemoteGatewayService(
+          smsRelay: const _NoopSmsRelay(),
+          profiles: controller,
+        );
+        await service.start();
+        addTearDown(service.stop);
+
+        final se1Reply = await service.handleTelegramUpdateForTesting({
+          'update_id': 120,
+          'callback_query': {
+            'id': 'cb_many_profiles',
+            'from': {'id': 10000001, 'is_bot': false},
+            'message': {
+              'chat': {'id': 10000001, 'type': 'private'},
+            },
+            'data': 'reader:estk:SE1',
+          },
+        }, chatId);
+        final text = '${se1Reply!['text']}';
+        expect(text.length, lessThanOrEqualTo(4000));
+        expect(text, contains('快捷按钮仅展示前 40 个卡位'));
+
+        final keyboard =
+            ((se1Reply['reply_markup'] as Map)['inline_keyboard'] as List);
+        final allButtons = keyboard.expand((row) => row as List).toList();
+        expect(allButtons.length, lessThanOrEqualTo(96));
+        final callbacks = allButtons
+            .map((btn) => '${(btn as Map)['callback_data']}')
+            .toList();
+        expect(callbacks, contains('reader:estk:SE0'));
+        expect(callbacks, contains('cmd:readers'));
+      },
+    );
   });
 }
 
@@ -994,7 +1100,7 @@ class _FakeProfileEntry {
   });
 
   final String iccidBcdHex;
-  final String nickname;
+  String nickname;
   bool enabled;
 }
 
@@ -1115,6 +1221,36 @@ class _FakeSlotCard {
           enabled: false,
         ),
       ],
+    );
+    return _FakeSlotCard(
+      atr: _estkAtr,
+      chipsByAid: {
+        _estkAidSe0: se0,
+        _estkAidSe1: se1,
+        _standardIsdrAid: se0,
+      },
+    );
+  }
+
+  factory _FakeSlotCard.estkMaxWithManySe1Profiles(int count) {
+    final se0 = _FakeChipData(
+      eidHex: _eidSe0,
+      iccidBcdHex: '98100000000000000010',
+      nickname: 'SE0 Primary UK',
+    );
+    final se1Profiles = List<_FakeProfileEntry>.generate(
+      count,
+      (i) => _FakeProfileEntry(
+        iccidBcdHex: '9810000000000001${(i + 10).toString().padLeft(4, '0')}',
+        nickname: 'SE1 Card #${i + 1}',
+        enabled: i == 0,
+      ),
+    );
+    final se1 = _FakeChipData(
+      eidHex: _eidSe1,
+      iccidBcdHex: se1Profiles.first.iccidBcdHex,
+      nickname: se1Profiles.first.nickname,
+      profiles: se1Profiles,
     );
     return _FakeSlotCard(
       atr: _estkAtr,
@@ -1299,6 +1435,56 @@ class _FakeEstkChannel implements Channel {
         }
         final payload = const EnableProfileResponse(
           enableResult: EnableProfileResponse_enableResult.ok,
+        ).encode();
+        return _withSw9000(payload);
+      }
+      // BF29: SetNicknameRequest
+      if (data[0] == 0xBF && data[1] == 0x29) {
+        final req = SetNicknameRequest.decode(data);
+        final targetBytes = req.iccid;
+        final targetHex = targetBytes == null
+            ? null
+            : HexUtils.bytesToHex(targetBytes).toUpperCase();
+        final matched = targetHex == null
+            ? null
+            : _chip.profiles
+                  .where((p) => p.iccidBcdHex.toUpperCase() == targetHex)
+                  .firstOrNull;
+        if (matched == null) {
+          final payload = const SetNicknameResponse(
+            setNicknameResult:
+                SetNicknameResponse_setNicknameResult.iccidNotFound,
+          ).encode();
+          return _withSw9000(payload);
+        }
+        matched.nickname = req.profileNickname ?? matched.nickname;
+        final payload = const SetNicknameResponse(
+          setNicknameResult: SetNicknameResponse_setNicknameResult.ok,
+        ).encode();
+        return _withSw9000(payload);
+      }
+      // BF33: DeleteProfileRequest
+      if (data[0] == 0xBF && data[1] == 0x33) {
+        final req = DeleteProfileRequest.decode(data);
+        final targetBytes = req.iccid;
+        final targetHex = targetBytes == null
+            ? null
+            : HexUtils.bytesToHex(targetBytes).toUpperCase();
+        final idx = targetHex == null
+            ? -1
+            : _chip.profiles.indexWhere(
+                (p) => p.iccidBcdHex.toUpperCase() == targetHex,
+              );
+        if (idx < 0) {
+          final payload = const DeleteProfileResponse(
+            deleteResult:
+                DeleteProfileResponse_deleteResult.iccidOrAidNotFound,
+          ).encode();
+          return _withSw9000(payload);
+        }
+        _chip.profiles.removeAt(idx);
+        final payload = const DeleteProfileResponse(
+          deleteResult: DeleteProfileResponse_deleteResult.ok,
         ).encode();
         return _withSw9000(payload);
       }

@@ -167,9 +167,16 @@ jobs:
           flutter pub get
           dart analyze
           TEST_TARGETS="test/services/remote_gateway_service_test.dart"
-          if [ -f test/services/estk_max_telegram_switch_test.dart ]; then
-            TEST_TARGETS="test/services/estk_max_telegram_switch_test.dart $TEST_TARGETS"
-          fi
+          for extra_test in \
+            test/services/estk_max_telegram_switch_test.dart \
+            test/services/remote_gateway_dashboard_test.dart \
+            test/services/profile_proxy_binding_test.dart \
+            test/services/update_feed_selection_test.dart \
+            test/services/update_feed_test.dart; do
+            if [ -f "$extra_test" ]; then
+              TEST_TARGETS="$extra_test $TEST_TARGETS"
+            fi
+          done
           flutter test $TEST_TARGETS
 
       - name: Fetch public community ARA-M keystores (9eSIM & SakuraSIM)

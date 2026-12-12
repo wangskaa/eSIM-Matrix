@@ -324,6 +324,8 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
         onStatus: onStatus,
       );
       _cachedProfiles = null;
+      _cachedResourceInfo = null;
+      _resourceCachedAt = null;
       return result.iccid ?? '';
     } finally {
       ForegroundCardSession.end();
@@ -376,6 +378,8 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
         }
       });
       _cachedProfiles = null;
+      _cachedResourceInfo = null;
+      _resourceCachedAt = null;
     } finally {
       ForegroundCardSession.end();
     }
