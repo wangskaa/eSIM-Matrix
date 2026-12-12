@@ -594,6 +594,11 @@ class _ProfilesScreenState extends State<ProfilesScreen>
     AppSettings().addListener(_onSettingsChanged);
     BleManager().addListener(_onBleManagerChanged);
     NotificationService().isProcessing.addListener(_onProcessingChanged);
+    _lastHandledRemoteCardVersion =
+        RemoteGatewayService.instance.cardStateChange.value.version;
+    RemoteGatewayService.instance.cardStateChange.addListener(
+      _onRemoteCardStateChanged,
+    );
 
     // _adapter.addListener(_onAdapterEvent);
 
@@ -668,7 +673,11 @@ class _ProfilesScreenState extends State<ProfilesScreen>
     _switchingTimer?.cancel();
     ProfilesScreen.isSwitchingGlobal = false;
     _simChangeDebounce?.cancel();
+    _remoteSyncDebounce?.cancel();
     _simChangeSub?.cancel();
+    RemoteGatewayService.instance.cardStateChange.removeListener(
+      _onRemoteCardStateChanged,
+    );
     BleManager().removeListener(_onBleManagerChanged);
     AppSettings().removeListener(_onSettingsChanged);
     NotificationService().isProcessing.removeListener(_onProcessingChanged);
@@ -977,10 +986,110 @@ class _ProfilesScreenState extends State<ProfilesScreen>
     return _keyMap[key]!;
   }
 
+  int _lastHandledRemoteCardVersion = 0;
+  bool _isAppInForeground = true;
+  bool _pendingRemoteSyncOnResume = false;
+  String? _pendingRemoteEstkAid;
+  Timer? _remoteSyncDebounce;
+
+  void _onRemoteCardStateChanged() {
+    if (!mounted) return;
+    final event = RemoteGatewayService.instance.cardStateChange.value;
+    if (event.version <= _lastHandledRemoteCardVersion) return;
+    final remoteAid = event.estkAid;
+    if (remoteAid != null) {
+      if (remoteAid.isEmpty) {
+        _pendingRemoteEstkAid = null;
+      } else if (event.readerId == null ||
+          event.readerId!.isEmpty ||
+          event.readerId == _selectedReader?.id) {
+        _pendingRemoteEstkAid = remoteAid;
+      }
+    }
+    if (!_isAppInForeground) {
+      _pendingRemoteSyncOnResume = true;
+      return;
+    }
+    _remoteSyncDebounce?.cancel();
+    _remoteSyncDebounce = Timer(const Duration(milliseconds: 900), () {
+      if (!mounted) return;
+      _applyRemoteCardStateSync();
+    });
+  }
+
+  void _applyRemoteCardStateSync() {
+    if (!mounted) return;
+    final event = RemoteGatewayService.instance.cardStateChange.value;
+    if (event.version <= _lastHandledRemoteCardVersion) return;
+    if (_isSwitching ||
+        ProfilesScreen.isSwitchingGlobal ||
+        _loading ||
+        ForegroundCardSession.isOpen) {
+      _pendingRemoteSyncOnResume = true;
+      _remoteSyncDebounce?.cancel();
+      _remoteSyncDebounce = Timer(const Duration(seconds: 2), () {
+        if (mounted && _isAppInForeground) {
+          _applyRemoteCardStateSync();
+        }
+      });
+      return;
+    }
+
+    _lastHandledRemoteCardVersion = event.version;
+    _pendingRemoteSyncOnResume = false;
+
+    final targetReaderId = event.readerId;
+    if (targetReaderId != null &&
+        targetReaderId.isNotEmpty &&
+        _selectedReader?.id != targetReaderId) {
+      final matchedIdx = _readers.indexWhere((r) => r.id == targetReaderId);
+      if (matchedIdx != -1) {
+        final matched = _readers[matchedIdx];
+        final remoteAid = event.estkAid;
+        if (remoteAid != null && remoteAid.isNotEmpty) {
+          _pendingRemoteEstkAid = remoteAid;
+          _manager.setWorkingAid(matched.id, remoteAid);
+          matched.isEstkMax = true;
+        } else {
+          _pendingRemoteEstkAid = null;
+        }
+        if (_tabController != null && matchedIdx < _tabController!.length) {
+          _tabController!.animateTo(matchedIdx);
+        }
+        unawaited(_selectReader(matched));
+        return;
+      }
+    }
+
+    final reader = _selectedReader;
+    if (reader == null) return;
+    final remoteAid = event.estkAid;
+    if (remoteAid != null && remoteAid.isNotEmpty) {
+      _pendingRemoteEstkAid = remoteAid;
+      _manager.setWorkingAid(reader.id, remoteAid);
+      if (!reader.isEstkMax) {
+        setState(() {
+          reader.isEstkMax = true;
+        });
+      }
+    } else if (_adapter.connectedReader?.id == reader.id) {
+      final atr = _adapter.lastAtr ?? '';
+      final persisted = atr.isEmpty
+          ? null
+          : AppSettings().getPreferredEstkAid(reader.id, atr)?.toUpperCase();
+      if (persisted != null && persisted.isNotEmpty) {
+        _pendingRemoteEstkAid = persisted;
+        _manager.setWorkingAid(reader.id, persisted);
+      }
+    }
+    unawaited(_listProfiles());
+  }
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden) {
+      _isAppInForeground = false;
       unawaited(
         _adapter.setAppInBackground(true).catchError((Object error) {
           _log.warning(
@@ -990,10 +1099,21 @@ class _ProfilesScreenState extends State<ProfilesScreen>
       );
     }
     if (state == AppLifecycleState.resumed) {
+      _isAppInForeground = true;
       unawaited(_adapter.setAppInBackground(false));
       _log.info("App resumed, refreshing readers and checking for deep links");
       // Reload readers when app returns to foreground (e.g. after USB permission dialog)
       _loadReaders(skipLoading: true);
+      if (_pendingRemoteSyncOnResume ||
+          RemoteGatewayService.instance.cardStateChange.value.version >
+              _lastHandledRemoteCardVersion) {
+        _remoteSyncDebounce?.cancel();
+        _remoteSyncDebounce = Timer(const Duration(milliseconds: 500), () {
+          if (mounted && _isAppInForeground) {
+            _applyRemoteCardStateSync();
+          }
+        });
+      }
       // Manually check for a deep link in case the OS event was delivered during pause
       DeepLinkService().checkInitialLink();
     }
@@ -1747,6 +1867,11 @@ class _ProfilesScreenState extends State<ProfilesScreen>
           // Ensure reader is still the selected one or at least the one we started with
           await _adapter.connect(reader);
           connectedAtr = _adapter.lastAtr;
+          if (_pendingRemoteEstkAid != null &&
+              _pendingRemoteEstkAid!.isNotEmpty) {
+            _manager.setWorkingAid(reader.id, _pendingRemoteEstkAid!);
+            _pendingRemoteEstkAid = null;
+          }
           if (reopenHal) await _adapter.reconnect();
         } finally {
           _adapter.connectProgress.removeListener(showConnectStep);

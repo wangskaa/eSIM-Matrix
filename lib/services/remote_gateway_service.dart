@@ -4,7 +4,7 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
-import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'package:flutter/foundation.dart' show ValueNotifier, visibleForTesting;
 import 'package:logging/logging.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -112,6 +112,18 @@ bool shouldRunAutomaticSmsRetry({
   required Duration interval,
 }) => lastAttempt == null || now.difference(lastAttempt) >= interval;
 
+class RemoteCardStateChange {
+  const RemoteCardStateChange({
+    required this.version,
+    this.readerId,
+    this.estkAid,
+  });
+
+  final int version;
+  final String? readerId;
+  final String? estkAid;
+}
+
 class RemoteGatewayException implements Exception {
   const RemoteGatewayException(this.code);
 
@@ -153,6 +165,45 @@ class RemoteGatewayService {
   static const String _keepAliveKey = 'remote_gateway.keepalive.v1';
   static final Logger _log = Logger('RemoteGatewayService');
 
+  static const String _estkAidSe0 = 'A06573746B6D65FFFF4953442D522030';
+  static const String _estkAidSe1 = 'A06573746B6D65FFFF4953442D522031';
+
+  /// Emits whenever a remote (Telegram / REST) command changes the active
+  /// reader, ESTK chip, or eSIM profile state so foreground UI stays in sync.
+  final ValueNotifier<RemoteCardStateChange> cardStateChange =
+      ValueNotifier<RemoteCardStateChange>(
+        const RemoteCardStateChange(version: 0),
+      );
+
+  static String? _estkAidForChipSelector(String? selector) {
+    return switch (selector?.toLowerCase()) {
+      'estk:se0' => _estkAidSe0,
+      'estk:se1' => _estkAidSe1,
+      _ => null,
+    };
+  }
+
+  void _notifyCardStateChanged({String? readerId, String? estkAid}) {
+    final prev = cardStateChange.value;
+    cardStateChange.value = RemoteCardStateChange(
+      version: prev.version + 1,
+      readerId: readerId ?? _profiles.selectedReaderId ?? prev.readerId,
+      estkAid: estkAid ?? prev.estkAid,
+    );
+  }
+
+  Future<String?> _currentChipSelector() async {
+    try {
+      final readers = await _profiles.listReaders();
+      final activeChip = readers
+          .where((r) => r.id.toLowerCase().startsWith('estk:') && r.selected)
+          .firstOrNull;
+      return activeChip?.id;
+    } catch (_) {
+      return null;
+    }
+  }
+
   final SmsRelayService _smsRelay;
   final RemoteProfileControl _profiles;
 
@@ -171,7 +222,7 @@ class RemoteGatewayService {
   int _telegramPollGeneration = 0;
 
   static HttpClient _createTelegramHttpClient() =>
-      HttpClient()..connectionTimeout = const Duration(seconds: 5);
+      HttpClient()..connectionTimeout = const Duration(seconds: 10);
   Future<void> _operationTail = Future<void>.value();
   HttpServer? _server;
   HttpServer? _loopbackServer;
@@ -366,10 +417,19 @@ class RemoteGatewayService {
     try {
       registeredChats = await TelegramRegistry.instance.subscriberCount();
     } catch (_) {}
+    String? activeChipName;
+    try {
+      final readers = await _profiles.listReaders();
+      activeChipName = readers
+          .where((r) => r.id.toLowerCase().startsWith('estk:') && r.selected)
+          .firstOrNull
+          ?.name;
+    } catch (_) {}
     return {
       'gateway': _running ? 'running' : 'stopped',
       'apiUrl': apiUrl,
       'selectedReader': _profiles.selectedReaderId,
+      if (activeChipName != null) 'selectedChip': activeChipName,
       'defaultProfile': savedDefault?.alias,
       'registeredChats': registeredChats,
       'card': cardInfo.toJson(),
@@ -428,10 +488,12 @@ class RemoteGatewayService {
     final profile = active.single;
     final readerId = _profiles.selectedReaderId;
     if (readerId == null) throw const RemoteGatewayException('reader_not_selected');
+    final chipSelector = await _currentChipSelector();
     await _saveDefault(_RemoteDefault(
       iccid: profile.iccid,
       alias: profile.alias,
       readerId: readerId,
+      chipSelector: chipSelector,
     ));
     if (_session != null) {
       if (_session!.targetIccid == profile.iccid &&
@@ -447,6 +509,7 @@ class RemoteGatewayService {
         _session = _session!.copyWith(
           defaultIccid: profile.iccid,
           defaultAlias: profile.alias,
+          defaultChipSelector: chipSelector,
         );
         await _saveSession(_session);
       }
@@ -479,6 +542,7 @@ class RemoteGatewayService {
           iccid: savedDefault.iccid,
           alias: cleanAlias,
           readerId: savedDefault.readerId,
+          chipSelector: savedDefault.chipSelector,
         ),
       );
     }
@@ -499,6 +563,7 @@ class RemoteGatewayService {
       rules[ruleIdx] = rules[ruleIdx].copyWith(alias: cleanAlias);
       await _saveKeepAliveRules(rules);
     }
+    _notifyCardStateChanged();
     return {
       'state': 'renamed',
       'iccid': target.iccid,
@@ -517,6 +582,12 @@ class RemoteGatewayService {
         if (!_running) throw const RemoteGatewayException('gateway_stopped');
         try {
           final selected = await _profiles.selectReader(selector);
+          final chipAid = _estkAidForChipSelector(selected.id);
+          if (chipAid != null) {
+            _notifyCardStateChanged(estkAid: chipAid);
+          } else {
+            _notifyCardStateChanged(readerId: selected.id, estkAid: '');
+          }
           return {
             'state': 'reader_selected',
             'id': selected.id,
@@ -613,6 +684,7 @@ class RemoteGatewayService {
       confirmationCode: confirmationCode,
       onStatus: onStatus,
     );
+    _notifyCardStateChanged();
     return {
       'state': 'downloaded',
       'iccid': iccid,
@@ -694,6 +766,7 @@ class RemoteGatewayService {
       throw const RemoteGatewayException('cannot_delete_default_profile');
     }
     await _profiles.deleteProfile(pending.iccid);
+    _notifyCardStateChanged();
     return {
       'state': 'deleted',
       'target': pending.alias,
@@ -746,33 +819,53 @@ class RemoteGatewayService {
       return {'state': 'already_active', 'target': target.alias};
     }
 
+    final currentChip = await _currentChipSelector();
     final existingDefault = await _loadDefault();
     if (existingDefault != null && existingDefault.readerId != readerId) {
       throw const RemoteGatewayException('default_profile_reader_mismatch');
     }
     final defaultOnCurrentChip = existingDefault != null &&
         profiles.any((profile) => profile.iccid == existingDefault.iccid);
+    final canCrossChipRevert = existingDefault != null &&
+        existingDefault.chipSelector != null &&
+        existingDefault.chipSelector!.isNotEmpty &&
+        existingDefault.chipSelector!.toLowerCase() !=
+            currentChip?.toLowerCase();
     late final _RemoteDefault savedDefault;
     if (existingDefault != null && defaultOnCurrentChip) {
+      if (existingDefault.chipSelector == null && currentChip != null) {
+        savedDefault = _RemoteDefault(
+          iccid: existingDefault.iccid,
+          alias: existingDefault.alias,
+          readerId: existingDefault.readerId,
+          chipSelector: currentChip,
+        );
+        await _saveDefault(savedDefault);
+      } else {
+        savedDefault = existingDefault;
+      }
+    } else if (canCrossChipRevert) {
+      // Default card lives on the other SE chip of the same dual-SE slot:
+      // keep it as the rollback target so 5-min temporary switches & /back
+      // automatically switch back to the default chip and re-enable it.
       savedDefault = existingDefault;
     } else if (active.length == 1) {
-      // Switched between ESTK MAX SE0 <-> SE1 on the same physical slot (or
-      // physically swapped cards): bind rollback to the currently active
-      // profile on this chip so auto-revert never fails with profile_not_found.
       final current = active.single;
       savedDefault = _RemoteDefault(
         iccid: current.iccid,
         alias: current.alias,
         readerId: readerId,
+        chipSelector: currentChip,
       );
       await _saveDefault(savedDefault);
     } else if (duration == null) {
-      // Standby ESTK chip with 0 enabled profiles: allow permanent enable
-      // and adopt the newly enabled target as this chip's default profile.
+      // Standby chip with 0 enabled profiles and no cross-chip default:
+      // allow permanent enable and adopt the target as default.
       savedDefault = _RemoteDefault(
         iccid: target.iccid,
         alias: target.alias,
         readerId: readerId,
+        chipSelector: currentChip,
       );
       await _saveDefault(savedDefault);
     } else {
@@ -797,6 +890,7 @@ class RemoteGatewayService {
       targetAlias: target.alias,
       defaultIccid: savedDefault.iccid,
       defaultAlias: savedDefault.alias,
+      defaultChipSelector: savedDefault.chipSelector,
       readerId: readerId,
       deadlineEpochMillis: deadlineMillis,
     );
@@ -854,6 +948,10 @@ class RemoteGatewayService {
     await _applyDataGuard(preferredSlot: _profiles.networkSlotIndex);
     _switchCompletedAtMillis = DateTime.now().millisecondsSinceEpoch;
     await _recordSwitchTime();
+    _notifyCardStateChanged(
+      readerId: readerId,
+      estkAid: _estkAidForChipSelector(currentChip),
+    );
     _session = _session!.copyWith(state: 'waiting_for_service');
     await _saveSession(_session);
     if (deadline != null) {
@@ -917,8 +1015,39 @@ class RemoteGatewayService {
     final targetDefaultIccid = savedDefault?.iccid ?? session?.defaultIccid;
     final targetDefaultAlias =
         savedDefault?.alias ?? session?.defaultAlias ?? '默认主卡';
+    final targetDefaultReader = session?.readerId ?? savedDefault?.readerId;
+    final targetDefaultChip =
+        session?.defaultChipSelector ?? savedDefault?.chipSelector;
     if (targetDefaultIccid == null) {
       return {'state': 'reverted', 'profile': targetDefaultAlias};
+    }
+    if (targetDefaultReader != null &&
+        targetDefaultReader.isNotEmpty &&
+        _profiles.selectedReaderId != null &&
+        _profiles.selectedReaderId != targetDefaultReader) {
+      await _profiles.selectReader(targetDefaultReader);
+    }
+    if (targetDefaultChip != null && targetDefaultChip.isNotEmpty) {
+      final activeChip = await _currentChipSelector();
+      if (activeChip == null ||
+          activeChip.toLowerCase() != targetDefaultChip.toLowerCase()) {
+        for (var attempt = 0; attempt < 2; attempt++) {
+          try {
+            await _profiles.selectReader(targetDefaultChip);
+            break;
+          } catch (error) {
+            if (attempt == 1 || !isTransientProfileSwitchError(error)) rethrow;
+            await Future<void>.delayed(const Duration(seconds: 2));
+          }
+        }
+        final chipAid = _estkAidForChipSelector(targetDefaultChip);
+        if (chipAid != null) {
+          _notifyCardStateChanged(
+            readerId: targetDefaultReader,
+            estkAid: chipAid,
+          );
+        }
+      }
     }
     if (session == null) {
       final profiles = await _profiles.listProfiles();
@@ -940,6 +1069,7 @@ class RemoteGatewayService {
         if (AppSettings().mockLocationAutoRestore) {
           await stopMockLocation().catchError((Object _) => false);
         }
+        _notifyCardStateChanged();
       }
       return {'state': 'reverted', 'profile': targetDefaultAlias};
     }
@@ -954,6 +1084,7 @@ class RemoteGatewayService {
       rethrow;
     }
     await _recordSwitchTime();
+    _notifyCardStateChanged();
     await _restoreDataGuard(
       subscriptionId: session.guardSubscriptionId,
       dataEnabled: session.guardDataEnabledBefore,
@@ -2448,15 +2579,24 @@ class RemoteGatewayService {
             );
           }
           if (reply != null) {
-            try {
-              await _sendTelegramReply(reply);
-            } catch (sendError) {
-              _log.warning('Failed to send telegram reply, retrying once: $sendError');
-              await Future<void>.delayed(const Duration(seconds: 2));
+            const retryDelays = <Duration>[
+              Duration(seconds: 2),
+              Duration(seconds: 5),
+            ];
+            var sent = false;
+            for (var attempt = 0; attempt <= retryDelays.length && !sent; attempt++) {
               try {
                 await _sendTelegramReply(reply);
-              } catch (retryError) {
-                _log.warning('Telegram reply retry failed: $retryError');
+                sent = true;
+              } catch (sendError) {
+                if (attempt < retryDelays.length) {
+                  _log.warning(
+                    'Failed to send telegram reply (attempt ${attempt + 1}), retrying in ${retryDelays[attempt].inSeconds}s: $sendError',
+                  );
+                  await Future<void>.delayed(retryDelays[attempt]);
+                } else {
+                  _log.warning('Telegram reply failed after retries: $sendError');
+                }
               }
             }
             if (_session != null &&
@@ -2869,7 +3009,7 @@ class RemoteGatewayService {
     ],
   ];
 
-  static String _shortAlias(String raw, {int maxLen = 12}) {
+  static String _shortAlias(String raw, {int maxLen = 24}) {
     final clean = raw.trim();
     if (clean.length <= maxLen) return clean;
     return '${clean.substring(0, maxLen - 1)}…';
@@ -2930,10 +3070,31 @@ class RemoteGatewayService {
       buffer.writeln('💳 当前读卡器：${_profiles.selectedReaderId}$chipSuffix');
     }
     if (savedDefault != null) {
-      final defaultOnCurrentList =
-          rawProfiles.any((p) => p.iccid == savedDefault.iccid);
-      final chipHint = defaultOnCurrentList ? '' : '（位于其他芯片/卡槽）';
-      buffer.writeln('🏠 默认回滚主卡：【${savedDefault.alias}】$chipHint');
+      final matchedDefault =
+          rawProfiles.where((p) => p.iccid == savedDefault.iccid).firstOrNull;
+      final defaultDisplayAlias = matchedDefault?.alias ?? savedDefault.alias;
+      final resolvedChipSelector =
+          savedDefault.chipSelector ?? (matchedDefault != null ? activeEstkChip?.id : null);
+      if (matchedDefault != null &&
+          (matchedDefault.alias != savedDefault.alias ||
+              resolvedChipSelector != savedDefault.chipSelector)) {
+        await _saveDefault(
+          _RemoteDefault(
+            iccid: savedDefault.iccid,
+            alias: matchedDefault.alias,
+            readerId: savedDefault.readerId,
+            chipSelector: resolvedChipSelector,
+          ),
+        );
+      }
+      final chipHint = matchedDefault != null
+          ? ''
+          : switch (savedDefault.chipSelector?.toLowerCase()) {
+              'estk:se0' => '（位于 SE0 主芯片）',
+              'estk:se1' => '（位于 SE1 副芯片）',
+              _ => '（位于其他芯片/卡槽）',
+            };
+      buffer.writeln('🏠 默认回滚主卡：【$defaultDisplayAlias】$chipHint');
     }
     if (cardInfo.freeNonVolatileMemoryBytes != null) {
       final kb = (cardInfo.freeNonVolatileMemoryBytes! / 1024.0).toStringAsFixed(1);
@@ -2959,21 +3120,20 @@ class RemoteGatewayService {
       final kaBadge = kaRule != null ? ' 🛡️[每${kaRule.intervalDays}天保号]' : '';
       buffer.writeln('[${i + 1}] $icon $alias (尾号 $suffix)$defBadge$kaBadge');
 
-      final shortName = _shortAlias(alias);
+      final shortName = _shortAlias(alias, maxLen: 20);
       if (active) {
         rows.add([
-          _TelegramButton('📌 设 #${i + 1} $shortName 为主卡', 'cmd:default'),
+          _TelegramButton('📌 设为主卡 #${i + 1}', 'cmd:default'),
           _TelegramButton('✏️ 改名 #${i + 1}', 'ren_hint:${i + 1}'),
         ]);
       } else {
         rows.add([
-          _TelegramButton('🔄 启用 #${i + 1} $shortName', 'use:${i + 1}'),
+          _TelegramButton('🔄 #${i + 1} $shortName', 'use:${i + 1}'),
           _TelegramButton('⏱️ 5分接码 #${i + 1}', 'use_temp:${i + 1}'),
-          _TelegramButton('🗑️ 删 #${i + 1}', 'del:${i + 1}'),
         ]);
       }
     }
-    buffer.writeln('\n💡 支持直接发送 eSIM 二维码图片或粘贴 LPA:1\$... 远程下卡；点击「⏱️ 5分接码」切卡后将在 5 分钟后自动切回默认主卡：');
+    buffer.writeln('\n💡 发二维码或 LPA:1\$... 可远程下卡；「⏱️ 5分接码」支持跨 SE0/SE1 5 分钟后自动切回默认主卡；删卡请发 /delete 序号：');
     if (otherEstkChip != null) {
       rows.add([
         _TelegramButton(
@@ -3653,7 +3813,7 @@ class RemoteGatewayService {
           } on RemoteGatewayException catch (e) {
             if (e.code == 'estk_chip_unavailable') {
               return const _TelegramReply(
-                '⚠️ 当前卡片不支持切换到该 ESTK 芯片（可能为单芯片卡或副芯片未响应），已保留原有设置。',
+                '⚠️ 当前卡片不支持切换到目标芯片（可能为单芯片卡或副芯片未响应），已保留原有设置。',
                 keyboard: [
                   [
                     _TelegramButton('🔀 查看读卡器列表', 'cmd:readers'),
@@ -3782,7 +3942,7 @@ class RemoteGatewayService {
         case 'delete':
           if (argument.isEmpty) {
             return await _buildListReply(
-              prefixHeader: '🗑️ 请在下方列表点击对应未激活卡片右侧的「🗑️ 删 #序号」发起安全二步删卡：',
+              prefixHeader: '🗑️ 请查看下方序号后发送 /delete 序号（例如 /delete 1）发起安全二步删卡：',
             );
           }
           final slotIndex = int.tryParse(argument);
@@ -3961,7 +4121,9 @@ class RemoteGatewayService {
     final lines = <String>[];
     lines.add('📱 网关状态：${value['gateway'] == 'running' ? '🟢 正在运行' : '⚪ 已停止'}');
     if (value['selectedReader'] != null) {
-      lines.add('💳 当前卡槽/读卡器：${value['selectedReader']}');
+      final chip = value['selectedChip'];
+      final chipSuffix = chip is String && chip.isNotEmpty ? ' · $chip' : '';
+      lines.add('💳 当前卡槽/读卡器：${value['selectedReader']}$chipSuffix');
     }
     if (value['defaultProfile'] != null) {
       lines.add('🏠 默认主卡：${value['defaultProfile']}');
@@ -4690,13 +4852,24 @@ function startTimer(){
 }
 
 class _RemoteDefault {
-  const _RemoteDefault({required this.iccid, required this.alias, required this.readerId});
+  const _RemoteDefault({
+    required this.iccid,
+    required this.alias,
+    required this.readerId,
+    this.chipSelector,
+  });
 
   final String iccid;
   final String alias;
   final String readerId;
+  final String? chipSelector;
 
-  Map<String, Object?> toJson() => {'iccid': iccid, 'alias': alias, 'readerId': readerId};
+  Map<String, Object?> toJson() => {
+    'iccid': iccid,
+    'alias': alias,
+    'readerId': readerId,
+    if (chipSelector != null) 'chipSelector': chipSelector,
+  };
 
   factory _RemoteDefault.fromJson(Object? value) {
     if (value is! Map) throw const FormatException('invalid default profile');
@@ -4708,6 +4881,7 @@ class _RemoteDefault {
       iccid: map['iccid']! as String,
       alias: map['alias']! as String,
       readerId: map['readerId']! as String,
+      chipSelector: map['chipSelector'] is String ? map['chipSelector']! as String : null,
     );
   }
 }
@@ -4719,6 +4893,7 @@ class _RemoteSession {
     required this.targetAlias,
     required this.defaultIccid,
     required this.defaultAlias,
+    this.defaultChipSelector,
     required this.readerId,
     required this.deadlineEpochMillis,
     this.guardSubscriptionId,
@@ -4732,6 +4907,7 @@ class _RemoteSession {
   final String targetAlias;
   final String defaultIccid;
   final String defaultAlias;
+  final String? defaultChipSelector;
   final String readerId;
   final int deadlineEpochMillis;
 
@@ -4747,6 +4923,7 @@ class _RemoteSession {
     String? targetAlias,
     String? defaultIccid,
     String? defaultAlias,
+    Object? defaultChipSelector = _absent,
     Object? guardSubscriptionId = _absent,
     Object? guardDataEnabledBefore = _absent,
     Object? guardRoamingEnabledBefore = _absent,
@@ -4757,6 +4934,9 @@ class _RemoteSession {
     targetAlias: targetAlias ?? this.targetAlias,
     defaultIccid: defaultIccid ?? this.defaultIccid,
     defaultAlias: defaultAlias ?? this.defaultAlias,
+    defaultChipSelector: defaultChipSelector == _absent
+        ? this.defaultChipSelector
+        : defaultChipSelector as String?,
     readerId: readerId,
     deadlineEpochMillis: deadlineEpochMillis,
     guardSubscriptionId: guardSubscriptionId == _absent
@@ -4777,6 +4957,7 @@ class _RemoteSession {
     'targetAlias': targetAlias,
     'defaultIccid': defaultIccid,
     'defaultAlias': defaultAlias,
+    if (defaultChipSelector != null) 'defaultChipSelector': defaultChipSelector,
     'readerId': readerId,
     'deadlineEpochMillis': deadlineEpochMillis,
     'guardSubscriptionId': guardSubscriptionId,
@@ -4803,6 +4984,9 @@ class _RemoteSession {
       targetAlias: map['targetAlias']! as String,
       defaultIccid: map['defaultIccid']! as String,
       defaultAlias: map['defaultAlias']! as String,
+      defaultChipSelector: map['defaultChipSelector'] is String
+          ? map['defaultChipSelector']! as String
+          : null,
       readerId: map['readerId']! as String,
       deadlineEpochMillis: map['deadlineEpochMillis']! as int,
       guardSubscriptionId: map['guardSubscriptionId'] is int

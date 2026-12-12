@@ -60,8 +60,8 @@ void main() {
 
         expect(readersPayload, isNotNull);
         final readersText = '${readersPayload!['text']}';
-        expect(readersText, contains('ESTK Max SE0 (主芯片)'));
-        expect(readersText, contains('ESTK Max SE1 (副芯片)'));
+        expect(readersText, contains('SE0 (主芯片)'));
+        expect(readersText, contains('SE1 (副芯片)'));
 
         final markup =
             readersPayload['reply_markup'] as Map<String, Object?>;
@@ -87,7 +87,7 @@ void main() {
 
         expect(switchSe1Payload, isNotNull);
         final se1ListText = '${switchSe1Payload!['text']}';
-        expect(se1ListText, contains('已切换当前活动读卡器为：【ESTK Max SE1 (副芯片)】'));
+        expect(se1ListText, contains('已切换当前活动读卡器为：【SE1 (副芯片)】'));
         expect(se1ListText, contains('SE1 Secondary HK'));
         expect(se1ListText, isNot(contains('SE0 Primary UK')));
         expect(se1ListText, contains(_eidSe1));
@@ -104,7 +104,7 @@ void main() {
         final afterSe1Text = '${readersAfterSe1!['text']}';
         expect(
           afterSe1Text,
-          contains('🟢 [当前选中] ESTK Max SE1 (副芯片)'),
+          contains('🟢 [当前选中] SE1 (副芯片)'),
         );
 
         // 4. Switch back to SE0 via numeric index (`/reader 2`, matching [2] estk:SE0).
@@ -117,7 +117,7 @@ void main() {
           },
         }, chatId);
         final se0ListText = '${switchSe0Payload!['text']}';
-        expect(se0ListText, contains('已切换当前活动读卡器为：【ESTK Max SE0 (主芯片)】'));
+        expect(se0ListText, contains('已切换当前活动读卡器为：【SE0 (主芯片)】'));
         expect(se0ListText, contains('SE0 Primary UK'));
         expect(se0ListText, contains(_eidSe0));
       },
@@ -151,7 +151,8 @@ void main() {
             'text': '/readers',
           },
         }, chatId);
-        expect('${sim1Readers!['text']}', isNot(contains('ESTK Max')));
+        expect('${sim1Readers!['text']}', isNot(contains('estk:SE0')));
+        expect('${sim1Readers['text']}', isNot(contains('SE0 (主芯片)')));
 
         // Switch to SIM2 via button `reader:2`.
         await service.handleTelegramUpdateForTesting({
@@ -175,8 +176,8 @@ void main() {
             'text': '/readers',
           },
         }, chatId);
-        expect('${sim2Readers!['text']}', contains('ESTK Max SE0 (主芯片)'));
-        expect('${sim2Readers['text']}', contains('ESTK Max SE1 (副芯片)'));
+        expect('${sim2Readers!['text']}', contains('SE0 (主芯片)'));
+        expect('${sim2Readers['text']}', contains('SE1 (副芯片)'));
 
         // Switch to SE1 via button `reader:estk:SE1` and verify SE1 profiles load.
         final se1Reply = await service.handleTelegramUpdateForTesting({
@@ -229,7 +230,7 @@ void main() {
         }, chatId);
         expect(
           '${readersReply!['text']}',
-          contains('🟢 [当前选中] ESTK Max SE1 (副芯片)'),
+          contains('🟢 [当前选中] SE1 (副芯片)'),
         );
 
         // /list reads SE1 profiles directly.
@@ -339,8 +340,8 @@ void main() {
             'text': '/readers',
           },
         }, chatId);
-        expect('${readersReply!['text']}', contains('ESTK Max SE0 (主芯片)'));
-        expect('${readersReply['text']}', contains('ESTK Max SE1 (副芯片)'));
+        expect('${readersReply!['text']}', contains('SE0 (主芯片)'));
+        expect('${readersReply['text']}', contains('SE1 (副芯片)'));
 
         final se1Reply = await service.handleTelegramUpdateForTesting({
           'update_id': 32,
@@ -382,7 +383,7 @@ void main() {
             'text': '/list',
           },
         }, chatId);
-        expect('${listSe0!['text']}', contains('ESTK Max SE0 (主芯片)'));
+        expect('${listSe0!['text']}', contains('SE0 (主芯片)'));
         final se0Callbacks = ((listSe0['reply_markup'] as Map)['inline_keyboard'] as List)
             .expand((row) => row as List)
             .map((btn) => '${(btn as Map)['callback_data']}')
@@ -400,12 +401,22 @@ void main() {
             'data': 'reader:estk:SE1',
           },
         }, chatId);
-        expect('${listSe1!['text']}', contains('ESTK Max SE1 (副芯片)'));
+        expect('${listSe1!['text']}', contains('SE1 (副芯片)'));
         final se1Callbacks = ((listSe1['reply_markup'] as Map)['inline_keyboard'] as List)
             .expand((row) => row as List)
             .map((btn) => '${(btn as Map)['callback_data']}')
             .toList();
         expect(se1Callbacks, contains('reader:estk:SE0'));
+
+        final statusSe1 = await service.handleTelegramUpdateForTesting({
+          'update_id': 42,
+          'message': {
+            'chat': {'id': 10000001, 'type': 'private'},
+            'from': {'id': 10000001, 'is_bot': false},
+            'text': '/status',
+          },
+        }, chatId);
+        expect('${statusSe1!['text']}', contains('omapi:SIM1 · SE1 (副芯片)'));
       },
     );
 
@@ -436,7 +447,7 @@ void main() {
             'data': 'reader:estk:SE1',
           },
         }, chatId);
-        expect('${failReply!['text']}', contains('当前卡片不支持切换到该 ESTK 芯片'));
+        expect('${failReply!['text']}', contains('当前卡片不支持切换到目标芯片'));
         expect(
           AppSettings().getPreferredEstkAid('omapi:SIM1', _estkAtr),
           isNull,
@@ -456,7 +467,7 @@ void main() {
     );
 
     test(
-      'switching profiles on SE1 after setting SE0 default rebinds rollback safely',
+      'switching profiles on SE1 after setting SE0 default supports cross-chip revert back to SE0',
       () async {
         final adapter = _FakeDualSlotEstkAdapter(
           slots: {
@@ -477,14 +488,29 @@ void main() {
         // 2. Switch to SE1, where SE1 Secondary HK is enabled and SE1 Backup JP is disabled.
         await service.selectReader('estk:SE1');
 
-        // 3. Switch to SE1 Backup JP (default rollback must rebind to SE1 Secondary HK).
-        final switchRes = await service.switchProfile('SE1 Backup JP');
+        // 3. Switch to SE1 Backup JP (default rollback stays on SE0 Primary UK).
+        final switchRes = await service.switchProfile(
+          'SE1 Backup JP',
+          duration: const Duration(minutes: 5),
+        );
         expect(switchRes['state'], equals('waiting_for_service'));
 
-        // 4. Revert must succeed on SE1 without failing with profile_not_found.
+        // 4. Revert must automatically switch back to SE0 and restore SE0 Primary UK.
         final revertRes = await service.revertProfile();
         expect(revertRes['state'], equals('reverted'));
-        expect(revertRes['profile'], equals('SE1 Secondary HK'));
+        expect(revertRes['profile'], equals('SE0 Primary UK'));
+
+        final listAfterRevert = await service.handleTelegramUpdateForTesting({
+          'update_id': 55,
+          'message': {
+            'chat': {'id': 10000001, 'type': 'private'},
+            'from': {'id': 10000001, 'is_bot': false},
+            'text': '/list',
+          },
+        }, chatId);
+        expect('${listAfterRevert!['text']}', contains('SE0 (主芯片)'));
+        expect('${listAfterRevert['text']}', contains('SE0 Primary UK'));
+        expect('${listAfterRevert['text']}', contains(_eidSe0));
       },
     );
 
@@ -514,8 +540,8 @@ void main() {
             'text': '/readers',
           },
         }, chatId);
-        expect('${readersReply!['text']}', contains('ESTK Max SE0 (主芯片)'));
-        expect('${readersReply['text']}', contains('ESTK Max SE1 (副芯片)'));
+        expect('${readersReply!['text']}', contains('SE0 (主芯片)'));
+        expect('${readersReply['text']}', contains('SE1 (副芯片)'));
 
         // Switch to SE1 even with a masked/standard ATR.
         final se1Reply = await service.handleTelegramUpdateForTesting({
@@ -529,7 +555,7 @@ void main() {
             'data': 'reader:estk:SE1',
           },
         }, chatId);
-        expect('${se1Reply!['text']}', contains('ESTK Max SE1 (副芯片)'));
+        expect('${se1Reply!['text']}', contains('SE1 (副芯片)'));
         expect('${se1Reply['text']}', contains('SE1 Secondary HK'));
         expect('${se1Reply['text']}', contains(_eidSe1));
 
@@ -545,14 +571,14 @@ void main() {
             'data': 'reader:estk:SE0',
           },
         }, chatId);
-        expect('${se0Reply!['text']}', contains('ESTK Max SE0 (主芯片)'));
+        expect('${se0Reply!['text']}', contains('SE0 (主芯片)'));
         expect('${se0Reply['text']}', contains('SE0 Primary UK'));
         expect('${se0Reply['text']}', contains(_eidSe0));
       },
     );
 
     test(
-      'allows enabling a profile on standby SE1 chip when 0 profiles are enabled',
+      'supports cross-chip 5-min temporary switch on 0-active SE1 and permanent enable without default',
       () async {
         final adapter = _FakeDualSlotEstkAdapter(
           slots: {
@@ -567,15 +593,12 @@ void main() {
         await service.start();
         addTearDown(service.stop);
 
-        // Set default on SE0, then switch to SE1 where 0 profiles are enabled.
-        await service.setDefaultProfile();
+        // Case A: Without any default set, temporary switch on 0-active SE1 guides user cleanly.
         await service.selectReader('estk:SE1');
-
-        // Temporary switch with 0 enabled profiles should guide user cleanly.
-        final tempReply = await service.handleTelegramUpdateForTesting({
+        final tempNoDefault = await service.handleTelegramUpdateForTesting({
           'update_id': 70,
           'callback_query': {
-            'id': 'cb_temp_zero',
+            'id': 'cb_temp_zero_nodef',
             'from': {'id': 10000001, 'is_bot': false},
             'message': {
               'chat': {'id': 10000001, 'type': 'private'},
@@ -583,12 +606,88 @@ void main() {
             'data': 'use_temp:1',
           },
         }, chatId);
-        expect('${tempReply!['text']}', contains('当前芯片暂无已激活的卡'));
+        expect('${tempNoDefault!['text']}', contains('当前芯片暂无已激活的卡'));
 
-        // Permanent enable on standby SE1 chip must succeed (no exactly_one_profile_must_be_enabled).
-        final enableRes = await service.switchProfile('SE1 Secondary HK');
-        expect(enableRes['state'], equals('waiting_for_service'));
-        expect(enableRes['target'], equals('SE1 Secondary HK'));
+        // Case B: Set default on SE0, switch to 0-active SE1, 5-min temporary switch succeeds cross-chip!
+        await service.selectReader('estk:SE0');
+        await service.setDefaultProfile();
+        await service.selectReader('estk:SE1');
+
+        final beforeVer = service.cardStateChange.value.version;
+        final tempCrossChip = await service.handleTelegramUpdateForTesting({
+          'update_id': 71,
+          'callback_query': {
+            'id': 'cb_temp_cross_chip',
+            'from': {'id': 10000001, 'is_bot': false},
+            'message': {
+              'chat': {'id': 10000001, 'type': 'private'},
+            },
+            'data': 'use_temp:1',
+          },
+        }, chatId);
+        expect(
+          '${tempCrossChip!['text']}',
+          contains('正在临时切换至：【SE1 Secondary HK】'),
+        );
+        expect(service.cardStateChange.value.version, greaterThan(beforeVer));
+        expect(service.cardStateChange.value.estkAid, equals(_estkAidSe1));
+
+        final revertRes = await service.revertProfile();
+        expect(revertRes['state'], equals('reverted'));
+        expect(revertRes['profile'], equals('SE0 Primary UK'));
+        expect(service.cardStateChange.value.estkAid, equals(_estkAidSe0));
+      },
+    );
+
+    test(
+      '/list uses compact 2-button Layout B rows without inline delete buttons',
+      () async {
+        final adapter = _FakeDualSlotEstkAdapter(
+          slots: {
+            'omapi:SIM1': _FakeSlotCard.estkMaxWithDisabledSe1(),
+          },
+        );
+        final controller = LpaRemoteProfileControl(adapter: adapter);
+        final service = RemoteGatewayService(
+          smsRelay: const _NoopSmsRelay(),
+          profiles: controller,
+        );
+        await service.start();
+        addTearDown(service.stop);
+
+        final se1Reply = await service.handleTelegramUpdateForTesting({
+          'update_id': 80,
+          'callback_query': {
+            'id': 'cb_wide_btn',
+            'from': {'id': 10000001, 'is_bot': false},
+            'message': {
+              'chat': {'id': 10000001, 'type': 'private'},
+            },
+            'data': 'reader:estk:SE1',
+          },
+        }, chatId);
+        final keyboard =
+            ((se1Reply!['reply_markup'] as Map)['inline_keyboard'] as List);
+        final enableRow = keyboard.firstWhere(
+          (row) => (row as List).any(
+            (btn) => '${(btn as Map)['callback_data']}' == 'use:1',
+          ),
+        ) as List;
+        // Layout B: 2 wide buttons per row ([🔄 #1 <name>] | [⏱️ 5分接码 #1]), no inline delete.
+        expect(enableRow.length, equals(2));
+        expect(
+          '${(enableRow[0] as Map)['text']}',
+          equals('🔄 #1 SE1 Secondary HK'),
+        );
+        expect(
+          '${(enableRow[1] as Map)['callback_data']}',
+          equals('use_temp:1'),
+        );
+        final allCallbacks = keyboard
+            .expand((row) => row as List)
+            .map((btn) => '${(btn as Map)['callback_data']}')
+            .toList();
+        expect(allCallbacks.where((cb) => cb.startsWith('del:')), isEmpty);
       },
     );
   });

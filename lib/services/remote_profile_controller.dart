@@ -685,7 +685,7 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
     _resourceCachedAt = null;
     return RemoteReaderEntry(
       id: isSe1 ? 'estk:SE1' : 'estk:SE0',
-      name: isSe1 ? 'ESTK Max SE1 (副芯片)' : 'ESTK Max SE0 (主芯片)',
+      name: isSe1 ? 'SE1 (副芯片)' : 'SE0 (主芯片)',
       selected: true,
     );
   }
@@ -731,14 +731,14 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
       entries.add(
         RemoteReaderEntry(
           id: 'estk:SE0',
-          name: 'ESTK Max SE0 (主芯片)',
+          name: 'SE0 (主芯片)',
           selected: workingAid == _estkAidSe0,
         ),
       );
       entries.add(
         RemoteReaderEntry(
           id: 'estk:SE1',
-          name: 'ESTK Max SE1 (副芯片)',
+          name: 'SE1 (副芯片)',
           selected: workingAid == _estkAidSe1,
         ),
       );
