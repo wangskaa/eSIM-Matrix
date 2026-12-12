@@ -223,6 +223,7 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
         var refreshRequested = false;
         await _adapter.runExclusive(() async {
           await _adapter.connect(reader);
+          _syncEstkWorkingAidFromSettings(reader.id);
           var switchMarkerSet = false;
           try {
             await _adapter.setProfileSwitchInProgress(true);
@@ -302,6 +303,7 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
     ForegroundCardSession.begin();
     try {
       final reader = await _selectedReader();
+      _syncEstkWorkingAidFromSettings(reader.id);
       final downloader = TransferDownloader(
         manager: _manager,
         adapter: _adapter,
@@ -334,6 +336,7 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
 
       await _adapter.runExclusive(() async {
         await _adapter.connect(reader);
+        _syncEstkWorkingAidFromSettings(reader.id);
         final channel = await _manager.openSession();
         try {
           await _manager.deleteProfile(target.rawIccid, useChannel: channel);
@@ -383,6 +386,7 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
       await _adapter.runExclusive(() async {
         if (ForegroundCardSession.isOpen) return;
         await _adapter.connect(reader);
+        _syncEstkWorkingAidFromSettings(reader.id);
         final channel = await _manager.openSession();
         try {
           await NotificationService().processPendingNotifications(
@@ -423,6 +427,7 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
       }
       return await _adapter.runExclusive(() async {
         await _adapter.connect(reader);
+        _syncEstkWorkingAidFromSettings(reader.id);
         final channel = await _manager.openSession();
         try {
           final info = await _readResourceInfoOnChannel(channel);
@@ -450,6 +455,7 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
       final reader = await _selectedReader();
       await _adapter.runExclusive(() async {
         await _adapter.connect(reader);
+        _syncEstkWorkingAidFromSettings(reader.id);
         final channel = await _manager.openSession();
         try {
           final rawProfiles = await _manager.listProfiles(
@@ -542,6 +548,19 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
 
   Future<bool> _detectEstkOnReader(Reader reader) async {
     if (reader.source is SeHalAdapter) return false;
+    if (_adapter.connectedReader?.id != reader.id &&
+        !ForegroundCardSession.isOpen &&
+        reader.id.toLowerCase().startsWith('omapi:')) {
+      // Only do a lightweight session connect (ATR check only, no logical
+      // channel open) for local built-in OMAPI slots when no card transaction
+      // is running. Never auto-connect BLE or remote readers during /readers.
+      try {
+        await _adapter.runExclusive(() async {
+          await _adapter.connect(reader);
+        });
+      } catch (_) {}
+    }
+
     if (_adapter.connectedReader?.id == reader.id) {
       final atr = (_adapter.lastAtr ?? '').toUpperCase();
       if (atr.isNotEmpty) {
@@ -559,22 +578,6 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
           ? _cachedResourceInfo?.eid
           : null;
       return _isEstkMaxByPluginOrSettings(cachedEid, activeAid);
-    }
-
-    // Only do a lightweight session connect (ATR check only, no logical channel
-    // open) for local built-in OMAPI slots when no card transaction is running.
-    // Never auto-connect BLE or remote readers during /readers listing.
-    if (!ForegroundCardSession.isOpen &&
-        reader.id.toLowerCase().startsWith('omapi:')) {
-      try {
-        return await _adapter.runExclusive(() async {
-          await _adapter.connect(reader);
-          final atr = (_adapter.lastAtr ?? '').toUpperCase();
-          return atr.contains('6573746B6D65');
-        });
-      } catch (_) {
-        return false;
-      }
     }
 
     final working = (_manager.getWorkingAid(reader.id) ?? '').toUpperCase();
@@ -604,6 +607,8 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
     }
     _cachedProfiles = null;
     _cachedResourceInfo = null;
+    _profilesCachedAt = null;
+    _resourceCachedAt = null;
     return RemoteReaderEntry(
       id: isSe1 ? 'estk:SE1' : 'estk:SE0',
       name: isSe1 ? 'ESTK Max SE1 (副芯片)' : 'ESTK Max SE0 (主芯片)',
@@ -674,6 +679,9 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
         lower == 'estk:se1' ||
         lower == 'se1') {
       final current = await _selectedReader();
+      if (!await _detectEstkOnReader(current)) {
+        throw StateError('reader_not_found');
+      }
       return _selectEstkChip(current, isSe1: lower.endsWith('se1'));
     }
     final readers = await _adapter.listReaders(force: true);
@@ -705,6 +713,8 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
     _cachedProfiles = null;
     _cachedResourceInfo = null;
     _cachedReaderId = null;
+    _profilesCachedAt = null;
+    _resourceCachedAt = null;
     try {
       await _networkStatus.refresh();
     } catch (_) {}

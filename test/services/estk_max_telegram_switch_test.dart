@@ -263,6 +263,100 @@ void main() {
         );
       },
     );
+
+    test(
+      'rejects estk:SE1 selection when current slot is a non-ESTK card',
+      () async {
+        final adapter = _FakeDualSlotEstkAdapter(
+          slots: {
+            'omapi:SIM1': _FakeSlotCard.standardSim1(),
+          },
+        );
+        await AppSettings().setLastSelectedReader('omapi:SIM1');
+
+        final controller = LpaRemoteProfileControl(adapter: adapter);
+        final service = RemoteGatewayService(
+          smsRelay: const _NoopSmsRelay(),
+          profiles: controller,
+        );
+        await service.start();
+        addTearDown(service.stop);
+
+        await expectLater(
+          service.selectReader('estk:SE1'),
+          throwsA(
+            isA<RemoteGatewayException>().having(
+              (e) => e.code,
+              'code',
+              'reader_not_found',
+            ),
+          ),
+        );
+        expect(
+          AppSettings().getPreferredEstkAid('omapi:SIM1', _nonEstkAtr),
+          isNull,
+        );
+      },
+    );
+
+    test(
+      'detects and switches ESTK MAX when OMAPI hides ATR after recognition',
+      () async {
+        final adapter = _FakeDualSlotEstkAdapter(
+          slots: {
+            'omapi:SIM1': _FakeSlotCard.estkMax(exposeAtr: false),
+          },
+        );
+        await AppSettings().markAsEstkMax(_eidSe0);
+
+        final controller = LpaRemoteProfileControl(adapter: adapter);
+        final service = RemoteGatewayService(
+          smsRelay: const _NoopSmsRelay(),
+          profiles: controller,
+        );
+        await service.start();
+        addTearDown(service.stop);
+
+        // Initial /list reads SE0 and caches the recognized ESTK EID.
+        final initialList = await service.handleTelegramUpdateForTesting({
+          'update_id': 30,
+          'message': {
+            'chat': {'id': 10000001, 'type': 'private'},
+            'from': {'id': 10000001, 'is_bot': false},
+            'text': '/list',
+          },
+        }, chatId);
+        expect('${initialList!['text']}', contains('SE0 Primary UK'));
+
+        // Simulate disconnected OMAPI session before /readers.
+        await adapter.disconnect();
+
+        final readersReply = await service.handleTelegramUpdateForTesting({
+          'update_id': 31,
+          'message': {
+            'chat': {'id': 10000001, 'type': 'private'},
+            'from': {'id': 10000001, 'is_bot': false},
+            'text': '/readers',
+          },
+        }, chatId);
+        expect('${readersReply!['text']}', contains('ESTK Max SE0 (主芯片)'));
+        expect('${readersReply['text']}', contains('ESTK Max SE1 (副芯片)'));
+
+        final se1Reply = await service.handleTelegramUpdateForTesting({
+          'update_id': 32,
+          'callback_query': {
+            'id': 'cb_no_atr_se1',
+            'from': {'id': 10000001, 'is_bot': false},
+            'message': {
+              'chat': {'id': 10000001, 'type': 'private'},
+            },
+            'data': 'reader:estk:SE1',
+          },
+        }, chatId);
+        expect('${se1Reply!['text']}', contains('SE1 Secondary HK'));
+        expect('${se1Reply['text']}', contains(_eidSe1));
+      },
+    );
   });
 }
 
