@@ -737,27 +737,25 @@ class RemoteGatewayService {
     if (readerId == null) throw const RemoteGatewayException('reader_not_selected');
 
     final active = profiles.where((profile) => profile.enabled).toList();
-    if (active.length != 1) {
+    if (active.length > 1) {
       throw const RemoteGatewayException('exactly_one_profile_must_be_enabled');
     }
 
-    var savedDefault = await _loadDefault();
-    if (savedDefault == null) {
-      final current = active.single;
-      savedDefault = _RemoteDefault(
-        iccid: current.iccid,
-        alias: current.alias,
-        readerId: readerId,
-      );
-      await _saveDefault(savedDefault);
+    final target = _resolveProfileSelector(profiles, selector);
+    if (target.enabled) {
+      return {'state': 'already_active', 'target': target.alias};
     }
-    if (savedDefault.readerId != readerId) {
+
+    final existingDefault = await _loadDefault();
+    if (existingDefault != null && existingDefault.readerId != readerId) {
       throw const RemoteGatewayException('default_profile_reader_mismatch');
     }
-    final defaultOnCurrentChip = profiles.any(
-      (profile) => profile.iccid == savedDefault!.iccid,
-    );
-    if (!defaultOnCurrentChip) {
+    final defaultOnCurrentChip = existingDefault != null &&
+        profiles.any((profile) => profile.iccid == existingDefault.iccid);
+    late final _RemoteDefault savedDefault;
+    if (existingDefault != null && defaultOnCurrentChip) {
+      savedDefault = existingDefault;
+    } else if (active.length == 1) {
       // Switched between ESTK MAX SE0 <-> SE1 on the same physical slot (or
       // physically swapped cards): bind rollback to the currently active
       // profile on this chip so auto-revert never fails with profile_not_found.
@@ -768,11 +766,17 @@ class RemoteGatewayService {
         readerId: readerId,
       );
       await _saveDefault(savedDefault);
-    }
-
-    final target = _resolveProfileSelector(profiles, selector);
-    if (target.enabled) {
-      return {'state': 'already_active', 'target': target.alias};
+    } else if (duration == null) {
+      // Standby ESTK chip with 0 enabled profiles: allow permanent enable
+      // and adopt the newly enabled target as this chip's default profile.
+      savedDefault = _RemoteDefault(
+        iccid: target.iccid,
+        alias: target.alias,
+        readerId: readerId,
+      );
+      await _saveDefault(savedDefault);
+    } else {
+      throw const RemoteGatewayException('no_active_profile_to_revert');
     }
     if (_session != null && _session!.state == 'switching') {
       throw const RemoteGatewayException('switch_in_progress');
@@ -2433,26 +2437,33 @@ class RemoteGatewayService {
           if (updateId is! int) continue;
           offset = updateId + 1;
           await prefs.setInt(_telegramOffsetKey, offset);
+          _TelegramReply? reply;
           try {
-            final reply = await _dispatchTelegramUpdate(update, allowedChat, token: token);
-            if (reply != null) {
-              await _sendTelegramReply(reply);
-              if (_session != null &&
-                  _session!.state == 'waiting_for_service' &&
-                  _networkStatus != null) {
-                _onNetworkStatus(_networkStatus!);
-              }
-            }
+            reply = await _dispatchTelegramUpdate(update, allowedChat, token: token);
           } catch (e) {
             _log.warning('Error handling telegram update: $e');
+            reply = _TelegramReply(
+              '❌ 操作失败：$e',
+              keyboard: _mainMenuKeyboard(),
+            );
+          }
+          if (reply != null) {
             try {
-              await _sendTelegramReply(
-                _TelegramReply(
-                  '❌ 操作失败：$e',
-                  keyboard: _mainMenuKeyboard(),
-                ),
-              );
-            } catch (_) {}
+              await _sendTelegramReply(reply);
+            } catch (sendError) {
+              _log.warning('Failed to send telegram reply, retrying once: $sendError');
+              await Future<void>.delayed(const Duration(seconds: 2));
+              try {
+                await _sendTelegramReply(reply);
+              } catch (retryError) {
+                _log.warning('Telegram reply retry failed: $retryError');
+              }
+            }
+            if (_session != null &&
+                _session!.state == 'waiting_for_service' &&
+                _networkStatus != null) {
+              _onNetworkStatus(_networkStatus!);
+            }
           }
         }
       } catch (error) {
@@ -3547,6 +3558,14 @@ class RemoteGatewayService {
                     _TelegramButton('📡 查看当前基带状态', 'cmd:status'),
                     _TelegramButton('🏠 强制切回主卡', 'cmd:back'),
                   ],
+                ],
+              );
+            }
+            if (e.code == 'no_active_profile_to_revert') {
+              return const _TelegramReply(
+                '⚠️ 当前芯片暂无已激活的卡，无法在 5 分钟后自动回滚。\n请先点击「🔄 启用」激活一张卡，再使用 5 分钟临时接码。',
+                keyboard: [
+                  [_TelegramButton('📋 打开卡内列表', 'cmd:list')],
                 ],
               );
             }

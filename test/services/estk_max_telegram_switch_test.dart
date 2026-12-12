@@ -550,6 +550,47 @@ void main() {
         expect('${se0Reply['text']}', contains(_eidSe0));
       },
     );
+
+    test(
+      'allows enabling a profile on standby SE1 chip when 0 profiles are enabled',
+      () async {
+        final adapter = _FakeDualSlotEstkAdapter(
+          slots: {
+            'omapi:SIM1': _FakeSlotCard.estkMaxWithDisabledSe1(),
+          },
+        );
+        final controller = LpaRemoteProfileControl(adapter: adapter);
+        final service = RemoteGatewayService(
+          smsRelay: const _NoopSmsRelay(),
+          profiles: controller,
+        );
+        await service.start();
+        addTearDown(service.stop);
+
+        // Set default on SE0, then switch to SE1 where 0 profiles are enabled.
+        await service.setDefaultProfile();
+        await service.selectReader('estk:SE1');
+
+        // Temporary switch with 0 enabled profiles should guide user cleanly.
+        final tempReply = await service.handleTelegramUpdateForTesting({
+          'update_id': 70,
+          'callback_query': {
+            'id': 'cb_temp_zero',
+            'from': {'id': 10000001, 'is_bot': false},
+            'message': {
+              'chat': {'id': 10000001, 'type': 'private'},
+            },
+            'data': 'use_temp:1',
+          },
+        }, chatId);
+        expect('${tempReply!['text']}', contains('当前芯片暂无已激活的卡'));
+
+        // Permanent enable on standby SE1 chip must succeed (no exactly_one_profile_must_be_enabled).
+        final enableRes = await service.switchProfile('SE1 Secondary HK');
+        expect(enableRes['state'], equals('waiting_for_service'));
+        expect(enableRes['target'], equals('SE1 Secondary HK'));
+      },
+    );
   });
 }
 
@@ -679,6 +720,39 @@ class _FakeSlotCard {
           iccidBcdHex: '98100000000000000020',
           nickname: 'SE1 Secondary HK',
           enabled: true,
+        ),
+        _FakeProfileEntry(
+          iccidBcdHex: '98100000000000000021',
+          nickname: 'SE1 Backup JP',
+          enabled: false,
+        ),
+      ],
+    );
+    return _FakeSlotCard(
+      atr: _estkAtr,
+      chipsByAid: {
+        _estkAidSe0: se0,
+        _estkAidSe1: se1,
+        _standardIsdrAid: se0,
+      },
+    );
+  }
+
+  factory _FakeSlotCard.estkMaxWithDisabledSe1() {
+    final se0 = _FakeChipData(
+      eidHex: _eidSe0,
+      iccidBcdHex: '98100000000000000010',
+      nickname: 'SE0 Primary UK',
+    );
+    final se1 = _FakeChipData(
+      eidHex: _eidSe1,
+      iccidBcdHex: '98100000000000000020',
+      nickname: 'SE1 Secondary HK',
+      profiles: [
+        _FakeProfileEntry(
+          iccidBcdHex: '98100000000000000020',
+          nickname: 'SE1 Secondary HK',
+          enabled: false,
         ),
         _FakeProfileEntry(
           iccidBcdHex: '98100000000000000021',
