@@ -407,7 +407,7 @@ class _ProxyConsolePageState extends State<ProxyConsolePage> {
     );
 
     return StyledHeaderScaffold(
-      showBackButton: false,
+      showBackButton: ModalRoute.of(context)?.canPop ?? false,
       title: '代理控制台',
       subtitle: '不切卡也能单独切换节点',
       actions: [

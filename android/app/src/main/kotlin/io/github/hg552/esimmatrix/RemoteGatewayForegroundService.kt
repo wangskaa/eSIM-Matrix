@@ -15,6 +15,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.telephony.SubscriptionManager
 import android.util.Log
 import java.util.concurrent.Executors
@@ -52,6 +53,7 @@ internal class RemoteGatewayForegroundService : Service() {
     @Volatile private var lastObservedSmsId: Long = -1L
     private var smsObserver: ContentObserver? = null
     private var inboxPollTask: java.util.concurrent.ScheduledFuture<*>? = null
+    private var recoverWakeLock: PowerManager.WakeLock? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -66,12 +68,31 @@ internal class RemoteGatewayForegroundService : Service() {
         }
         smsObserver = null
         inboxScanner.shutdownNow()
+        runCatching {
+            if (recoverWakeLock?.isHeld == true) {
+                recoverWakeLock?.release()
+            }
+        }
+        recoverWakeLock = null
         super.onDestroy()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (smsObserver == null) {
             initSmsInboxObserver()
+        }
+        if (intent?.action == ACTION_RECOVER) {
+            runCatching {
+                val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+                val lock = recoverWakeLock ?: pm?.newWakeLock(
+                    PowerManager.PARTIAL_WAKE_LOCK,
+                    "esimmatrix:gateway_recover",
+                )?.apply {
+                    setReferenceCounted(false)
+                    recoverWakeLock = this
+                }
+                lock?.acquire(90_000L)
+            }
         }
         return START_STICKY
     }

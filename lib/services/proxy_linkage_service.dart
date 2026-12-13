@@ -237,6 +237,7 @@ class ProxyLinkageService {
       final req = await _prepareRequest('GET', '/proxies');
       final res = await req.close().timeout(_timeout);
       if (res.statusCode != HttpStatus.ok) {
+        await res.drain<void>().timeout(_timeout);
         _log.warning('GET /proxies returned ${res.statusCode}');
         return null;
       }
@@ -274,7 +275,10 @@ class ProxyLinkageService {
     try {
       final req = await _prepareRequest('GET', '/proxies/${Uri.encodeComponent(groupName)}');
       final res = await req.close().timeout(_timeout);
-      if (res.statusCode != HttpStatus.ok) return null;
+      if (res.statusCode != HttpStatus.ok) {
+        await res.drain<void>().timeout(_timeout);
+        return null;
+      }
       final bodyStr = await utf8.decodeStream(res).timeout(_timeout);
       final json = jsonDecode(bodyStr);
       if (json is Map<String, dynamic>) {

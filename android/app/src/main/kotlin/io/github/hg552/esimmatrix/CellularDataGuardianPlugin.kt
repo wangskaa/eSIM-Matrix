@@ -108,11 +108,15 @@ class CellularDataGuardianPlugin : FlutterPlugin, MethodChannel.MethodCallHandle
         val hasRoot = runCatching {
             listOf("/system/bin/su", "/system/xbin/su", "/sbin/su").any { java.io.File(it).exists() } ||
                 runCatching {
-                    ProcessBuilder("su", "-c", "true")
+                    val proc = ProcessBuilder("su", "-c", "true")
                         .redirectErrorStream(true)
                         .start()
-                        .apply { waitFor(SHELL_TIMEOUT_SECONDS, TimeUnit.SECONDS) }
-                        .exitValue() == 0
+                    if (!proc.waitFor(SHELL_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                        proc.destroyForcibly()
+                        false
+                    } else {
+                        proc.exitValue() == 0
+                    }
                 }.getOrDefault(false)
         }.getOrDefault(false)
         return mapOf(
@@ -159,12 +163,13 @@ class CellularDataGuardianPlugin : FlutterPlugin, MethodChannel.MethodCallHandle
 
     private fun setDataEnabled(subscriptionId: Int, enabled: Boolean): Map<String, Any?> {
         val manager = telephony() ?: throw IllegalStateException("telephony_unavailable")
-        val viaApi = invokeHidden(
-            manager,
-            "setDataEnabled",
-            arrayOf(subscriptionId, enabled),
-        )
-        val applied = viaApi != null
+        val applied = runCatching {
+            invokeHiddenResult(
+                manager,
+                "setDataEnabled",
+                arrayOf(subscriptionId, enabled),
+            ).invoked
+        }.getOrDefault(false)
         val viaShell = if (!applied) {
             // `svc data` acts on the default data subscription; only meaningful
             // when the caller targets the current default, so it is a best effort.
@@ -172,7 +177,7 @@ class CellularDataGuardianPlugin : FlutterPlugin, MethodChannel.MethodCallHandle
         } else {
             false
         }
-        val verified = if (applied) {
+        val verified = if (applied || viaShell) {
             val perSub = runCatching { manager.createForSubscriptionId(subscriptionId) }.getOrNull()
             perSub?.let { readDataEnabled(it, subscriptionId) }
         } else {
@@ -190,11 +195,13 @@ class CellularDataGuardianPlugin : FlutterPlugin, MethodChannel.MethodCallHandle
 
     private fun setRoamingEnabled(subscriptionId: Int, enabled: Boolean): Map<String, Any?> {
         val manager = telephony() ?: throw IllegalStateException("telephony_unavailable")
-        val applied = invokeHidden(
-            manager,
-            "setDataRoamingEnabled",
-            arrayOf(subscriptionId, enabled),
-        ) != null
+        val applied = runCatching {
+            invokeHiddenResult(
+                manager,
+                "setDataRoamingEnabled",
+                arrayOf(subscriptionId, enabled),
+            ).invoked
+        }.getOrDefault(false)
         val verified = if (applied) {
             runCatching { manager.createForSubscriptionId(subscriptionId) }.getOrNull()
                 ?.let { readRoamingEnabled(it, subscriptionId) }
@@ -264,7 +271,12 @@ class CellularDataGuardianPlugin : FlutterPlugin, MethodChannel.MethodCallHandle
         call.argument<Int>("subscriptionId")
             ?: throw IllegalArgumentException("subscription_id_required")
 
-    private fun invokeHidden(target: Any, name: String, args: Array<*>): Any? {
+    private class HiddenResult(val invoked: Boolean, val value: Any?)
+
+    private fun invokeHidden(target: Any, name: String, args: Array<*>): Any? =
+        invokeHiddenResult(target, name, args).value
+
+    private fun invokeHiddenResult(target: Any, name: String, args: Array<*>): HiddenResult {
         val methods = target.javaClass.methods.filter { it.name == name }
         for (method in methods) {
             if (method.parameterCount != args.size) continue
@@ -282,12 +294,12 @@ class CellularDataGuardianPlugin : FlutterPlugin, MethodChannel.MethodCallHandle
             if (!compatible) continue
             try {
                 method.isAccessible = true
-                return method.invoke(target, *args)
+                return HiddenResult(true, method.invoke(target, *args))
             } catch (error: InvocationTargetException) {
                 throw rootCause(error)
             }
         }
-        return null
+        return HiddenResult(false, null)
     }
 
     private fun runShell(command: String): Boolean = runCatching {
@@ -299,8 +311,18 @@ class CellularDataGuardianPlugin : FlutterPlugin, MethodChannel.MethodCallHandle
         val process = ProcessBuilder(*args)
             .redirectErrorStream(true)
             .start()
-        process.inputStream.bufferedReader().use { it.readText() }
-        process.waitFor(SHELL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        runCatching { process.outputStream.close() }
+        val drainThread = Thread {
+            runCatching { process.inputStream.bufferedReader().use { it.readText() } }
+        }.apply {
+            isDaemon = true
+            start()
+        }
+        if (!process.waitFor(SHELL_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+            process.destroyForcibly()
+            return@runCatching false
+        }
+        runCatching { drainThread.join(200L) }
         process.exitValue() == 0
     }.getOrDefault(false)
 

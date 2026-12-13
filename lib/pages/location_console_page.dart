@@ -87,6 +87,7 @@ class _LocationConsolePageState extends State<LocationConsolePage> {
   }
 
   Future<void> _loadStatus() async {
+    if (!mounted) return;
     setState(() => _loadingStatus = true);
     try {
       final status = await _mockLocationService.getStatus();
@@ -142,8 +143,8 @@ class _LocationConsolePageState extends State<LocationConsolePage> {
     } finally {
       if (mounted) {
         setState(() => _injecting = false);
+        await _loadStatus();
       }
-      await _loadStatus();
     }
   }
 
@@ -165,8 +166,8 @@ class _LocationConsolePageState extends State<LocationConsolePage> {
     } finally {
       if (mounted) {
         setState(() => _injecting = false);
+        await _loadStatus();
       }
-      await _loadStatus();
     }
   }
 
@@ -232,7 +233,7 @@ class _LocationConsolePageState extends State<LocationConsolePage> {
     final theme = Theme.of(context);
 
     return StyledHeaderScaffold(
-      showBackButton: false,
+      showBackButton: ModalRoute.of(context)?.canPop ?? false,
       title: '虚拟定位',
       subtitle: '不切卡也能单独使用',
       actions: [
@@ -595,6 +596,7 @@ class _LocationConsolePageState extends State<LocationConsolePage> {
                                 onPressed: () async {
                                   await _settings
                                       .deleteUserLocationTemplate(tpl.id);
+                                  if (!mounted) return;
                                   setState(() {});
                                 },
                               )

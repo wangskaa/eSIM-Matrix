@@ -494,6 +494,8 @@ internal object SmsRelayStore {
             if (delivered) {
                 editor.putLong(KEY_LAST_DELIVERY, System.currentTimeMillis())
                     .remove(KEY_LAST_ERROR)
+            } else if (!errorCode.isNullOrBlank() && errorCode != "sending") {
+                editor.putString(KEY_LAST_ERROR, errorCode)
             }
             editor.commit()
         }

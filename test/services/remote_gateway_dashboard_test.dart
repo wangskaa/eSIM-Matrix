@@ -91,6 +91,8 @@ void main() {
       expect(body, contains('id="login"'));
       expect(body, contains('id="guardBox"'));
       expect(body, contains('/api/v1/dashboard'));
+      expect(body, contains('pendingDeleteToken'));
+      expect(body, isNot(contains("{reader:'2'}")));
     });
 
     test('dashboard endpoint rejects a missing token', () async {
@@ -122,6 +124,18 @@ void main() {
       final guard = body['dataGuard'] as Map;
       expect((guard['capabilities'] as Map)['canEnforce'], isFalse);
       expect(guard['subscriptions'], isA<List>());
+      expect(body['readers'], isA<List>());
+      expect((body['readers'] as List), isNotEmpty);
+      expect(body['keepAliveRules'], isA<List>());
+
+      // Web Console posts 1-based slot index ("2") to /api/v1/delete/request.
+      final delReq = await post(
+        '/api/v1/delete/request',
+        payload: {'profile': '2'},
+      );
+      expect(delReq.status, HttpStatus.ok);
+      expect((delReq.body! as Map)['target'], 'Saily US (+1 805)');
+      expect((delReq.body! as Map)['token'], isNotEmpty);
     });
 
     test('sms history endpoint honours the limit and keeps otp', () async {

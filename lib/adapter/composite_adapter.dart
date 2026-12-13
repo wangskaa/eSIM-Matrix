@@ -850,10 +850,18 @@ class CompositeAdapter extends BaseAdapter {
     }
   }
 
+  bool _switchInProgress = false;
+
   @override
   Future<void> setProfileSwitchInProgress(bool value) async {
-    if (_connectedAdapter != null) {
-      await _connectedAdapter!.setProfileSwitchInProgress(value);
+    _switchInProgress = value;
+    final target = _connectedAdapter;
+    if (target != null) {
+      await target.setProfileSwitchInProgress(value);
+    } else if (!value && PlatformX.isAndroid) {
+      await _omapiAdapter
+          .setProfileSwitchInProgress(false)
+          .catchError((Object _) {});
     }
   }
 
@@ -989,6 +997,15 @@ class CompositeAdapter extends BaseAdapter {
       _log.info('SIM change while connected, requesting reconnect...');
       // Small delay to let system stabilize
       Future.delayed(const Duration(milliseconds: 1500), () {
+        if (_switchInProgress ||
+            ForegroundCardSession.isOpen ||
+            isExclusivelyBusy ||
+            (_connectedAdapter?.isExclusivelyBusy ?? false)) {
+          _log.info(
+            'Skipping auto-reconnect while card session or switch is active',
+          );
+          return;
+        }
         reconnect().catchError(
           (e) => _log.warning('Auto-reconnect after SIM change failed: $e'),
         );

@@ -1052,6 +1052,66 @@ void main() {
         expect(callbacks, contains('cmd:readers'));
       },
     );
+
+    test(
+      'cross-chip KeepAlive without prior /default captures SE0 default and rolls back chip on error',
+      () async {
+        final adapter = _FakeDualSlotEstkAdapter(
+          slots: {
+            'omapi:SIM1': _FakeSlotCard.estkMaxWithDisabledSe1(),
+          },
+        );
+        final controller = LpaRemoteProfileControl(adapter: adapter);
+        final service = RemoteGatewayService(
+          smsRelay: const _NoopSmsRelay(),
+          profiles: controller,
+          switchCooldown: const Duration(seconds: 60),
+        );
+        await service.start();
+        addTearDown(service.stop);
+
+        // Register rule on SE1 WITHOUT ever calling setDefaultProfile() on SE0.
+        await service.selectReader('estk:SE1');
+        final setRes = await service.setKeepAliveRule(
+          'SE1 Secondary HK',
+          intervalDays: 90,
+        );
+        final se1Iccid = '${setRes['iccid']}';
+        final se1BackupRes = await service.setKeepAliveRule(
+          'SE1 Backup JP',
+          intervalDays: 90,
+        );
+        final se1BackupIccid = '${se1BackupRes['iccid']}';
+
+        // Return to SE0 (active profile: SE0 Primary UK, no saved default yet).
+        await service.selectReader('estk:SE0');
+
+        // 1. Cross-chip KeepAlive succeeds even on 0-active SE1 without prior /default.
+        final kaRun = await service.runKeepAliveNow(se1Iccid);
+        expect(kaRun['state'], equals('waiting_for_service'));
+        expect(service.cardStateChange.value.estkAid, equals(_estkAidSe1));
+
+        // Revert returns to SE0 Primary UK!
+        final revertRes = await service.revertProfile();
+        expect(revertRes['profile'], equals('SE0 Primary UK'));
+        expect(service.cardStateChange.value.estkAid, equals(_estkAidSe0));
+
+        // 2. Immediate second cross-chip KeepAlive hits 60s cooldown -> must NOT strand on SE1!
+        await expectLater(
+          service.runKeepAliveNow(se1BackupIccid),
+          throwsA(
+            isA<RemoteGatewayException>().having(
+              (e) => e.code,
+              'code',
+              'profile_switch_cooldown',
+            ),
+          ),
+        );
+        expect(service.cardStateChange.value.estkAid, equals(_estkAidSe0));
+        final listAfterCooldown = await controller.listProfiles();
+        expect(listAfterCooldown.first.alias, equals('SE0 Primary UK'));
+      },
+    );
   });
 }
 

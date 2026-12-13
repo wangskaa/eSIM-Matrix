@@ -106,6 +106,10 @@ class ProfileManager {
     _workingAidCache[readerId] = {'aid': aid, 'atr': boundAtr};
   }
 
+  void clearWorkingAid(String readerId) {
+    _workingAidCache.remove(readerId);
+  }
+
   void _logAsn1Request(dynamic request) {
     if (AppSettings().decodeAsn1) {
       _log.info("ASN.1 >>\n$request");

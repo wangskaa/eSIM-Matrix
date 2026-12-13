@@ -165,10 +165,26 @@ class _DownloadProfilePageState extends State<DownloadProfilePage> {
     _ccController.addListener(_onSplitCodeChanged);
 
     // Track touches via focus nodes
-    _fullFocusNode.addListener(() { if (!_fullFocusNode.hasFocus) setState(() => _touchedFields.add('full')); });
-    _smdpFocusNode.addListener(() { if (!_smdpFocusNode.hasFocus) setState(() => _touchedFields.add('smdp')); });
-    _matchingIdFocusNode.addListener(() { if (!_matchingIdFocusNode.hasFocus) setState(() => _touchedFields.add('matchingId')); });
-    _ccFocusNode.addListener(() { if (!_ccFocusNode.hasFocus) setState(() => _touchedFields.add('cc')); });
+    _fullFocusNode.addListener(() {
+      if (mounted && !_fullFocusNode.hasFocus) {
+        setState(() => _touchedFields.add('full'));
+      }
+    });
+    _smdpFocusNode.addListener(() {
+      if (mounted && !_smdpFocusNode.hasFocus) {
+        setState(() => _touchedFields.add('smdp'));
+      }
+    });
+    _matchingIdFocusNode.addListener(() {
+      if (mounted && !_matchingIdFocusNode.hasFocus) {
+        setState(() => _touchedFields.add('matchingId'));
+      }
+    });
+    _ccFocusNode.addListener(() {
+      if (mounted && !_ccFocusNode.hasFocus) {
+        setState(() => _touchedFields.add('cc'));
+      }
+    });
 
     if (widget.initialCode != null && widget.autoStart && !_isHalDownload) {
       WidgetsBinding.instance.addPostFrameCallback((_) {

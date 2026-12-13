@@ -132,29 +132,23 @@ class ProfileMetadataService {
     String? eid,
     String? customIcon,
   }) async {
-    // Preserve existing customIcon if not provided
-    String? iconParam = customIcon;
-    if (iconParam == null) {
-      final existing = await getProfile(iccid);
-      iconParam = existing?.customIcon;
-    }
-
+    final existing = await getProfile(iccid);
     final metadata = ProfileMetadata(
       iccid: iccid,
-      nickname: nickname,
-      name: name,
-      providerName: providerName,
-      mcc: mcc,
-      mnc: mnc,
-      enabled: enabled,
-      profileClass: profileClass,
-      profileSize: profileSize,
-      gid1: gid1,
-      gid2: gid2,
-      tags: tags ?? [],
+      nickname: nickname ?? existing?.nickname,
+      name: name ?? existing?.name,
+      providerName: providerName ?? existing?.providerName,
+      mcc: mcc ?? existing?.mcc,
+      mnc: mnc ?? existing?.mnc,
+      enabled: enabled ?? existing?.enabled,
+      profileClass: profileClass ?? existing?.profileClass,
+      profileSize: profileSize ?? existing?.profileSize,
+      gid1: gid1 ?? existing?.gid1,
+      gid2: gid2 ?? existing?.gid2,
+      tags: tags ?? existing?.tags ?? [],
       lastSeen: DateTime.now(),
-      eid: eid,
-      customIcon: iconParam,
+      eid: eid ?? existing?.eid,
+      customIcon: customIcon ?? existing?.customIcon,
     );
 
     final db = await _database;

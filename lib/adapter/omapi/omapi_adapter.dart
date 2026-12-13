@@ -938,19 +938,21 @@ class _OmapiChannel extends BaseChannel {
       final bool isChannelLost =
           (e is PlatformException && e.code == 'CHANNEL_NOT_FOUND');
 
-      if (isChannelLost) {
+      if (isChannelLost && _aidHex != null) {
         _adapter.log.warning(
           'Recovery trigger for error (lost=true) on AID $_aidHex, cleaning up and re-opening...',
         );
         try {
-          _ensureUsable();
-          _adapter._ensureAidNotOwnedByAnotherChannel(_aidHex!, _internalId);
-          // Simple re-open if just channel lost. The same handle keeps ownership.
-          await OmapiAdapter._invoke('openChannel', {
-            'reader': _adapter._internalReaderName,
-            'aid': _aidHex,
+          await _adapter.runExclusive(() async {
+            _ensureUsable();
+            _adapter._ensureAidNotOwnedByAnotherChannel(_aidHex, _internalId);
+            // Simple re-open if just channel lost. The same handle keeps ownership.
+            await OmapiAdapter._invoke('openChannel', {
+              'reader': _adapter._internalReaderName,
+              'aid': _aidHex,
+            });
+            _adapter._channelMappings[_internalId] = _aidHex;
           });
-          _adapter._channelMappings[_internalId] = _aidHex!;
 
           // Otherwise just retry the raw transmission
           return await super.transmit(cla, ins, p1, p2, data, le);

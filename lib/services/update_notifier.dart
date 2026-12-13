@@ -11,6 +11,7 @@ import 'update_service.dart';
 /// back on every launch.
 class UpdateNotifier {
   static final Logger _log = Logger('UpdateNotifier');
+  static Future<UpdateInfo?>? _inFlight;
 
   /// Reads the feed when the policy allows it and returns the newer release,
   /// or null when there is nothing to report.
@@ -32,17 +33,32 @@ class UpdateNotifier {
       return null;
     }
 
-    final UpdateInfo? update;
+    final existing = _inFlight;
+    if (existing != null) return existing;
+
+    final future = () async {
+      final UpdateInfo? update;
+      try {
+        update = await UpdateService()
+            .checkForUpdates()
+            .timeout(const Duration(seconds: 15));
+      } catch (e) {
+        _log.warning('Update check failed: $e');
+        return null;
+      }
+      await settings.recordUpdateCheck(build);
+      if (update == null) return null;
+      _log.info('Update available: ${update.version} (build ${update.build})');
+      return update;
+    }();
+    _inFlight = future;
     try {
-      update = await UpdateService().checkForUpdates();
-    } catch (e) {
-      _log.warning('Update check failed: $e');
-      return null;
+      return await future;
+    } finally {
+      if (identical(_inFlight, future)) {
+        _inFlight = null;
+      }
     }
-    await settings.recordUpdateCheck(build);
-    if (update == null) return null;
-    _log.info('Update available: ${update.version} (build ${update.build})');
-    return update;
   }
 
   /// Whether this version still has to be announced.

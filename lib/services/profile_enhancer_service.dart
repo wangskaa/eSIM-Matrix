@@ -116,16 +116,16 @@ class ProfileEnhancerService {
       // User likely refers to "subsEndDate" in JSON as the source of "expiry".
       if (json.containsKey('subsEndDate')) {
         final subsEndDateStr = json['subsEndDate'];
-        if (subsEndDateStr != null) {
-          final subsEndDate = DateTime.parse(subsEndDateStr);
-          // (now + expiry) / 2
+        final subsEndDate = subsEndDateStr == null
+            ? null
+            : DateTime.tryParse('$subsEndDateStr');
+        if (subsEndDate != null && subsEndDate.isAfter(now)) {
+          // (now + expiry) / 2 + 1 day
           final midPoint = now.add(subsEndDate.difference(now) ~/ 2);
-          // + 1 day
           expiryTime = midPoint
               .add(const Duration(days: 1))
               .millisecondsSinceEpoch;
         } else {
-          // Fallback if null
           expiryTime = now.add(const Duration(days: 1)).millisecondsSinceEpoch;
         }
       } else {

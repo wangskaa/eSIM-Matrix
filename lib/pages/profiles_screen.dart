@@ -242,6 +242,7 @@ class _ProfilesScreenState extends State<ProfilesScreen>
 
   // Search
   String _searchQuery = "";
+  final TextEditingController _searchController = TextEditingController();
   List<EuiccProfile>? _filteredProfiles;
 
   String? _togglingIccid;
@@ -668,6 +669,7 @@ class _ProfilesScreenState extends State<ProfilesScreen>
       _onTriggerSelectionChanged,
     );
     _tabController?.dispose();
+    _searchController.dispose();
     _profileSwitchGeneration++;
     if (_isSwitching) _adapter.interruptPendingOperation();
     _switchingTimer?.cancel();
@@ -1478,7 +1480,8 @@ class _ProfilesScreenState extends State<ProfilesScreen>
     final reader = _selectedReader;
     if (reader == null) return;
 
-    final currentAid = (_manager.getWorkingAid(reader.id) ?? "").toUpperCase();
+    final previousWorkingAid = _manager.getWorkingAid(reader.id);
+    final currentAid = (previousWorkingAid ?? "").toUpperCase();
     final aid1 = "A06573746B6D65FFFF4953442D522031";
     final aid0 = "A06573746B6D65FFFF4953442D522030";
 
@@ -1496,17 +1499,34 @@ class _ProfilesScreenState extends State<ProfilesScreen>
 
     try {
       _manager.setWorkingAid(reader.id, targetAid);
-      // Wait a bit or directly reload
       await Future.delayed(const Duration(milliseconds: 300));
       await _listProfiles();
 
       final activeAid = _adapter.connectedReader?.aid?.toUpperCase();
       final atr = _adapter.lastAtr;
-      if (activeAid == targetAid) {
-        final atrKey = (atr != null && atr.isNotEmpty) ? atr : '__NO_ATR__';
-        await AppSettings().setPreferredEstkAid(reader.id, atrKey, targetAid);
-        _log.info("Persisted eSTKme slot for ${reader.id}: $targetAid");
+      if (activeAid != targetAid || _error != null) {
+        final failedReason = _error ?? 'estk_chip_unavailable';
+        if (previousWorkingAid != null && previousWorkingAid.isNotEmpty) {
+          _manager.setWorkingAid(reader.id, previousWorkingAid);
+        } else {
+          _manager.clearWorkingAid(reader.id);
+        }
+        await _listProfiles(disableRetry: true);
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                "${AppLocalizations.of(context)!.switchFailed}: $failedReason",
+              ),
+            ),
+          );
+        }
+        return;
       }
+
+      final atrKey = (atr != null && atr.isNotEmpty) ? atr : '__NO_ATR__';
+      await AppSettings().setPreferredEstkAid(reader.id, atrKey, targetAid);
+      _log.info("Persisted eSTKme slot for ${reader.id}: $targetAid");
 
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -1533,6 +1553,7 @@ class _ProfilesScreenState extends State<ProfilesScreen>
 
   void _recreateTabController(List<Reader> readers) {
     _tabController?.dispose();
+    _searchController.dispose();
     _tabController = TabController(length: readers.length, vsync: this);
     if (_selectedReader != null) {
       final idx = readers.indexOf(_selectedReader!);
@@ -5831,12 +5852,21 @@ class _ProfilesScreenState extends State<ProfilesScreen>
                   ),
 
                   // Search and Sort Row
-                  if (_profiles != null &&
-                      _profiles!.isNotEmpty &&
+                  if (((_profiles != null && _profiles!.isNotEmpty) ||
+                          _searchQuery.isNotEmpty) &&
                       AppSettings().showProfileSearch)
                     RepaintBoundary(
                       child: ProfileSearchSortRow(
                         padding: padding,
+                        controller: _searchController,
+                        hasQuery: _searchQuery.isNotEmpty,
+                        onClear: () {
+                          _searchController.clear();
+                          setState(() {
+                            _searchQuery = "";
+                            _filteredProfiles = null;
+                          });
+                        },
                         onSearchChanged: (v) {
                           setState(() {
                             _searchQuery = v;
@@ -6032,11 +6062,17 @@ class _ProfilesScreenState extends State<ProfilesScreen>
 
 class ProfileSearchSortRow extends StatelessWidget {
   final double padding;
+  final TextEditingController? controller;
+  final bool hasQuery;
+  final VoidCallback? onClear;
   final ValueChanged<String> onSearchChanged;
 
   const ProfileSearchSortRow({
     super.key,
     required this.padding,
+    this.controller,
+    this.hasQuery = false,
+    this.onClear,
     required this.onSearchChanged,
   });
 
@@ -6053,6 +6089,7 @@ class ProfileSearchSortRow extends StatelessWidget {
             child: SizedBox(
               height: 38,
               child: TextField(
+                controller: controller,
                 onChanged: onSearchChanged,
                 textAlignVertical: TextAlignVertical.center,
                 decoration: InputDecoration(
@@ -6060,6 +6097,17 @@ class ProfileSearchSortRow extends StatelessWidget {
                   prefixIcon: const Icon(Icons.search, size: 16),
                   prefixIconConstraints: const BoxConstraints(
                     minWidth: 36,
+                    minHeight: 38,
+                  ),
+                  suffixIcon: hasQuery && onClear != null
+                      ? IconButton(
+                          icon: const Icon(Icons.close, size: 16),
+                          padding: EdgeInsets.zero,
+                          onPressed: onClear,
+                        )
+                      : null,
+                  suffixIconConstraints: const BoxConstraints(
+                    minWidth: 34,
                     minHeight: 38,
                   ),
                   contentPadding: EdgeInsets.zero,

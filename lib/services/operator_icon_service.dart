@@ -169,6 +169,8 @@ class OperatorIconService {
     }
   }
 
+  final Set<String> _pendingDownloads = <String>{};
+
   /// Downloads and caches an operator icon in the background
   void _downloadAndCacheIcon(
     String mcc,
@@ -177,9 +179,12 @@ class OperatorIconService {
     String? gid2,
     String imageUrl,
   ) async {
+    if (!_pendingDownloads.add(imageUrl)) return;
     try {
       _log.info("Downloading icon from: $imageUrl");
-      final imageResponse = await http.get(Uri.parse(imageUrl));
+      final imageResponse = await http
+          .get(Uri.parse(imageUrl))
+          .timeout(const Duration(seconds: 12));
 
       if (imageResponse.statusCode == 200) {
         // Convert to base64 for local storage
@@ -220,6 +225,8 @@ class OperatorIconService {
       }
     } catch (e) {
       _log.severe("Error downloading icon from $imageUrl: $e");
+    } finally {
+      _pendingDownloads.remove(imageUrl);
     }
   }
 

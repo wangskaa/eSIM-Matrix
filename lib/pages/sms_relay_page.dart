@@ -76,7 +76,15 @@ class _SmsRelayPageState extends State<SmsRelayPage>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    RemoteGatewayService.instance.cardStateChange.addListener(
+      _onRemoteCardChanged,
+    );
     _hydrateLinkage();
+    unawaited(_load());
+  }
+
+  void _onRemoteCardChanged() {
+    if (!mounted || _saving || _runningCardOp || _downloadingProfile) return;
     unawaited(_load());
   }
 
@@ -144,6 +152,9 @@ class _SmsRelayPageState extends State<SmsRelayPage>
 
   @override
   void dispose() {
+    RemoteGatewayService.instance.cardStateChange.removeListener(
+      _onRemoteCardChanged,
+    );
     WidgetsBinding.instance.removeObserver(this);
     _endpointController.dispose();
     _tokenController.dispose();
@@ -282,22 +293,35 @@ class _SmsRelayPageState extends State<SmsRelayPage>
     final endpoint = _endpointController.text.trim();
     final telegramChatId = _chatIdController.text.trim();
     final cfChannelId = _cfChannelController.text.trim();
-    if (isTelegram && telegramChatId.isEmpty) return;
-    if (isCf && (cfChannelId.isEmpty || !SmsRelayService.isSecureEndpoint(endpoint))) return;
-    if (!isTelegram && !isCf && !SmsRelayService.isSecureEndpoint(endpoint)) return;
+    if (enabled) {
+      final incomplete =
+          (isTelegram && telegramChatId.isEmpty) ||
+          (isCf && (cfChannelId.isEmpty || !SmsRelayService.isSecureEndpoint(endpoint))) ||
+          (!isTelegram && !isCf && !SmsRelayService.isSecureEndpoint(endpoint));
+      if (incomplete) {
+        if (mounted) {
+          setState(() => _enabled = false);
+        }
+        return;
+      }
+    }
     try {
       await _service.saveConfiguration(
         mode: _mode,
-        endpoint: isTelegram ? null : endpoint,
-        telegramChatId: isTelegram ? telegramChatId : null,
-        cfChannelId: isCf ? cfChannelId : null,
+        endpoint: isTelegram ? null : (endpoint.isEmpty ? null : endpoint),
+        telegramChatId: isTelegram ? (telegramChatId.isEmpty ? null : telegramChatId) : null,
+        cfChannelId: isCf ? (cfChannelId.isEmpty ? null : cfChannelId) : null,
         token: _tokenController.text,
         enabled: enabled,
       );
       if (enabled || (_telegramTokenConfigured && telegramChatId.isNotEmpty)) {
         unawaited(RemoteGatewayService.instance.resumeIfEnabled());
       }
-    } catch (_) {}
+    } catch (_) {
+      if (mounted) {
+        setState(() => _enabled = !enabled);
+      }
+    }
   }
   void _onModeChanged(String? mode) {
     if (mode == null || mode == _mode) return;
@@ -510,6 +534,7 @@ class _SmsRelayPageState extends State<SmsRelayPage>
         token: _tokenController.text,
         enabled: _enabled,
       );
+      if (!mounted) return;
       _tokenController.clear();
       await _load();
       if (_enabled || (_telegramTokenConfigured && (_savedChatId?.isNotEmpty ?? false))) {
@@ -555,6 +580,7 @@ class _SmsRelayPageState extends State<SmsRelayPage>
 
     try {
       await _service.clearToken();
+      if (!mounted) return;
       _tokenController.clear();
       await _load();
       unawaited(RemoteGatewayService.instance.stop());
@@ -1719,7 +1745,8 @@ class _SmsRelayPageState extends State<SmsRelayPage>
                                     icon: const Icon(Icons.open_in_browser_rounded, size: 16),
                                     label: const Text('打开看板'),
                                     onPressed: () async {
-                                      final uri = Uri.parse(_getLiveWebUrl());
+                                      final uri = Uri.tryParse(_getLiveWebUrl());
+                                      if (uri == null || !uri.hasScheme) return;
                                       await launchUrl(uri, mode: LaunchMode.externalApplication);
                                     },
                                   ),

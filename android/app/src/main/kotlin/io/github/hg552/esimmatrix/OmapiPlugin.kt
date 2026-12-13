@@ -324,7 +324,7 @@ class OmapiPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
         seService =
                 SEService(appContext, { obj: Runnable -> obj.run() }) {
                     Log.d(TAG, "SE service connected")
-                    sendEvent(mapOf("type" to "se_service_connected"))
+                    runOnUiThread { sendEvent(mapOf("type" to "se_service_connected")) }
                     readiness.onConnected()
                 }
 
@@ -682,11 +682,7 @@ class OmapiPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
     }
 
     private fun runOnUiThread(action: () -> Unit) {
-        context?.let {
-            val mainHandler = android.os.Handler(it.mainLooper)
-            mainHandler.post { action() }
-        }
-                ?: action()
+        android.os.Handler(android.os.Looper.getMainLooper()).post { action() }
     }
 
     private fun rejectIfAlreadyPoisoned(
@@ -1323,6 +1319,16 @@ class OmapiPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
                     val response = channel.transmit(apduBytes)
                     val responseHex = response.toHex()
                     Log.i(TAG, "[$readerName] << $responseHex")
+
+                    if (response.size < 2) {
+                        return runOnUiThread {
+                            result.error(
+                                    "TRANSMIT_FAILED",
+                                    "Invalid short APDU response (${response.size} bytes)",
+                                    null,
+                            )
+                        }
+                    }
 
                     // Check for retryable status codes:
                     // 6D00 (Instruction code not supported or invalid)

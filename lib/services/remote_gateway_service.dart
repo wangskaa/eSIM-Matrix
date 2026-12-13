@@ -327,6 +327,8 @@ class RemoteGatewayService {
           previousConfig?.telegramChatId != config.telegramChatId;
       if (telegramChanged) {
         _telegramPollGeneration++;
+        _telegramHttpClient.close(force: true);
+        _telegramHttpClient = _createTelegramHttpClient();
         if (config.telegramToken != null && config.telegramChatId != null) {
           unawaited(_pollTelegram(_telegramPollGeneration));
         }
@@ -405,7 +407,9 @@ class RemoteGatewayService {
     await _loopbackServer?.close(force: true);
     _loopbackServer = null;
     _serverAddress = null;
+    _telegramHttpClient.close(force: true);
     _telegramHttpClient = _createTelegramHttpClient();
+    _proxyLinkage.close();
     await _smsRelay.stopGateway();
   }
 
@@ -673,6 +677,38 @@ class RemoteGatewayService {
         if (!_running) throw const RemoteGatewayException('gateway_stopped');
         final rules = await _loadKeepAliveRules();
         var profiles = await _profiles.listProfiles();
+        final originalReader = _profiles.selectedReaderId;
+        final originalChip = await _currentChipSelector();
+        var switchedReaderOrChip = false;
+
+        Future<void> restoreOriginalReaderAndChip() async {
+          if (!switchedReaderOrChip) return;
+          if (originalReader != null &&
+              originalReader != _profiles.selectedReaderId) {
+            await _profiles
+                .selectReader(originalReader)
+                .catchError(
+                  (Object _) => const RemoteReaderEntry(
+                    id: '',
+                    name: '',
+                    selected: false,
+                  ),
+                );
+          }
+          if (originalChip != null && originalChip.isNotEmpty) {
+            await _profiles
+                .selectReader(originalChip)
+                .catchError(
+                  (Object _) => const RemoteReaderEntry(
+                    id: '',
+                    name: '',
+                    selected: false,
+                  ),
+                );
+          }
+          await _notifyCurrentCardStateChanged();
+        }
+
         RemoteProfileEntry? target;
         try {
           target = _resolveProfileSelector(profiles, selector);
@@ -680,6 +716,22 @@ class RemoteGatewayService {
           if (e.code != 'profile_not_found') rethrow;
         }
         if (target == null) {
+          // If no explicit default profile was saved yet, capture the active
+          // profile on the current chip BEFORE switching to the other chip so
+          // auto-revert returns here after the 3-minute keep-alive dwell.
+          if (originalReader != null && await _loadDefault() == null) {
+            final activeHere = profiles.where((p) => p.enabled).toList();
+            if (activeHere.length == 1) {
+              await _saveDefault(
+                _RemoteDefault(
+                  iccid: activeHere.single.iccid,
+                  alias: activeHere.single.alias,
+                  readerId: originalReader,
+                  chipSelector: originalChip,
+                ),
+              );
+            }
+          }
           final normalized = selector.trim().toLowerCase();
           final matchedRule = rules
               .where(
@@ -688,12 +740,9 @@ class RemoteGatewayService {
                     r.alias.trim().toLowerCase() == normalized,
               )
               .firstOrNull;
-          final originalReader = _profiles.selectedReaderId;
-          final originalChip = await _currentChipSelector();
           final targetReader = matchedRule?.readerId;
           final targetChip =
               matchedRule?.chipSelector ?? _otherEstkChipSelector(originalChip);
-          var switchedReaderOrChip = false;
           if (targetReader != null &&
               targetReader.isNotEmpty &&
               originalReader != null &&
@@ -722,18 +771,7 @@ class RemoteGatewayService {
             try {
               target = _resolveProfileSelector(profiles, selector);
             } on RemoteGatewayException {
-              // Restore previous chip/reader when speculative probe failed.
-              if (originalReader != null &&
-                  originalReader != _profiles.selectedReaderId) {
-                await _profiles
-                    .selectReader(originalReader)
-                    .catchError((Object _) => const RemoteReaderEntry(id: '', name: '', selected: false));
-              }
-              if (originalChip != null && originalChip.isNotEmpty) {
-                await _profiles
-                    .selectReader(originalChip)
-                    .catchError((Object _) => const RemoteReaderEntry(id: '', name: '', selected: false));
-              }
+              await restoreOriginalReaderAndChip();
               rethrow;
             }
           }
@@ -743,10 +781,16 @@ class RemoteGatewayService {
         final dwell = idx >= 0 ? rules[idx].dwellSeconds : 180;
         final currentReaderId = _profiles.selectedReaderId;
         final currentChip = await _currentChipSelector();
-        final res = await _switchProfile(
-          resolvedTarget.iccid,
-          duration: Duration(seconds: dwell),
-        );
+        final Map<String, Object?> res;
+        try {
+          res = await _switchProfile(
+            resolvedTarget.iccid,
+            duration: Duration(seconds: dwell),
+          );
+        } catch (_) {
+          await restoreOriginalReaderAndChip();
+          rethrow;
+        }
         // Only stamp the run once the switch actually landed: a cooldown
         // rejection or a card error must leave the rule due, otherwise a failed
         // 保号 pass silently postpones the next attempt by a whole interval.
@@ -792,19 +836,13 @@ class RemoteGatewayService {
   Future<Map<String, Object?>> requestDeleteProfile(String selector) =>
       _serialize(() async {
     if (!_running) throw const RemoteGatewayException('gateway_stopped');
-    final normalizedSelector = selector.trim().toLowerCase();
+    final normalizedSelector = selector.trim();
     if (normalizedSelector.isEmpty) throw const RemoteGatewayException('profile_required');
 
     final profiles = await _profiles.listProfiles();
     if (profiles.isEmpty) throw const RemoteGatewayException('no_profiles');
 
-    final candidates = profiles.where((profile) {
-      return profile.iccid.toLowerCase() == normalizedSelector ||
-          profile.alias.trim().toLowerCase() == normalizedSelector;
-    }).toList();
-    if (candidates.isEmpty) throw const RemoteGatewayException('profile_not_found');
-    if (candidates.length > 1) throw const RemoteGatewayException('profile_alias_ambiguous_use_iccid');
-    final target = candidates.single;
+    final target = _resolveProfileSelector(profiles, normalizedSelector);
 
     if (target.enabled) {
       throw const RemoteGatewayException('cannot_delete_active_profile');
@@ -2012,11 +2050,11 @@ class RemoteGatewayService {
       // users on a build without the fixes.
       try {
         await _announceToEveryone(_formatReleaseNotice(update));
+        await UpdateNotifier.markNotified(update);
       } catch (e) {
         _log.warning('Update announcement failed: $e');
       }
     }
-    await UpdateNotifier.markNotified(update);
   }
 
   /// Resends the SMS that never made it out.
@@ -2188,6 +2226,7 @@ class RemoteGatewayService {
   static bool _isCellularInterfaceName(String rawName) {
     final name = rawName.toLowerCase();
     return name.startsWith('rmnet') ||
+        name.startsWith('v4-') ||
         name.startsWith('ccmni') ||
         name.startsWith('pdp') ||
         name.startsWith('clat') ||
@@ -2426,14 +2465,18 @@ class RemoteGatewayService {
         final testUrl = body['controllerUrl'] as String? ?? AppSettings().proxyControllerUrl;
         final testSecret = body['secret'] as String? ?? AppSettings().proxySecret;
         final testService = ProxyLinkageService(controllerUrl: testUrl, secret: testSecret);
-        final conn = await testService.testConnection();
-        final groups = conn.alive ? await testService.getSelectorGroups() : const <ProxyGroupInfo>[];
-        await _writeJson(request.response, HttpStatus.ok, {
-          'alive': conn.alive,
-          'version': conn.version,
-          'error': conn.error,
-          'groups': groups.map((g) => {'name': g.name, 'now': g.now, 'all': g.all}).toList(),
-        });
+        try {
+          final conn = await testService.testConnection();
+          final groups = conn.alive ? await testService.getSelectorGroups() : const <ProxyGroupInfo>[];
+          await _writeJson(request.response, HttpStatus.ok, {
+            'alive': conn.alive,
+            'version': conn.version,
+            'error': conn.error,
+            'groups': groups.map((g) => {'name': g.name, 'now': g.now, 'all': g.all}).toList(),
+          });
+        } finally {
+          testService.close();
+        }
       } else if (request.method == 'POST' && path == '/api/v1/proxy/config') {
         final body = await _readJsonBody(request);
         final settings = AppSettings();
@@ -2800,18 +2843,24 @@ class RemoteGatewayService {
 
   Future<List<Map<String, Object?>>> _telegramGetUpdates(
     String token,
-    int offset,
-  ) async {
+    int offset, {
+    int limit = 20,
+  }) async {
     final uri = Uri.https('api.telegram.org', '/bot$token/getUpdates', {
       'offset': '$offset',
-      'limit': '50',
+      'limit': '$limit',
       'timeout': '25',
       'allowed_updates': '["message","callback_query"]',
     });
     final request = await _telegramHttpClient.getUrl(uri).timeout(const Duration(seconds: 10));
     final response = await request.close().timeout(const Duration(seconds: 35));
     final body = await response.transform(utf8.decoder).join().timeout(const Duration(seconds: 35));
-    if (body.length > 65536) throw const RemoteGatewayException('telegram_response_too_large');
+    if (body.length > 524288) {
+      if (limit > 1) {
+        return _telegramGetUpdates(token, offset, limit: 1);
+      }
+      throw const RemoteGatewayException('telegram_response_too_large');
+    }
     final decoded = jsonDecode(body);
     if (response.statusCode < 200 || response.statusCode >= 300 ||
         decoded is! Map || decoded['ok'] != true || decoded['result'] is! List) {
@@ -3108,10 +3157,11 @@ class RemoteGatewayService {
     final fileReq = await _telegramHttpClient.getUrl(fileUri).timeout(const Duration(seconds: 10));
     final fileResp = await fileReq.close().timeout(const Duration(seconds: 25));
     if (fileResp.statusCode < 200 || fileResp.statusCode >= 300) {
+      await fileResp.drain<void>().timeout(const Duration(seconds: 10)).catchError((Object _) {});
       throw const RemoteGatewayException('telegram_file_download_failed');
     }
     final builder = BytesBuilder(copy: false);
-    await for (final chunk in fileResp) {
+    await for (final chunk in fileResp.timeout(const Duration(seconds: 30))) {
       if (builder.length + chunk.length > 10 * 1024 * 1024) {
         throw const RemoteGatewayException('image_too_large');
       }
@@ -4760,6 +4810,12 @@ class RemoteGatewayService {
     final profiles = await listProfiles().catchError(
       (Object _) => const <Map<String, Object?>>[],
     );
+    final readers = await listReaders().catchError(
+      (Object _) => const <Map<String, Object?>>[],
+    );
+    final keepAliveRules = await listKeepAliveRules().catchError(
+      (Object _) => const <Map<String, Object?>>[],
+    );
     final history = await _smsRelay.loadHistory().catchError(
       (Object _) => const <SmsHistoryEntry>[],
     );
@@ -4770,6 +4826,8 @@ class RemoteGatewayService {
     return {
       'status': statusMap,
       'profiles': profiles,
+      'readers': readers,
+      'keepAliveRules': keepAliveRules,
       'messages': sortedHistory.take(20).map((entry) => {
             'sender': entry.sender,
             'body': entry.body,
@@ -4935,6 +4993,9 @@ function fmtEpoch(ms){if(!ms)return '—';const d=new Date(ms);const p=n=>String
 function fmtRemain(sec){if(sec==null)return null;const s=Math.max(0,sec|0);const m=Math.floor(s/60);return m+'分'+String(s%60).padStart(2,'0')+'秒'}
 
 function render(){
+  const snap={};
+  ['pUrl','pSecret','pGroup','locLat','locLng','locName','aProfile','aAlias','aToken','aAc','aCc','aReader'].forEach(id=>{const el=$('#'+id);if(el)snap[id]=el.value});
+  const focusId=document.activeElement&&document.activeElement.id;
   const d=S.data||{},st=d.status||{},session=st.session,network=st.network,device=st.device,card=st.card,proxy=st.proxy,guard=st.dataGuard,loc=st.location;
   $('#gwPill').textContent=st.gateway==='running'?'网关运行中':'网关已停止';
   $('#gwPill').className='pill '+(st.gateway==='running'?'ok':'bad');
@@ -4978,7 +5039,7 @@ function render(){
   }
   if(card&&card.eid)db.push('<div class="kv"><span>EID</span><b class="mono">'+esc(card.eid)+'</b></div>');
   if(card&&card.freeNonVolatileMemoryBytes!=null)db.push('<div class="kv"><span>芯片剩余空间</span><b>'+(card.freeNonVolatileMemoryBytes/1024).toFixed(1)+' KB</b></div>');
-  if(st.selectedReader)db.push('<div class="kv"><span>读卡器</span><b>'+esc(st.selectedReader)+'</b></div>');
+  if(st.selectedReader)db.push('<div class="kv"><span>读卡器</span><b>'+esc(st.selectedReader+(st.selectedChip?(' · '+st.selectedChip):''))+'</b></div>');
   $('#deviceBox').innerHTML=db.join('')||'<div class="muted">无数据</div>';
 
   // guard
@@ -5008,7 +5069,7 @@ function render(){
   pb.push('<label for="pUrl">External Controller</label><input id="pUrl" value="'+esc(cfg.controllerUrl||proxy&&proxy.controllerUrl||'http://127.0.0.1:9090')+'">');
   pb.push('<label for="pSecret">Secret（留空则不修改）</label><input id="pSecret" type="password" placeholder="••••••">');
   pb.push('<label for="pGroup">Selector Group</label><input id="pGroup" value="'+esc(cfg.targetGroup||proxy&&proxy.targetGroup||'PROXY')+'">');
-  pb.push('<div class="row"><button data-act="proxySave" class="primary">保存并启用</button><button data-act="proxyTest">测试连接</button></div>');
+  pb.push('<div class="row"><button data-act="proxySave" class="primary">保存并启用</button><button data-act="proxyToggle">'+(proxy&&proxy.enabled?'关闭联动':'开启联动')+'</button><button data-act="proxyTest">测试连接</button></div>');
   $('#proxyBox').innerHTML=pb.join('');
 
   // location
@@ -5035,12 +5096,15 @@ function render(){
 
   // profiles
   const profiles=d.profiles||[];
-  $('#profilesBox').innerHTML=profiles.length?profiles.map((p,i)=>{
+  const readers=d.readers||[];
+  const otherChip=readers.find(r=>String(r.id||'').toLowerCase().startsWith('estk:')&&!r.selected);
+  const chipBar=otherChip?'<div class="row" style="margin:0 0 12px"><button data-act="chipQuick" data-reader="'+esc(otherChip.id)+'" class="primary">🔀 一键切至 '+esc(otherChip.name)+'</button></div>':'';
+  $('#profilesBox').innerHTML=chipBar+(profiles.length?profiles.map((p,i)=>{
     const flag=flagOf(p.alias,p.iccidPrefix);
     return '<div class="profile'+(p.enabled?' active':'')+'"><div class="flag">'+flag+'</div><div class="meta"><div>'+esc(p.alias||('Profile '+(i+1)))+'</div><small class="mono">'+(p.iccidSuffix?('尾号 '+esc(p.iccidSuffix)):'')+(p.enabled?' · 当前激活':'')+'</small></div><div class="acts">'+
-      (p.enabled?'<button disabled>已激活</button>':'<button data-act="switch5" data-idx="'+(i+1)+'" class="primary">⏱️ 5分钟接码</button><button data-act="switchPerm" data-idx="'+(i+1)+'">常驻</button>')+
-      '<button data-act="kaNow" data-idx="'+(i+1)+'">⚡保号</button></div></div>';
-  }).join(''):'<div class="muted">卡内暂无 Profile。</div>';
+      (p.enabled?'<button disabled>已激活</button>':'<button data-act="switch5" data-idx="'+(i+1)+'" class="primary">⏱️ 5分钟接码</button><button data-act="switchPerm" data-idx="'+(i+1)+'">常驻</button><button data-act="kaNow" data-idx="'+(i+1)+'">⚡保号</button>')+
+      '</div></div>';
+  }).join(''):'<div class="muted">卡内暂无 Profile。</div>');
 
   // sms
   const messages=d.messages||[];
@@ -5051,16 +5115,27 @@ function render(){
   }).join(''):'<div class="muted">暂无短信记录。</div>';
 
   // advanced
-  const opts=profiles.map((p,i)=>'<option value="'+(i+1)+'">'+esc((p.alias||('Profile '+(i+1)))+' (尾号 '+(p.iccidSuffix||'?'))+'</option>').join('');
+  const opts=profiles.map((p,i)=>'<option value="'+(i+1)+'">'+esc((p.alias||('Profile '+(i+1)))+' (尾号 '+(p.iccidSuffix||'?')+')')+'</option>').join('');
+  const readerOpts=readers.map(r=>'<option value="'+esc(r.id)+'"'+(r.selected?' selected':'')+'>'+esc((r.selected?'🟢 ':'')+r.name+' ('+r.id+')')+'</option>').join('');
   $('#advancedBox').innerHTML=
     '<label for="aProfile">目标 Profile</label><select id="aProfile">'+opts+'</select>'+
     '<label for="aAlias">新备注名（重命名）</label><input id="aAlias" placeholder="例如 Saily US">'+
-    '<div class="row"><button data-act="rename">✏️ 重命名</button><button data-act="kaSet">🛡️ 每90天保号</button><button data-act="deleteReq" class="danger">🗑️ 申请删除</button></div>'+
+    '<div class="row"><button data-act="rename">✏️ 重命名</button><button data-act="kaSet">🛡️ 每90天保号</button><button data-act="kaOff">关闭保号</button><button data-act="deleteReq" class="danger">🗑️ 申请删除</button></div>'+
     '<label for="aToken">删除确认令牌</label><input id="aToken" placeholder="由“申请删除”返回">'+
     '<div class="row"><button data-act="deleteConfirm" class="danger">确认删除</button></div>'+
     '<label for="aAc">激活码 LPA:1$…</label><input id="aAc" placeholder="LPA:1$smdp$matching-id">'+
     '<label for="aCc">确认码（可选）</label><input id="aCc">'+
-    '<div class="row"><button data-act="download" class="primary">⬇️ 下载并启用</button><button data-act="reader">🔀 切换读卡器</button></div>';
+    '<div class="row"><button data-act="download" class="primary">⬇️ 下载安装</button></div>'+
+    (readers.length?'<label for="aReader">卡槽 / 芯片切换</label><select id="aReader">'+readerOpts+'</select><div class="row"><button data-act="reader">🔀 切换读卡器/芯片</button></div>':'');
+
+  Object.keys(snap).forEach(id=>{
+    if(snap[id]==null||snap[id]==='')return;
+    const el=$('#'+id);if(!el)return;
+    if(el.tagName==='SELECT'){if([...el.options].some(o=>o.value===snap[id]))el.value=snap[id]}
+    else el.value=snap[id];
+  });
+  if(S.pendingDeleteToken){const tk=$('#aToken');if(tk)tk.value=S.pendingDeleteToken}
+  if(focusId){const fe=$('#'+focusId);if(fe)try{fe.focus()}catch(_){}}
 }
 
 async function refresh(quiet){
@@ -5087,14 +5162,23 @@ document.addEventListener('click',async ev=>{
   if(act==='switchPerm')return run(()=>api('/api/v1/switch','POST',{profile:String(idx)}),'已开始常驻切卡');
   if(act==='kaNow')return run(()=>api('/api/v1/keepalive','POST',{profile:String(idx),runNow:true}),'保号任务已启动');
   if(act==='kaSet')return run(()=>api('/api/v1/keepalive','POST',{profile:$('#aProfile').value,intervalDays:90}),'已设定 90 天保号');
+  if(act==='kaOff')return run(()=>api('/api/v1/keepalive','POST',{profile:$('#aProfile').value,intervalDays:0}),'已关闭定时保号');
   if(act==='rename')return run(()=>api('/api/v1/rename','POST',{profile:$('#aProfile').value,alias:$('#aAlias').value}),'已重命名');
-  if(act==='deleteReq')return run(async()=>{const r=await api('/api/v1/delete/request','POST',{profile:$('#aProfile').value});$('#aToken').value=r.token||'';return r},'删除令牌已生成');
-  if(act==='deleteConfirm')return run(()=>api('/api/v1/delete/confirm','POST',{token:$('#aToken').value}),'已删除');
-  if(act==='download')return run(()=>api('/api/v1/download','POST',{activationCode:$('#aAc').value,confirmationCode:$('#aCc').value||undefined}),'下载已开始');
-  if(act==='reader')return run(()=>api('/api/v1/reader','POST',{reader:'2'}),'已切换读卡器');
+  if(act==='deleteReq')return run(async()=>{const r=await api('/api/v1/delete/request','POST',{profile:$('#aProfile').value});S.pendingDeleteToken=r.token||'';$('#aToken').value=S.pendingDeleteToken;return r},'删除令牌已生成');
+  if(act==='deleteConfirm')return run(async()=>{const tok=$('#aToken').value;S.pendingDeleteToken='';const r=await api('/api/v1/delete/confirm','POST',{token:tok});$('#aToken').value='';return r},'已删除');
+  if(act==='download')return run(()=>api('/api/v1/download','POST',{activationCode:$('#aAc').value,confirmationCode:$('#aCc').value||undefined}),'下载已完成');
+  if(act==='reader')return run(()=>{const sel=$('#aReader');return api('/api/v1/reader','POST',{reader:sel?sel.value:'1'})},'已切换读卡器/芯片');
+  if(act==='chipQuick')return run(()=>api('/api/v1/reader','POST',{reader:btn.dataset.reader}),'已切换芯片');
   if(act==='guardToggle')return run(()=>api('/api/v1/dataguard','POST',{enabled:!(S.data&&S.data.status&&S.data.status.dataGuard&&S.data.status.dataGuard.enabled)}),'流量卫士已更新');
   if(act==='guardApply')return run(()=>api('/api/v1/dataguard/apply','POST',{}),'已锁定当前卡数据');
-  if(act==='proxyTest')return run(async()=>{const r=await api('/api/v1/proxy/test','POST',{controllerUrl:$('#pUrl').value,secret:$('#pSecret').value||undefined});toast(r.alive?('连接成功 · '+(r.version||'ok')):('连接失败 · '+(r.error||'')),!r.alive);return r});
+  if(act==='proxyToggle')return run(()=>api('/api/v1/proxy/config','POST',{enabled:!(S.data&&S.data.status&&S.data.status.proxy&&S.data.status.proxy.enabled)}),'代理联动开关已更新');
+  if(act==='proxyTest')return (async()=>{
+    btn.disabled=true;
+    try{
+      const r=await api('/api/v1/proxy/test','POST',{controllerUrl:$('#pUrl').value,secret:$('#pSecret').value||undefined});
+      toast(r.alive?('连接成功 · '+(r.version||'ok')):('连接失败 · '+(r.error||'')),!r.alive);
+    }catch(e){toast(e.message,true)}finally{btn.disabled=false}
+  })();
   if(act==='proxySave')return run(async()=>{
     const body={enabled:true,controllerUrl:$('#pUrl').value,targetGroup:$('#pGroup').value};
     if($('#pSecret').value)body.secret=$('#pSecret').value;

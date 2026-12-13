@@ -196,9 +196,11 @@ class TransferDownloader {
         onStatusMessage: (msg) => onStatus?.call(msg),
       );
 
-      final installedIccid = metadata.iccid != null
-          ? IccidFormatter.forDisplay(
-              HexUtils.swapNibbles(HexUtils.bytesToHex(metadata.iccid!)))
+      final rawIccid = metadata.iccid != null
+          ? HexUtils.swapNibbles(HexUtils.bytesToHex(metadata.iccid!))
+          : null;
+      final installedIccid = rawIccid != null
+          ? IccidFormatter.forDisplay(rawIccid)
           : null;
 
       if (settings.notifProcessAfterInstall &&
@@ -207,10 +209,10 @@ class TransferDownloader {
       }
 
       // --- Enable the freshly installed profile so the carrier can activate it ---
-      if (enableAfterInstall && installedIccid != null) {
+      if (enableAfterInstall && rawIccid != null) {
         onStatus?.call('Enabling profile');
         try {
-          await manager.enableProfile(installedIccid, useChannel: channel);
+          await manager.enableProfile(rawIccid, useChannel: channel);
           if (settings.isAnyNotificationProcessingEnabled) {
             await _processNotifications(channel, settings);
           }

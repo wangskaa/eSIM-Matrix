@@ -298,7 +298,8 @@ jobs:
           RELEASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
           DIRECT_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${APK_FILE}"
 
-          python3 - "$VERSION" "$BUILD_NUMBER" "$RELEASE_URL" "$DIRECT_URL" "$NOTES" <<'PY' > dist/update_feed.json
+          if [ "$IS_PRERELEASE" != "true" ]; then
+            python3 - "$VERSION" "$BUILD_NUMBER" "$RELEASE_URL" "$DIRECT_URL" "$NOTES" <<'PY' > dist/update_feed.json
           import json, sys
           version, build_num, release_url, download_url, notes = sys.argv[1:6]
           payload = {
@@ -322,12 +323,13 @@ jobs:
           print(json.dumps(payload, ensure_ascii=False, indent=2))
           PY
 
-          FEED_TAG="${UPDATE_FEED_TAG}"
-          if gh release view "$FEED_TAG" >/dev/null 2>&1; then
-            gh release upload "$FEED_TAG" dist/update_feed.json --clobber
-            gh release edit "$FEED_TAG" --target "$COMMIT_SHA" --notes "Latest: v${VERSION}+${BUILD_NUMBER} (${TAG})" --prerelease
-          else
-            gh release create "$FEED_TAG" dist/update_feed.json --target "$COMMIT_SHA" --title "App Update Feed" --notes "Latest: v${VERSION}+${BUILD_NUMBER} (${TAG})" --prerelease
+            FEED_TAG="${UPDATE_FEED_TAG}"
+            if gh release view "$FEED_TAG" >/dev/null 2>&1; then
+              gh release upload "$FEED_TAG" dist/update_feed.json --clobber
+              gh release edit "$FEED_TAG" --target "$COMMIT_SHA" --notes "Latest: v${VERSION}+${BUILD_NUMBER} (${TAG})" --prerelease
+            else
+              gh release create "$FEED_TAG" dist/update_feed.json --target "$COMMIT_SHA" --title "App Update Feed" --notes "Latest: v${VERSION}+${BUILD_NUMBER} (${TAG})" --prerelease
+            fi
           fi
 
           {

@@ -55,52 +55,54 @@ class _ProfileTagManagerPageState extends State<ProfileTagManagerPage> {
       // Update the profile object locally to reflect changes immediately if passed by reference,
       // but primarily we send to modem.
 
-      await widget.manager.adapter.connect(widget.reader);
-      final channel = await widget.manager.openSession();
-      try {
-        await widget.manager.renameProfile(
-          widget.profile.iccid,
-          fullNickname,
-          useChannel: channel,
-        );
+      await widget.manager.adapter.runExclusive(() async {
+        await widget.manager.adapter.connect(widget.reader);
+        final channel = await widget.manager.openSession();
+        try {
+          await widget.manager.renameProfile(
+            widget.profile.iccid,
+            fullNickname,
+            useChannel: channel,
+          );
+        } finally {
+          await channel.close();
+        }
+      });
 
-        if (mounted) {
-          if (newDateTag != null) {
-            if (oldDateTag == null) {
-              await TagNotificationService().promptAndSchedule(
-                context,
-                widget.profile.iccid,
-                newDateTag,
-              );
-            } else if (oldDateTag.raw != newDateTag.raw) {
-              await TagNotificationService().promptAndReschedule(
-                context,
-                widget.profile.iccid,
-                oldDateTag,
-                newDateTag,
-              );
-            }
-          } else if (oldDateTag != null) {
-            await TagNotificationService().promptAndRemove(
+      if (mounted) {
+        if (newDateTag != null) {
+          if (oldDateTag == null) {
+            await TagNotificationService().promptAndSchedule(
+              context,
+              widget.profile.iccid,
+              newDateTag,
+            );
+          } else if (oldDateTag.raw != newDateTag.raw) {
+            await TagNotificationService().promptAndReschedule(
               context,
               widget.profile.iccid,
               oldDateTag,
+              newDateTag,
             );
           }
+        } else if (oldDateTag != null) {
+          await TagNotificationService().promptAndRemove(
+            context,
+            widget.profile.iccid,
+            oldDateTag,
+          );
         }
+      }
 
-        final metaService = await ProfileMetadataService.getInstance();
-        await metaService.saveProfile(
-          iccid: widget.profile.iccid,
-          nickname: fullNickname,
-          tags: _tags.map((t) => t.raw).toList(),
-        );
+      final metaService = await ProfileMetadataService.getInstance();
+      await metaService.saveProfile(
+        iccid: widget.profile.iccid,
+        nickname: fullNickname,
+        tags: _tags.map((t) => t.raw).toList(),
+      );
 
-        if (mounted) {
-          Navigator.pop(context, true);
-        }
-      } finally {
-        await channel.close();
+      if (mounted) {
+        Navigator.pop(context, true);
       }
     } catch (e) {
       if (mounted) {

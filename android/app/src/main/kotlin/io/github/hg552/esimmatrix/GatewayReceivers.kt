@@ -17,20 +17,29 @@ internal object GatewayAlarm {
 
     fun schedule(context: Context, deadlineEpochMillis: Long): Boolean {
         val manager = context.getSystemService(android.app.AlarmManager::class.java) ?: return false
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S &&
-            !manager.canScheduleExactAlarms()
-        ) {
-            return false
-        }
         val pendingIntent = pendingIntent(context)
+        val canExact = android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S ||
+            manager.canScheduleExactAlarms()
+        if (canExact) {
+            try {
+                manager.setExactAndAllowWhileIdle(
+                    android.app.AlarmManager.RTC_WAKEUP,
+                    deadlineEpochMillis,
+                    pendingIntent,
+                )
+                return true
+            } catch (_: SecurityException) {
+                // Fall through to inexact idle-allowed alarm below.
+            }
+        }
         return try {
-            manager.setExactAndAllowWhileIdle(
+            manager.setAndAllowWhileIdle(
                 android.app.AlarmManager.RTC_WAKEUP,
                 deadlineEpochMillis,
                 pendingIntent,
             )
             true
-        } catch (_: SecurityException) {
+        } catch (_: Exception) {
             false
         }
     }

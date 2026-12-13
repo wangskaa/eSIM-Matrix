@@ -43,7 +43,7 @@ internal class SmsRelayReceiver : BroadcastReceiver() {
             // marks the entry failed (retryable) and releases its lock.
             ThreadPoolExecutor.AbortPolicy(),
         )
-        private val retryBackoffMillis = longArrayOf(0L, 1200L, 3000L)
+        private val retryBackoffMillis = longArrayOf(0L, 2000L, 5000L, 10000L)
 
         /** How many messages one sweep resends before the next one takes over. */
         private const val MAX_RETRY_ITEMS_PER_SWEEP = 20
@@ -359,7 +359,19 @@ internal class CallRelayReceiver : BroadcastReceiver() {
         val origin = SmsRelayReceiver.readOriginFromIntent(context, intent)
         val appContext = context.applicationContext
         val pendingResult = goAsync()
+        val pm = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "esimmatrix:call_relay")?.apply {
+            setReferenceCounted(false)
+            runCatching { acquire(25_000L) }
+        }
         Thread {
+            var finishedBroadcast = false
+            fun finishBroadcastOnce() {
+                if (!finishedBroadcast) {
+                    finishedBroadcast = true
+                    runCatching { pendingResult.finish() }
+                }
+            }
             try {
                 if (rawNumber.isEmpty()) {
                     try { Thread.sleep(500L) } catch (_: InterruptedException) {}
@@ -367,6 +379,9 @@ internal class CallRelayReceiver : BroadcastReceiver() {
                         return@Thread
                     }
                 }
+                // Release the foreground broadcast before blocking on network I/O
+                // so PHONE_STATE can never trigger a 10s system Broadcast ANR.
+                finishBroadcastOnce()
                 fun buildCallWebhookPayload(): String = JSONObject()
                     .put("event", "call.ringing")
                     .put("caller", callerDisplay)
@@ -379,9 +394,10 @@ internal class CallRelayReceiver : BroadcastReceiver() {
                     when (settings.mode) {
                         SmsRelayMode.TELEGRAM -> {
                             if (!settings.webhookEndpoint.isNullOrBlank() && !settings.webhookToken.isNullOrBlank()) {
-                                runCatching {
-                                    SmsRelayWebhookClient.post(settings.webhookEndpoint, settings.webhookToken, buildCallWebhookPayload())
-                                }
+                                val ep = settings.webhookEndpoint
+                                val tk = settings.webhookToken
+                                val payload = buildCallWebhookPayload()
+                                Thread { runCatching { SmsRelayWebhookClient.post(ep, tk, payload) } }.start()
                             }
                             val chatId = settings.telegramChatId ?: "chat_id_missing"
                             TelegramBotClient.sendCallAlert(settings.telegramToken ?: settings.token, chatId, callerDisplay, origin)
@@ -389,9 +405,9 @@ internal class CallRelayReceiver : BroadcastReceiver() {
                         }
                         SmsRelayMode.WEBHOOK -> {
                             if (!settings.telegramChatId.isNullOrBlank() && !settings.telegramToken.isNullOrBlank()) {
-                                runCatching {
-                                    TelegramBotClient.sendCallAlert(settings.telegramToken, settings.telegramChatId, callerDisplay, origin)
-                                }
+                                val tk = settings.telegramToken
+                                val cid = settings.telegramChatId
+                                Thread { runCatching { TelegramBotClient.sendCallAlert(tk, cid, callerDisplay, origin) } }.start()
                             }
                             val endpoint = settings.webhookEndpoint ?: settings.endpoint ?: "endpoint_missing"
                             val whToken = settings.webhookToken ?: settings.token ?: ""
@@ -433,7 +449,12 @@ internal class CallRelayReceiver : BroadcastReceiver() {
             } catch (e: Exception) {
                 Log.w(TAG, "Call relay error: $e")
             } finally {
-                pendingResult.finish()
+                finishBroadcastOnce()
+                runCatching {
+                    if (wakeLock?.isHeld == true) {
+                        wakeLock.release()
+                    }
+                }
             }
         }.start()
     }
