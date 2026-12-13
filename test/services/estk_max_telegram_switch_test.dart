@@ -1855,10 +1855,13 @@ void main() {
         // then return to SE0.
         await service.selectReader('estk:SE1');
         await service.setKeepAliveRule('SE1 Secondary HK', intervalDays: 30);
+        final initialLastRun =
+            (await service.listKeepAliveRules()).single['lastRunEpochMillis']
+                as int;
         await service.selectReader('estk:SE0');
 
         // Round 1: once SE1 is opened, every attempt to reopen SE0 fails ->
-        // throws keepalive_restore_failed, leaves lastRunEpochMillis at 0,
+        // throws keepalive_restore_failed, leaves lastRunEpochMillis unchanged,
         // and persists SE0 as the pending restore target.
         var se1Visited = false;
         adapter.onBeforeOpenChannel = (aids) {
@@ -1890,7 +1893,7 @@ void main() {
         );
         expect(
           (await service.listKeepAliveRules()).single['lastRunEpochMillis'],
-          equals(0),
+          equals(initialLastRun),
         );
 
         // Round 2: starts while still parked on SE1 and SE0 is still failing ->
@@ -1907,7 +1910,7 @@ void main() {
         );
         expect(
           (await service.listKeepAliveRules()).single['lastRunEpochMillis'],
-          equals(0),
+          equals(initialLastRun),
         );
 
         // Round 3: still starting on SE1, SE0 fails once then succeeds on retry ->
@@ -1938,7 +1941,7 @@ void main() {
         final rulesAfterRecovery = await service.listKeepAliveRules();
         expect(
           rulesAfterRecovery.single['lastRunEpochMillis'] as int,
-          greaterThan(0),
+          greaterThan(initialLastRun),
         );
       },
     );
@@ -1964,6 +1967,9 @@ void main() {
         await service.selectReader('omapi:SIM2');
         await service.selectReader('estk:SE1');
         await service.setKeepAliveRule('SE1 Secondary HK', intervalDays: 30);
+        final initialLastRun =
+            (await service.listKeepAliveRules()).single['lastRunEpochMillis']
+                as int;
         await service.selectReader('omapi:SIM1');
 
         // Round 1: fails restoring SIM1 -> stays parked on SIM2 with rule unstamped.
@@ -1981,7 +1987,7 @@ void main() {
         expect(control.selectedReaderId, equals('omapi:SIM2'));
         expect(
           (await service.listKeepAliveRules()).single['lastRunEpochMillis'],
-          equals(0),
+          equals(initialLastRun),
         );
 
         // Round 2: starts from SIM2 while SIM1 still fails -> must keep failing
@@ -1999,7 +2005,7 @@ void main() {
         expect(control.selectedReaderId, equals('omapi:SIM2'));
         expect(
           (await service.listKeepAliveRules()).single['lastRunEpochMillis'],
-          equals(0),
+          equals(initialLastRun),
         );
 
         // Round 3: SIM1 recovers while still parked on SIM2 -> restores SIM1
@@ -2011,7 +2017,7 @@ void main() {
         expect(
           (await service.listKeepAliveRules()).single['lastRunEpochMillis']
               as int,
-          greaterThan(0),
+          greaterThan(initialLastRun),
         );
       },
     );

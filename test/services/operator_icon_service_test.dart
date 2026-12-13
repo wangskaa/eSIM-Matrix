@@ -16,6 +16,7 @@ void main() {
     'concurrent operators resolving to the same imageUrl reuse one download and cache every key',
     () async {
       final db = _InMemoryIconDatabase();
+      final requestStarted = Completer<void>();
       final downloadGate = Completer<http.Response>();
       var httpRequests = 0;
       const sharedUrl = 'https://operator-icons.pages.dev/icons/310/tmobile.png';
@@ -25,6 +26,9 @@ void main() {
       final client = MockClient((request) {
         httpRequests++;
         expect(request.url.toString(), sharedUrl);
+        if (!requestStarted.isCompleted) {
+          requestStarted.complete();
+        }
         return downloadGate.future;
       });
       addTearDown(client.close);
@@ -49,6 +53,7 @@ void main() {
       ]);
 
       // All three cache keys are awaiting the single in-flight HTTP request.
+      await requestStarted.future;
       expect(httpRequests, 1);
 
       downloadGate.complete(http.Response.bytes(pngBytes, 200));
