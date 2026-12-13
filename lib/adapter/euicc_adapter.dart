@@ -344,6 +344,9 @@ abstract class BaseAdapter implements Adapter {
 
   @override
   void updateConnectedReader(Reader? reader) {
+    if (_currentReader?.id != reader?.id) {
+      currentEid = null;
+    }
     _currentReader = reader;
   }
 

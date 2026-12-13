@@ -99,11 +99,15 @@ class ProfileManager {
 
   void setWorkingAid(String readerId, String aid) {
     // Only bind lastAtr when the adapter is currently connected to this reader;
-    // otherwise leave ATR empty until connect() populates and validates it.
-    final boundAtr = adapter.connectedReader?.id == readerId
-        ? (adapter.lastAtr ?? '')
-        : '';
-    _workingAidCache[readerId] = {'aid': aid, 'atr': boundAtr};
+    // otherwise mark the explicit selection as pending so openSession() tries
+    // it after connect() even on cards with a masked/non-eSTK ATR.
+    final isConnectedToReader = adapter.connectedReader?.id == readerId;
+    final boundAtr = isConnectedToReader ? (adapter.lastAtr ?? '') : '';
+    _workingAidCache[readerId] = {
+      'aid': aid,
+      'atr': boundAtr,
+      if (!isConnectedToReader) 'pending': 'true',
+    };
   }
 
   void clearWorkingAid(String readerId) {
@@ -201,6 +205,7 @@ class ProfileManager {
       final currentAtr = adapter.lastAtr;
 
       final cachedAtr = cached?['atr'] ?? '';
+      final isPendingSelection = cached?['pending'] == 'true';
       final isCachedEstkAid = (cached?['aid'] ?? '')
           .toUpperCase()
           .startsWith('A06573746B');
@@ -208,10 +213,16 @@ class ProfileManager {
           currentAtr != null &&
           currentAtr.isNotEmpty &&
           !RegExp(r'6573746B', caseSensitive: false).hasMatch(currentAtr);
-      final atrMatches = cachedAtr.isEmpty
+      final atrMatches = isPendingSelection
+          ? true
+          : cachedAtr.isEmpty
           ? !(isCachedEstkAid && isKnownNonEstkAtr)
           : (currentAtr != null ? cachedAtr == currentAtr : cachedAtr.isEmpty);
       if (cached != null && atrMatches) {
+        if (isPendingSelection) {
+          cached['atr'] = currentAtr ?? '';
+          cached.remove('pending');
+        }
         final workingAidHex = cached['aid'];
         if (workingAidHex != null) {
           try {

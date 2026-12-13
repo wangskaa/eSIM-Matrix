@@ -1106,6 +1106,14 @@ class AppSettings extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> clearPreferredEstkAid(String readerId, String atr) async {
+    final key =
+        'preferredEstkAid_v1_${readerId.toLowerCase()}|${atr.toUpperCase()}';
+    if (_prefs?.containsKey(key) != true) return;
+    await _prefs?.remove(key);
+    notifyListeners();
+  }
+
   String? getPersistedEid(String readerId) {
     final key = readerId.toLowerCase();
     final jsonStr = _prefs?.getString('persisted_reader_eids_v2');

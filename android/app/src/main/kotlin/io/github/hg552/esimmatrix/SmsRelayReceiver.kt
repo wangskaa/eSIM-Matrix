@@ -17,12 +17,137 @@ import java.net.URI
 import java.net.URL
 import java.nio.charset.StandardCharsets
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.HttpsURLConnection
+
+internal data class CallRelayDeliveryResult(
+    val primaryError: String?,
+    val secondaryError: String?,
+)
+
+internal object SmsRelayDeliveryPolicy {
+    val retryBackoffMillis = longArrayOf(0L, 2000L, 5000L, 10000L)
+
+    /**
+     * Worst-case single SMS delivery with 4 CF Worker attempts (4 * 16s = 64s),
+     * 17s cumulative backoff, optional 10s secondary webhook copy, and 2s store
+     * finish margin totals ~93s. Keeping the partial wake lock at 100s ensures
+     * retries complete before the lock auto-expires.
+     */
+    const val SMS_WAKE_LOCK_TIMEOUT_MS = 100_000L
+    const val CALL_WAKE_LOCK_TIMEOUT_MS = 30_000L
+    const val DELIVERY_FINISH_RESERVE_MS = 2_000L
+    const val SECONDARY_JOIN_SAFETY_MARGIN_MS = 1_000L
+    const val WEBHOOK_OR_TELEGRAM_ATTEMPT_TIMEOUT_MS = 10_000L
+    const val CF_WORKER_ATTEMPT_TIMEOUT_MS = 16_000L
+
+    fun attemptTimeoutMillisForMode(mode: String): Long =
+        if (mode == SmsRelayMode.CF_WORKER) CF_WORKER_ATTEMPT_TIMEOUT_MS
+        else WEBHOOK_OR_TELEGRAM_ATTEMPT_TIMEOUT_MS
+
+    fun hasBudgetForRetry(
+        remainingBudgetMs: Long,
+        delayMs: Long,
+        attemptTimeoutMs: Long,
+    ): Boolean = remainingBudgetMs >= delayMs + attemptTimeoutMs + DELIVERY_FINISH_RESERVE_MS
+
+    fun runWithRetryBudget(
+        attemptTimeoutMs: Long,
+        deadlineNanos: Long? = null,
+        clockNanos: () -> Long = System::nanoTime,
+        sleepMillis: (Long) -> Unit = { Thread.sleep(it) },
+        onBudgetExhausted: ((remainingMs: Long, nextDelayMs: Long) -> Unit)? = null,
+        attempt: (attemptIndex: Int) -> Pair<String?, Boolean>,
+    ): String? {
+        var lastError: String? = "network_error"
+        for ((attemptIndex, delayMs) in retryBackoffMillis.withIndex()) {
+            if (attemptIndex > 0 && deadlineNanos != null) {
+                val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - clockNanos())
+                if (!hasBudgetForRetry(remainingMs, delayMs, attemptTimeoutMs)) {
+                    onBudgetExhausted?.invoke(remainingMs, delayMs)
+                    break
+                }
+            }
+            if (delayMs > 0L) {
+                try {
+                    sleepMillis(delayMs)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    break
+                }
+            }
+            val (errorCode, stopRetrying) = attempt(attemptIndex)
+            if (errorCode == null) return null
+            lastError = errorCode
+            if (stopRetrying) break
+        }
+        return lastError
+    }
+
+    fun deliverCallAlerts(
+        deadlineNanos: Long,
+        sendPrimary: () -> String?,
+        sendSecondary: (() -> String?)? = null,
+        clockNanos: () -> Long = System::nanoTime,
+    ): CallRelayDeliveryResult {
+        val secondaryError = AtomicReference<String?>(null)
+        val secondaryDone = if (sendSecondary != null) CountDownLatch(1) else null
+        if (sendSecondary != null && secondaryDone != null) {
+            Thread {
+                try {
+                    secondaryError.set(
+                        try {
+                            sendSecondary()
+                        } catch (e: TelegramBotException) {
+                            e.errorCode
+                        } catch (_: Exception) {
+                            "network_error"
+                        },
+                    )
+                } finally {
+                    secondaryDone.countDown()
+                }
+            }.start()
+        }
+
+        val primaryError = try {
+            sendPrimary()
+        } catch (e: TelegramBotException) {
+            e.errorCode
+        } catch (_: Exception) {
+            "network_error"
+        } finally {
+            if (secondaryDone != null) {
+                val remainingMs = TimeUnit.NANOSECONDS.toMillis(
+                    deadlineNanos - clockNanos(),
+                ) - SECONDARY_JOIN_SAFETY_MARGIN_MS
+                val finished = if (remainingMs > 0L) {
+                    try {
+                        secondaryDone.await(remainingMs, TimeUnit.MILLISECONDS)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        false
+                    }
+                } else {
+                    secondaryDone.count == 0L
+                }
+                if (!finished) {
+                    secondaryError.compareAndSet(null, "secondary_timeout")
+                }
+            }
+        }
+        return CallRelayDeliveryResult(
+            primaryError = primaryError,
+            secondaryError = secondaryError.get(),
+        )
+    }
+}
 
 internal class SmsRelayReceiver : BroadcastReceiver() {
     companion object {
@@ -43,7 +168,6 @@ internal class SmsRelayReceiver : BroadcastReceiver() {
             // marks the entry failed (retryable) and releases its lock.
             ThreadPoolExecutor.AbortPolicy(),
         )
-        private val retryBackoffMillis = longArrayOf(0L, 2000L, 5000L, 10000L)
 
         /** How many messages one sweep resends before the next one takes over. */
         private const val MAX_RETRY_ITEMS_PER_SWEEP = 20
@@ -78,6 +202,7 @@ internal class SmsRelayReceiver : BroadcastReceiver() {
             // A resend sweep must not re-deliver the courtesy channel: the
             // primary never got through, so the copy would be a duplicate.
             sendSecondary: Boolean = true,
+            deadlineNanos: Long? = null,
         ): String? {
             val token = settings.token ?: settings.webhookToken ?: settings.telegramToken ?: return "token_missing"
             val webhookPayload = buildWebhookPayload(messageId, sender, body, origin, receivedAtMillis)
@@ -100,16 +225,18 @@ internal class SmsRelayReceiver : BroadcastReceiver() {
                 }
             }
 
-            var lastError: String? = "network_error"
-            for (delayMs in retryBackoffMillis) {
-                if (delayMs > 0L) {
-                    try {
-                        Thread.sleep(delayMs)
-                    } catch (_: InterruptedException) {
-                        Thread.currentThread().interrupt()
-                        break
-                    }
-                }
+            val attemptTimeoutMs = SmsRelayDeliveryPolicy.attemptTimeoutMillisForMode(settings.mode)
+            return SmsRelayDeliveryPolicy.runWithRetryBudget(
+                attemptTimeoutMs = attemptTimeoutMs,
+                deadlineNanos = deadlineNanos,
+                onBudgetExhausted = { remainingMs, nextDelayMs ->
+                    Log.w(
+                        TAG,
+                        "Stopping SMS relay retries before wake lock expiry " +
+                            "(remaining=${remainingMs}ms, nextDelay=${nextDelayMs}ms, mode=${settings.mode})",
+                    )
+                },
+            ) { _ ->
                 try {
                     synchronized(deliveryLock) {
                         val now = System.currentTimeMillis()
@@ -126,7 +253,8 @@ internal class SmsRelayReceiver : BroadcastReceiver() {
 
                     val errorCode = when (settings.mode) {
                         SmsRelayMode.WEBHOOK -> {
-                            val endpoint = settings.webhookEndpoint ?: settings.endpoint ?: return "endpoint_missing"
+                            val endpoint = settings.webhookEndpoint ?: settings.endpoint
+                                ?: return@runWithRetryBudget "endpoint_missing" to true
                             val whToken = settings.webhookToken ?: token
                             val responseCode = SmsRelayWebhookClient.post(endpoint, whToken, webhookPayload)
                             if (!settings.telegramChatId.isNullOrBlank() && !settings.telegramToken.isNullOrBlank()) {
@@ -140,32 +268,31 @@ internal class SmsRelayReceiver : BroadcastReceiver() {
                             if (responseCode in 200..299) null else "http_$responseCode"
                         }
                         SmsRelayMode.TELEGRAM -> {
-                            val chatId = settings.telegramChatId ?: return "chat_id_missing"
+                            val chatId = settings.telegramChatId
+                                ?: return@runWithRetryBudget "chat_id_missing" to true
                             val tgToken = settings.telegramToken ?: token
                             sendSecondaryCopy()
                             TelegramBotClient.sendSms(tgToken, chatId, sender, body, origin)
                             null
                         }
                         SmsRelayMode.CF_WORKER -> {
-                            val endpoint = settings.endpoint ?: return "endpoint_missing"
-                            val channelId = settings.cfChannelId ?: return "channel_missing"
+                            val endpoint = settings.endpoint
+                                ?: return@runWithRetryBudget "endpoint_missing" to true
+                            val channelId = settings.cfChannelId
+                                ?: return@runWithRetryBudget "channel_missing" to true
                             sendSecondaryCopy()
                             SmsRelayCfWorkerClient.post(endpoint, channelId, token, sender, body, origin, receivedAtMillis)
                         }
-                        else -> return "invalid_mode"
+                        else -> return@runWithRetryBudget "invalid_mode" to true
                     }
-                    if (errorCode == null) return null
-                    lastError = errorCode
+                    errorCode to false
                 } catch (error: TelegramBotException) {
-                    lastError = error.errorCode
-                    if (error.errorCode in setOf("invalid_bot_token", "invalid_chat_id", "telegram_api_rejected")) {
-                        break
-                    }
+                    val stop = error.errorCode in setOf("invalid_bot_token", "invalid_chat_id", "telegram_api_rejected")
+                    error.errorCode to stop
                 } catch (_: Exception) {
-                    lastError = "network_error"
+                    "network_error" to false
                 }
             }
-            return lastError
         }
 
         fun retryUndelivered(context: Context, targetId: String? = null): Int {
@@ -255,12 +382,14 @@ internal class SmsRelayReceiver : BroadcastReceiver() {
                 dedupWindowMillis = dedupWindowMillis,
             ) ?: return false
 
+            val wakeLockDeadlineNanos = System.nanoTime() +
+                TimeUnit.MILLISECONDS.toNanos(SmsRelayDeliveryPolicy.SMS_WAKE_LOCK_TIMEOUT_MS)
             val wakeLock = try {
                 (applicationContext.getSystemService(Context.POWER_SERVICE) as PowerManager)
                     .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "${applicationContext.packageName}:sms-relay")
                     .apply {
                         setReferenceCounted(false)
-                        acquire(45_000L)
+                        acquire(SmsRelayDeliveryPolicy.SMS_WAKE_LOCK_TIMEOUT_MS)
                     }
             } catch (_: Exception) {
                 null
@@ -268,7 +397,15 @@ internal class SmsRelayReceiver : BroadcastReceiver() {
             try {
                 executor.execute {
                     try {
-                        val errorCode = deliverSingle(settings, sender, body, origin, receivedAtMillis)
+                        val errorCode = deliverSingle(
+                            settings = settings,
+                            sender = sender,
+                            body = body,
+                            origin = origin,
+                            receivedAtMillis = receivedAtMillis,
+                            messageId = entryId,
+                            deadlineNanos = wakeLockDeadlineNanos,
+                        )
                         SmsRelayStore.markDelivered(
                             applicationContext,
                             targetId = entryId,
@@ -280,14 +417,18 @@ internal class SmsRelayReceiver : BroadcastReceiver() {
                         }
                     } finally {
                         try {
-                            wakeLock?.release()
+                            if (wakeLock?.isHeld == true) {
+                                wakeLock.release()
+                            }
                         } catch (_: Exception) {}
                     }
                 }
             } catch (_: RejectedExecutionException) {
                 SmsRelayStore.markDelivered(applicationContext, entryId, false, "queue_full")
                 try {
-                    wakeLock?.release()
+                    if (wakeLock?.isHeld == true) {
+                        wakeLock.release()
+                    }
                 } catch (_: Exception) {}
             }
             return true
@@ -359,10 +500,12 @@ internal class CallRelayReceiver : BroadcastReceiver() {
         val origin = SmsRelayReceiver.readOriginFromIntent(context, intent)
         val appContext = context.applicationContext
         val pendingResult = goAsync()
+        val wakeLockDeadlineNanos = System.nanoTime() +
+            TimeUnit.MILLISECONDS.toNanos(SmsRelayDeliveryPolicy.CALL_WAKE_LOCK_TIMEOUT_MS)
         val pm = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
         val wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "esimmatrix:call_relay")?.apply {
             setReferenceCounted(false)
-            runCatching { acquire(25_000L) }
+            runCatching { acquire(SmsRelayDeliveryPolicy.CALL_WAKE_LOCK_TIMEOUT_MS) }
         }
         Thread {
             var finishedBroadcast = false
@@ -390,55 +533,108 @@ internal class CallRelayReceiver : BroadcastReceiver() {
                     .put("carrierName", origin.carrierName ?: JSONObject.NULL)
                     .toString()
 
-                val errorCode = try {
-                    when (settings.mode) {
-                        SmsRelayMode.TELEGRAM -> {
-                            if (!settings.webhookEndpoint.isNullOrBlank() && !settings.webhookToken.isNullOrBlank()) {
-                                val ep = settings.webhookEndpoint
-                                val tk = settings.webhookToken
-                                val payload = buildCallWebhookPayload()
-                                Thread { runCatching { SmsRelayWebhookClient.post(ep, tk, payload) } }.start()
+                val sendSecondary: (() -> String?)? = when (settings.mode) {
+                    SmsRelayMode.TELEGRAM -> {
+                        if (!settings.webhookEndpoint.isNullOrBlank() && !settings.webhookToken.isNullOrBlank()) {
+                            val ep = settings.webhookEndpoint
+                            val tk = settings.webhookToken
+                            val payload = buildCallWebhookPayload()
+                            val task: () -> String? = {
+                                val code = SmsRelayWebhookClient.post(ep, tk, payload)
+                                if (code in 200..299) null else "http_$code"
                             }
-                            val chatId = settings.telegramChatId ?: "chat_id_missing"
-                            TelegramBotClient.sendCallAlert(settings.telegramToken ?: settings.token, chatId, callerDisplay, origin)
+                            task
+                        } else {
                             null
                         }
-                        SmsRelayMode.WEBHOOK -> {
-                            if (!settings.telegramChatId.isNullOrBlank() && !settings.telegramToken.isNullOrBlank()) {
-                                val tk = settings.telegramToken
-                                val cid = settings.telegramChatId
-                                Thread { runCatching { TelegramBotClient.sendCallAlert(tk, cid, callerDisplay, origin) } }.start()
-                            }
-                            val endpoint = settings.webhookEndpoint ?: settings.endpoint ?: "endpoint_missing"
-                            val whToken = settings.webhookToken ?: settings.token ?: ""
-                            val code = SmsRelayWebhookClient.post(endpoint, whToken, buildCallWebhookPayload())
-                            if (code in 200..299) null else "http_$code"
-                        }
-                        SmsRelayMode.CF_WORKER -> {
-                            val endpoint = settings.endpoint ?: "endpoint_missing"
-                            val channelId = settings.cfChannelId ?: "channel_missing"
-                            val token = settings.token ?: ""
-                            SmsRelayCfWorkerClient.post(
-                                endpoint,
-                                channelId,
-                                token,
-                                "📞 来电: $callerDisplay",
-                                "收到呼入电话振铃提醒 (${origin.label})",
-                                origin,
-                                now,
-                            )
-                        }
-                        else -> "invalid_mode"
                     }
-                } catch (e: TelegramBotException) {
-                    e.errorCode
-                } catch (_: Exception) {
-                    "network_error"
+                    SmsRelayMode.WEBHOOK -> {
+                        if (!settings.telegramChatId.isNullOrBlank() && !settings.telegramToken.isNullOrBlank()) {
+                            val tk = settings.telegramToken
+                            val cid = settings.telegramChatId
+                            val task: () -> String? = {
+                                TelegramBotClient.sendCallAlert(tk, cid, callerDisplay, origin)
+                                null
+                            }
+                            task
+                        } else {
+                            null
+                        }
+                    }
+                    else -> null
+                }
+
+                val sendPrimary: () -> String? = when (settings.mode) {
+                    SmsRelayMode.TELEGRAM -> {
+                        val task: () -> String? = {
+                            val chatId = settings.telegramChatId
+                            val tgToken = settings.telegramToken ?: settings.token
+                            when {
+                                chatId.isNullOrBlank() -> "chat_id_missing"
+                                tgToken.isNullOrBlank() -> "token_missing"
+                                else -> {
+                                    TelegramBotClient.sendCallAlert(tgToken, chatId, callerDisplay, origin)
+                                    null
+                                }
+                            }
+                        }
+                        task
+                    }
+                    SmsRelayMode.WEBHOOK -> {
+                        val task: () -> String? = {
+                            val endpoint = settings.webhookEndpoint ?: settings.endpoint
+                            val whToken = settings.webhookToken ?: settings.token
+                            when {
+                                endpoint.isNullOrBlank() -> "endpoint_missing"
+                                whToken.isNullOrBlank() -> "token_missing"
+                                else -> {
+                                    val code = SmsRelayWebhookClient.post(endpoint, whToken, buildCallWebhookPayload())
+                                    if (code in 200..299) null else "http_$code"
+                                }
+                            }
+                        }
+                        task
+                    }
+                    SmsRelayMode.CF_WORKER -> {
+                        val task: () -> String? = {
+                            val endpoint = settings.endpoint
+                            val channelId = settings.cfChannelId
+                            val token = settings.token
+                            when {
+                                endpoint.isNullOrBlank() -> "endpoint_missing"
+                                channelId.isNullOrBlank() -> "channel_missing"
+                                token.isNullOrBlank() -> "token_missing"
+                                else -> SmsRelayCfWorkerClient.post(
+                                    endpoint,
+                                    channelId,
+                                    token,
+                                    "📞 来电: $callerDisplay",
+                                    "收到呼入电话振铃提醒 (${origin.label})",
+                                    origin,
+                                    now,
+                                )
+                            }
+                        }
+                        task
+                    }
+                    else -> {
+                        val task: () -> String? = { "invalid_mode" }
+                        task
+                    }
+                }
+
+                val delivery = SmsRelayDeliveryPolicy.deliverCallAlerts(
+                    deadlineNanos = wakeLockDeadlineNanos,
+                    sendPrimary = sendPrimary,
+                    sendSecondary = sendSecondary,
+                )
+                if (delivery.secondaryError != null) {
+                    Log.w(TAG, "Secondary call relay delivery failed (${delivery.secondaryError})")
                 }
                 SmsRelayStore.recordDelivery(
                     appContext,
-                    delivered = errorCode == null,
-                    errorCode = errorCode,
+                    delivered = delivery.primaryError == null,
+                    errorCode = delivery.primaryError,
                     sender = "📞 来电: $callerDisplay",
                     body = "收到呼入电话振铃提醒 (${origin.label})",
                     slotIndex = origin.slotIndex,

@@ -14,6 +14,19 @@ enum RemoteSyncAction {
   syncedSelectedReader,
 }
 
+/// Returns whether selecting a reader should perform a live card read instead
+/// of only restoring cached profiles with a silent connect.
+bool shouldLoadProfilesOnReaderSelection({
+  required bool forceRefresh,
+  required bool autoLoadProfiles,
+  required bool hasCachedProfiles,
+  required bool hasError,
+  required bool isNoCard,
+}) {
+  if (forceRefresh) return true;
+  return autoLoadProfiles && !hasCachedProfiles && !hasError && !isNoCard;
+}
+
 /// Coordinates applying remote gateway card-state changes onto the profiles UI.
 ///
 /// When an event targets a reader not yet present in the local reader list, the

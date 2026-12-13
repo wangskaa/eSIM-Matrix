@@ -1201,15 +1201,33 @@ class OmapiPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
                 }
             }
         }
+        val finalError = lastError
         runOnUiThread {
             if (isSecurityError) {
                 result.error(
                         "AccessControlException",
-                        "Access denied by ARA-M: ${lastError?.message ?: "no APDU access allowed"}",
+                        "Access denied by ARA-M: ${finalError?.message ?: "no APDU access allowed"}",
                         null,
                 )
             } else {
-                result.error("CHANNEL_FAILED", lastError?.message ?: "No AID opened", null)
+                val details =
+                        when (finalError) {
+                            is java.util.NoSuchElementException ->
+                                    mapOf(
+                                            "reason" to "AID_NOT_FOUND",
+                                            "exceptionType" to "NoSuchElementException",
+                                    )
+                            null -> mapOf("reason" to "NO_LOGICAL_CHANNEL_AVAILABLE")
+                            else -> mapOf("exceptionType" to finalError.javaClass.simpleName)
+                        }
+                val message =
+                        finalError?.message?.takeIf { it.isNotBlank() }
+                                ?: if (finalError == null) {
+                                    "No AID opened"
+                                } else {
+                                    finalError.javaClass.simpleName
+                                }
+                result.error("CHANNEL_FAILED", message, details)
             }
         }
     }

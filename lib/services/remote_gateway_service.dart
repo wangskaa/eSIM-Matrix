@@ -163,6 +163,8 @@ class RemoteGatewayService {
   static const String _lastSwitchKey = 'remote_gateway.last_switch.v1';
   static const String _telegramOffsetKey = 'remote_gateway.telegram_offset.v1';
   static const String _keepAliveKey = 'remote_gateway.keepalive.v1';
+  static const String _pendingKeepAliveRestoreKey =
+      'remote_gateway.keepalive_restore.v1';
   static final Logger _log = Logger('RemoteGatewayService');
 
   static const String _estkAidSe0 = 'A06573746B6D65FFFF4953442D522030';
@@ -201,10 +203,17 @@ class RemoteGatewayService {
 
   void _notifyCardStateChanged({String? readerId, String? estkAid}) {
     final prev = cardStateChange.value;
+    final nextReaderId = readerId ?? _profiles.selectedReaderId ?? prev.readerId;
+    final readerChanged =
+        prev.readerId != null &&
+        prev.readerId!.isNotEmpty &&
+        nextReaderId != null &&
+        nextReaderId.isNotEmpty &&
+        prev.readerId != nextReaderId;
     cardStateChange.value = RemoteCardStateChange(
       version: prev.version + 1,
-      readerId: readerId ?? _profiles.selectedReaderId ?? prev.readerId,
-      estkAid: estkAid ?? prev.estkAid,
+      readerId: nextReaderId,
+      estkAid: estkAid ?? (readerChanged ? '' : prev.estkAid),
     );
   }
 
@@ -259,6 +268,7 @@ class RemoteGatewayService {
   RemoteGatewayConfiguration? _configuration;
   _RemoteSession? _session;
   _PendingDeletion? _pendingDeletion;
+  static int _pendingRestoreGeneration = 0;
   NetworkStatusUpdate? _networkStatus;
   bool _running = false;
   bool _readyNotificationSent = false;
@@ -538,6 +548,7 @@ class RemoteGatewayService {
         _session = _session!.copyWith(
           defaultIccid: profile.iccid,
           defaultAlias: profile.alias,
+          defaultReaderId: readerId,
           defaultChipSelector: chipSelector,
         );
         await _saveSession(_session);
@@ -549,7 +560,11 @@ class RemoteGatewayService {
   Future<Map<String, Object?>> switchProfile(
     String selector, {
     Duration? duration,
-  }) => _serialize(() => _switchProfile(selector, duration: duration));
+  }) => _serialize(() async {
+    final result = await _switchProfile(selector, duration: duration);
+    await _savePendingKeepAliveRestore(null);
+    return result;
+  });
 
   Future<Map<String, Object?>> revertProfile({bool auto = false}) =>
       _serialize(() => _revert(auto: auto));
@@ -611,6 +626,7 @@ class RemoteGatewayService {
         if (!_running) throw const RemoteGatewayException('gateway_stopped');
         try {
           final selected = await _profiles.selectReader(selector);
+          await _savePendingKeepAliveRestore(null);
           final chipAid = _estkAidForChipSelector(selected.id);
           if (chipAid != null) {
             _notifyCardStateChanged(estkAid: chipAid);
@@ -672,50 +688,133 @@ class RemoteGatewayService {
     };
   });
 
+  /// Cancels any persisted keep-alive restore target after an explicit
+  /// user-initiated reader, chip, or profile selection in the phone UI.
+  ///
+  /// Gateway-triggered UI syncs (such as reacting to [cardStateChange]) must
+  /// NOT call this, or the gateway would wipe its own pending restore target.
+  Future<void> cancelPendingKeepAliveRestoreForUserSelection() async {
+    _pendingRestoreGeneration++;
+    await _savePendingKeepAliveRestore(null);
+  }
+
+  Future<void> _restoreReaderAndChipWithRetry({
+    required String? targetReader,
+    required String? targetChip,
+    required bool rethrowOnFailure,
+  }) async {
+    final target = _PendingKeepAliveRestore(
+      readerId: (targetReader != null && targetReader.isNotEmpty)
+          ? targetReader
+          : null,
+      chipSelector: (targetChip != null && targetChip.isNotEmpty)
+          ? targetChip
+          : null,
+    );
+    if (!target.hasTarget) {
+      await _savePendingKeepAliveRestore(null);
+      return;
+    }
+    final restoreGen = _pendingRestoreGeneration;
+    const retryDelays = <Duration>[
+      Duration(milliseconds: 200),
+      Duration(milliseconds: 400),
+    ];
+    Object? lastError;
+    var restored = false;
+    for (var attempt = 0; attempt <= retryDelays.length; attempt++) {
+      if (_pendingRestoreGeneration != restoreGen) return;
+      try {
+        if (target.readerId != null &&
+            target.readerId != _profiles.selectedReaderId) {
+          await _profiles.selectReader(target.readerId!);
+          if (_profiles.selectedReaderId != target.readerId) {
+            throw const RemoteGatewayException('keepalive_restore_failed');
+          }
+        }
+        if (target.chipSelector != null) {
+          if (target.readerId != null &&
+              target.readerId != _profiles.selectedReaderId) {
+            throw const RemoteGatewayException('keepalive_restore_failed');
+          }
+          final restoredChip = await _profiles.selectReader(
+            target.chipSelector!,
+          );
+          if (restoredChip.id.toLowerCase() !=
+              target.chipSelector!.toLowerCase()) {
+            throw const RemoteGatewayException('keepalive_restore_failed');
+          }
+        }
+        restored = true;
+        lastError = null;
+        break;
+      } catch (error) {
+        lastError = error;
+        if (attempt < retryDelays.length) {
+          await Future<void>.delayed(retryDelays[attempt]);
+        }
+      }
+    }
+    if (_pendingRestoreGeneration != restoreGen) return;
+    if (restored) {
+      await _savePendingKeepAliveRestore(null);
+    } else {
+      await _savePendingKeepAliveRestore(target);
+    }
+    try {
+      await _notifyCurrentCardStateChanged();
+    } catch (_) {}
+    if (!restored) {
+      _log.warning(
+        'Failed to restore original reader/chip after keep-alive '
+        '(${lastError ?? "unknown"})',
+      );
+      if (rethrowOnFailure) {
+        if (lastError is RemoteGatewayException) {
+          throw lastError;
+        }
+        throw const RemoteGatewayException('keepalive_restore_failed');
+      }
+    }
+  }
+
   Future<Map<String, Object?>> runKeepAliveNow(String selector) =>
       _serialize(() async {
         if (!_running) throw const RemoteGatewayException('gateway_stopped');
         final rules = await _loadKeepAliveRules();
         var profiles = await _profiles.listProfiles();
-        final originalReader = _profiles.selectedReaderId;
-        final originalChip = await _currentChipSelector();
-        var switchedReaderOrChip = false;
+        final existingPendingRestore = await _loadPendingKeepAliveRestore();
+        final liveReaderAtStart = _profiles.selectedReaderId;
+        final liveChipAtStart = await _currentChipSelector();
+        final originalReader = existingPendingRestore != null
+            ? existingPendingRestore.readerId
+            : liveReaderAtStart;
+        final originalChip = existingPendingRestore != null
+            ? existingPendingRestore.chipSelector
+            : liveChipAtStart;
+        var switchedReaderOrChip =
+            existingPendingRestore != null && existingPendingRestore.hasTarget;
 
-        Future<void> restoreOriginalReaderAndChip() async {
-          if (!switchedReaderOrChip) return;
-          if (originalReader != null &&
-              originalReader != _profiles.selectedReaderId) {
-            await _profiles
-                .selectReader(originalReader)
-                .catchError(
-                  (Object _) => const RemoteReaderEntry(
-                    id: '',
-                    name: '',
-                    selected: false,
-                  ),
-                );
-          }
-          if (originalChip != null && originalChip.isNotEmpty) {
-            await _profiles
-                .selectReader(originalChip)
-                .catchError(
-                  (Object _) => const RemoteReaderEntry(
-                    id: '',
-                    name: '',
-                    selected: false,
-                  ),
-                );
-          }
-          await _notifyCurrentCardStateChanged();
+        Future<void> markSwitchedAndPersistRestore() async {
+          switchedReaderOrChip = true;
+          await _savePendingKeepAliveRestore(
+            _PendingKeepAliveRestore(
+              readerId: originalReader,
+              chipSelector: originalChip,
+            ),
+          );
         }
 
         RemoteProfileEntry? target;
         try {
           target = _resolveProfileSelector(profiles, selector);
         } on RemoteGatewayException catch (e) {
-          if (e.code != 'profile_not_found') rethrow;
+          if (e.code != 'profile_not_found' && e.code != 'no_profiles') {
+            rethrow;
+          }
         }
-        var switchSucceeded = false;
+        var keepSwitchedState = false;
+        var primaryFailed = false;
         late final RemoteProfileEntry resolvedTarget;
         late final int idx;
         late final int dwell;
@@ -725,9 +824,12 @@ class RemoteGatewayService {
         try {
           if (target == null) {
             // If no explicit default profile was saved yet, capture the active
-            // profile on the current chip BEFORE switching to the other chip so
-            // auto-revert returns here after the 3-minute keep-alive dwell.
-            if (originalReader != null && await _loadDefault() == null) {
+            // profile on the current chip BEFORE switching away so auto-revert
+            // returns here after the 3-minute keep-alive dwell. Never capture
+            // from a leftover target chip while a previous restore is pending.
+            if (existingPendingRestore == null &&
+                originalReader != null &&
+                await _loadDefault() == null) {
               final activeHere = profiles.where((p) => p.enabled).toList();
               if (activeHere.length == 1) {
                 await _saveDefault(
@@ -750,24 +852,26 @@ class RemoteGatewayService {
                 .firstOrNull;
             final targetReader = matchedRule?.readerId;
             var switchedPhysicalReader = false;
+            var switchedThisAttempt = false;
             if (targetReader != null &&
                 targetReader.isNotEmpty &&
-                originalReader != null &&
-                originalReader != targetReader) {
+                liveReaderAtStart != targetReader) {
               await _profiles.selectReader(targetReader);
               _notifyCardStateChanged(readerId: targetReader, estkAid: '');
               switchedPhysicalReader = true;
-              switchedReaderOrChip = true;
+              switchedThisAttempt = true;
+              await markSwitchedAndPersistRestore();
             }
             final targetChip =
                 matchedRule?.chipSelector ??
                 (switchedPhysicalReader
                     ? null
-                    : _otherEstkChipSelector(originalChip));
+                    : _otherEstkChipSelector(liveChipAtStart));
             if (targetChip != null &&
                 targetChip.isNotEmpty &&
                 (switchedPhysicalReader ||
-                    targetChip.toLowerCase() != originalChip?.toLowerCase())) {
+                    targetChip.toLowerCase() !=
+                        liveChipAtStart?.toLowerCase())) {
               try {
                 await _profiles.selectReader(targetChip);
                 final aid = _estkAidForChipSelector(targetChip);
@@ -777,10 +881,11 @@ class RemoteGatewayService {
                     estkAid: aid,
                   );
                 }
-                switchedReaderOrChip = true;
+                switchedThisAttempt = true;
+                await markSwitchedAndPersistRestore();
               } catch (_) {}
             }
-            if (switchedReaderOrChip) {
+            if (switchedThisAttempt) {
               profiles = await _profiles.listProfiles();
               target = _resolveProfileSelector(profiles, selector);
             }
@@ -793,15 +898,30 @@ class RemoteGatewayService {
           res = await _switchProfile(
             resolvedTarget.iccid,
             duration: Duration(seconds: dwell),
+            allowCrossReaderDefault: true,
           );
-          switchSucceeded = true;
+          // Only stay on the switched reader/chip when an actual dwell session
+          // with auto-revert was started; an `already_active` return does not
+          // arm a revert timer, so restore the original reader/chip immediately.
+          keepSwitchedState = res['state'] != 'already_active';
+          if (keepSwitchedState) {
+            await _savePendingKeepAliveRestore(null);
+          }
+        } catch (_) {
+          primaryFailed = true;
+          rethrow;
         } finally {
-          if (!switchSucceeded) {
-            await restoreOriginalReaderAndChip();
+          if (!keepSwitchedState && switchedReaderOrChip) {
+            await _restoreReaderAndChipWithRetry(
+              targetReader: originalReader,
+              targetChip: originalChip,
+              rethrowOnFailure: !primaryFailed,
+            );
           }
         }
-        // Only stamp the run once the switch actually landed: a cooldown
-        // rejection or a card error must leave the rule due, otherwise a failed
+        // Only stamp the run once the switch (and any required restore on
+        // already_active) actually landed: a cooldown rejection, card error,
+        // or restore failure must leave the rule due, otherwise a failed
         // 保号 pass silently postpones the next attempt by a whole interval.
         if (idx >= 0) {
           rules[idx] = rules[idx].copyWith(
@@ -879,7 +999,10 @@ class RemoteGatewayService {
     };
   });
 
-  Future<Map<String, Object?>> confirmDeleteProfile(String token) =>
+  Future<Map<String, Object?>> confirmDeleteProfile(
+    String token, {
+    String? expectedProfile,
+  }) =>
       _serialize(() async {
     if (!_running) throw const RemoteGatewayException('gateway_stopped');
     final cleanToken = token.trim();
@@ -899,9 +1022,17 @@ class RemoteGatewayService {
       throw const RemoteGatewayException('invalid_delete_token');
     }
 
+    final profiles = await _profiles.listProfiles();
+    final cleanExpected = expectedProfile?.trim();
+    if (cleanExpected != null && cleanExpected.isNotEmpty) {
+      final expectedTarget = _resolveProfileSelector(profiles, cleanExpected);
+      if (expectedTarget.iccid != pending.iccid) {
+        throw const RemoteGatewayException('delete_target_mismatch');
+      }
+    }
+
     _pendingDeletion = null;
 
-    final profiles = await _profiles.listProfiles();
     final target = profiles.where((p) => p.iccid == pending.iccid).firstOrNull;
     if (target == null) throw const RemoteGatewayException('profile_not_found');
     if (target.enabled) throw const RemoteGatewayException('cannot_delete_active_profile');
@@ -953,6 +1084,7 @@ class RemoteGatewayService {
   Future<Map<String, Object?>> _switchProfile(
     String selector, {
     Duration? duration,
+    bool allowCrossReaderDefault = false,
   }) async {
     if (!_running) throw const RemoteGatewayException('gateway_stopped');
     final profiles = await _profiles.listProfiles();
@@ -972,16 +1104,22 @@ class RemoteGatewayService {
 
     final currentChip = await _currentChipSelector();
     final loadedDefault = await _loadDefault();
-    if (loadedDefault != null && loadedDefault.readerId != readerId) {
+    if (!allowCrossReaderDefault &&
+        loadedDefault != null &&
+        loadedDefault.readerId != readerId) {
       throw const RemoteGatewayException('default_profile_reader_mismatch');
     }
+    final defaultOnCurrentReader =
+        loadedDefault != null && loadedDefault.readerId == readerId;
     final defaultOnCurrentChip = loadedDefault != null &&
+        defaultOnCurrentReader &&
         profiles.any((profile) => profile.iccid == loadedDefault.iccid);
     var existingDefault = loadedDefault;
     // Smooth migration: if a default card was saved before chipSelector
     // tracking existed and we are on the opposite SE chip of the same dual-SE
     // slot, probe the other chip once to backfill its chipSelector.
     if (loadedDefault != null &&
+        defaultOnCurrentReader &&
         !defaultOnCurrentChip &&
         currentChip != null &&
         currentChip.isNotEmpty &&
@@ -1009,7 +1147,13 @@ class RemoteGatewayService {
         }
       }
     }
-    final canCrossChipRevert = existingDefault != null &&
+    final canCrossReaderRevert =
+        allowCrossReaderDefault &&
+        existingDefault != null &&
+        existingDefault.readerId != readerId;
+    final canCrossChipRevert =
+        defaultOnCurrentReader &&
+        existingDefault != null &&
         currentChip != null &&
         currentChip.isNotEmpty &&
         existingDefault.chipSelector != null &&
@@ -1029,10 +1173,11 @@ class RemoteGatewayService {
       } else {
         savedDefault = existingDefault;
       }
-    } else if (canCrossChipRevert) {
-      // Default card lives on the other SE chip of the same dual-SE slot:
-      // keep it as the rollback target so 5-min temporary switches & /back
-      // automatically switch back to the default chip and re-enable it.
+    } else if (existingDefault != null &&
+        (canCrossReaderRevert || canCrossChipRevert)) {
+      // Default card lives on another physical reader (cross-reader keep-alive)
+      // or on the other SE chip of the same dual-SE slot: keep it as the
+      // rollback target so auto-revert & /back switch back and re-enable it.
       savedDefault = existingDefault;
     } else if (active.length == 1) {
       final current = active.single;
@@ -1075,6 +1220,7 @@ class RemoteGatewayService {
       targetAlias: target.alias,
       defaultIccid: savedDefault.iccid,
       defaultAlias: savedDefault.alias,
+      defaultReaderId: savedDefault.readerId,
       defaultChipSelector: savedDefault.chipSelector,
       readerId: readerId,
       deadlineEpochMillis: deadlineMillis,
@@ -1135,7 +1281,7 @@ class RemoteGatewayService {
     await _recordSwitchTime();
     _notifyCardStateChanged(
       readerId: readerId,
-      estkAid: _estkAidForChipSelector(currentChip),
+      estkAid: _estkAidForChipSelector(currentChip) ?? '',
     );
     _session = _session!.copyWith(state: 'waiting_for_service');
     await _saveSession(_session);
@@ -1200,17 +1346,27 @@ class RemoteGatewayService {
     final targetDefaultIccid = savedDefault?.iccid ?? session?.defaultIccid;
     final targetDefaultAlias =
         savedDefault?.alias ?? session?.defaultAlias ?? '默认主卡';
-    final targetDefaultReader = session?.readerId ?? savedDefault?.readerId;
-    final targetDefaultChip =
-        session?.defaultChipSelector ?? savedDefault?.chipSelector;
+    final targetDefaultReader =
+        savedDefault?.readerId ?? session?.defaultReaderId ?? session?.readerId;
+    final targetDefaultChip = savedDefault != null
+        ? (savedDefault.chipSelector ??
+            (savedDefault.iccid == session?.defaultIccid &&
+                    savedDefault.readerId ==
+                        (session?.defaultReaderId ?? session?.readerId)
+                ? session?.defaultChipSelector
+                : null))
+        : session?.defaultChipSelector;
     if (targetDefaultIccid == null) {
       return {'state': 'reverted', 'profile': targetDefaultAlias};
     }
+    var switchedReader = false;
+    var switchedChip = false;
     if (targetDefaultReader != null &&
         targetDefaultReader.isNotEmpty &&
         _profiles.selectedReaderId != null &&
         _profiles.selectedReaderId != targetDefaultReader) {
       await _profiles.selectReader(targetDefaultReader);
+      switchedReader = true;
     }
     if (targetDefaultChip != null && targetDefaultChip.isNotEmpty) {
       final activeChip = await _currentChipSelector();
@@ -1225,6 +1381,7 @@ class RemoteGatewayService {
             await Future<void>.delayed(const Duration(seconds: 2));
           }
         }
+        switchedChip = true;
         final chipAid = _estkAidForChipSelector(targetDefaultChip);
         if (chipAid != null) {
           _notifyCardStateChanged(
@@ -1233,6 +1390,8 @@ class RemoteGatewayService {
           );
         }
       }
+    } else if (switchedReader) {
+      _notifyCardStateChanged(readerId: targetDefaultReader, estkAid: '');
     }
     if (session == null) {
       final profiles = await _profiles.listProfiles();
@@ -1255,7 +1414,10 @@ class RemoteGatewayService {
           await stopMockLocation().catchError((Object _) => false);
         }
         await _notifyCurrentCardStateChanged(readerId: targetDefaultReader);
+      } else if (switchedReader || switchedChip) {
+        await _notifyCurrentCardStateChanged(readerId: targetDefaultReader);
       }
+      await _savePendingKeepAliveRestore(null);
       return {'state': 'reverted', 'profile': targetDefaultAlias};
     }
     final previousSession = session;
@@ -1284,6 +1446,7 @@ class RemoteGatewayService {
     _session = null;
     _readyNotificationSent = false;
     await _saveSession(null);
+    await _savePendingKeepAliveRestore(null);
     ++_linkageGeneration;
     final restoredProxy = await _triggerProxyRestore(
       targetDefaultIccid: targetDefaultIccid,
@@ -1834,6 +1997,7 @@ class RemoteGatewayService {
         _session = _session!.copyWith(
           defaultIccid: savedDefault.iccid,
           defaultAlias: savedDefault.alias,
+          defaultReaderId: savedDefault.readerId,
           defaultChipSelector: savedDefault.chipSelector,
         );
         await _saveSession(_session);
@@ -2013,6 +2177,52 @@ class RemoteGatewayService {
     }
   }
 
+  Future<_PendingKeepAliveRestore?> _loadPendingKeepAliveRestore() async {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString(_pendingKeepAliveRestoreKey);
+    if (raw == null || raw.isEmpty) return null;
+    try {
+      final parsed = _PendingKeepAliveRestore.fromJson(jsonDecode(raw));
+      if (!parsed.hasTarget) {
+        await prefs.remove(_pendingKeepAliveRestoreKey);
+        return null;
+      }
+      return parsed;
+    } catch (_) {
+      await prefs.remove(_pendingKeepAliveRestoreKey);
+      return null;
+    }
+  }
+
+  Future<void> _savePendingKeepAliveRestore(
+    _PendingKeepAliveRestore? value,
+  ) async {
+    final normalized = (value != null && value.hasTarget) ? value : null;
+    final prefs = await SharedPreferences.getInstance();
+    if (normalized == null) {
+      await prefs.remove(_pendingKeepAliveRestoreKey);
+    } else {
+      await prefs.setString(
+        _pendingKeepAliveRestoreKey,
+        jsonEncode(normalized.toJson()),
+      );
+    }
+  }
+
+  @visibleForTesting
+  Future<void> runScheduledKeepAliveForTesting() => _checkScheduledKeepAlive();
+
+  Future<void> _restorePendingKeepAliveIfNeeded() => _serialize(() async {
+    if (!_running || _session != null) return;
+    final pending = await _loadPendingKeepAliveRestore();
+    if (pending == null || !pending.hasTarget) return;
+    await _restoreReaderAndChipWithRetry(
+      targetReader: pending.readerId,
+      targetChip: pending.chipSelector,
+      rethrowOnFailure: false,
+    );
+  });
+
   Future<void> _runPeriodicMaintenance() async {
     if (!_running) return;
     // The 20-second timer must not start a second run while the first is still
@@ -2149,7 +2359,6 @@ class RemoteGatewayService {
     if (!_running || _session != null) return;
     try {
       final rules = await _loadKeepAliveRules();
-      if (rules.isEmpty) return;
       final now = DateTime.now().millisecondsSinceEpoch;
       for (final rule in rules) {
         if (now < rule.nextRunEpochMillis) continue;
@@ -2166,23 +2375,37 @@ class RemoteGatewayService {
           );
           continue;
         }
+        final isAlreadyActive = res['state'] == 'already_active';
         unawaited(
           _sendTelegramReplyWithRetry(
             _TelegramReply(
-              '🛡️ 【定时保号任务自动触发】\n'
-              '已按计划（每 ${rule.intervalDays} 天）自动切换至：【${res['target']}】。\n'
-              '将在漫游基站驻留 ${rule.dwellSeconds ~/ 60} 分钟后自动切回默认主卡。',
-              keyboard: const [
-                [
-                  _TelegramButton('📡 查看搜网状态', 'cmd:status'),
-                  _TelegramButton('🏠 立即切回主卡', 'cmd:back'),
-                ],
-              ],
+              isAlreadyActive
+                  ? '🛡️ 【定时保号任务检查】\n'
+                        '目标卡【${res['target']}】已处于启用状态，无需重复切卡，已恢复原读卡器/芯片状态。'
+                  : '🛡️ 【定时保号任务自动触发】\n'
+                        '已按计划（每 ${rule.intervalDays} 天）自动切换至：【${res['target']}】。\n'
+                        '将在漫游基站驻留 ${rule.dwellSeconds ~/ 60} 分钟后自动切回默认主卡。',
+              keyboard: isAlreadyActive
+                  ? const [
+                      [
+                        _TelegramButton('📡 查看设备状态', 'cmd:status'),
+                        _TelegramButton('📋 卡内列表', 'cmd:list'),
+                      ],
+                    ]
+                  : const [
+                      [
+                        _TelegramButton('📡 查看搜网状态', 'cmd:status'),
+                        _TelegramButton('🏠 立即切回主卡', 'cmd:back'),
+                      ],
+                    ],
             ),
           ),
         );
         // Only one switch can be in flight; the rest wait for the next tick.
-        break;
+        if (!isAlreadyActive) break;
+      }
+      if (_session == null && await _loadPendingKeepAliveRestore() != null) {
+        await _restorePendingKeepAliveIfNeeded();
       }
     } catch (_) {}
   }
@@ -2447,7 +2670,12 @@ class RemoteGatewayService {
         final body = await _readJsonBody(request);
         final token = body['token'];
         if (token is! String) throw const RemoteGatewayException('token_required');
-        await _writeJson(request.response, HttpStatus.ok, await confirmDeleteProfile(token));
+        final expectedProfile = body['profile'] as String?;
+        await _writeJson(
+          request.response,
+          HttpStatus.ok,
+          await confirmDeleteProfile(token, expectedProfile: expectedProfile),
+        );
       } else if (request.method == 'POST' && path == '/api/v1/back') {
         await _writeJson(request.response, HttpStatus.ok, await revertProfile());
       } else if (request.method == 'GET' && path == '/api/v1/proxy') {
@@ -4065,7 +4293,34 @@ class RemoteGatewayService {
             _sendTelegramText('🛡️ 正在启动立即保号：切换至目标卡并驻留基站 3 分钟，随后将自动切回默认主卡...')
                 .catchError((Object _) {}),
           );
-          final kaNow = await runKeepAliveNow(argument.trim());
+          final Map<String, Object?> kaNow;
+          try {
+            kaNow = await runKeepAliveNow(argument.trim());
+          } on RemoteGatewayException catch (e) {
+            if (e.code == 'keepalive_restore_failed') {
+              return const _TelegramReply(
+                '⚠️ 目标卡已处于启用状态，但恢复原读卡器/芯片失败，请手动检查当前卡槽与芯片状态。',
+                keyboard: [
+                  [
+                    _TelegramButton('📡 查看设备状态', 'cmd:status'),
+                    _TelegramButton('🔀 查看读卡器列表', 'cmd:readers'),
+                  ],
+                ],
+              );
+            }
+            rethrow;
+          }
+          if (kaNow['state'] == 'already_active') {
+            return _TelegramReply(
+              'ℹ️ 目标卡【${kaNow['target']}】已处于启用状态，无需切换，已恢复原读卡器/芯片状态。',
+              keyboard: const [
+                [
+                  _TelegramButton('📡 查看设备状态', 'cmd:status'),
+                  _TelegramButton('📋 卡内列表', 'cmd:list'),
+                ],
+              ],
+            );
+          }
           return _TelegramReply(
             '🛡️ 保号驻网已启动：【${kaNow['target']}】\n'
             '系统正在等待漫游基站注册，并将在 3 分钟后自动为您切回默认主卡。',
@@ -4740,22 +4995,47 @@ class RemoteGatewayService {
     });
   }
 
-  Future<void> _sendTelegramReplyWithRetry(_TelegramReply reply) async {
-    const retryDelays = <Duration>[
-      Duration(seconds: 2),
-      Duration(seconds: 5),
-    ];
-    for (var attempt = 0; attempt <= retryDelays.length; attempt++) {
+  void _dispatchNotificationWebhook(_TelegramReply reply) {
+    final config = _configuration;
+    if (config?.webhookEndpoint == null || config?.webhookToken == null) return;
+    final rawPayload = reply.toPayload('webhook');
+    unawaited(
+      _postWebhookEventPayload({
+        'event': 'gateway.notification',
+        'text': rawPayload['text'],
+        if (rawPayload['reply_markup'] != null)
+          'reply_markup': rawPayload['reply_markup'],
+      }).catchError((Object _) {}),
+    );
+  }
+
+  Future<void> _sendTelegramReplyWithRetry(
+    _TelegramReply reply, {
+    List<Duration>? retryDelays,
+    Future<void> Function(_TelegramReply reply)? sendTelegramOverride,
+    void Function(_TelegramReply reply)? dispatchWebhookOverride,
+  }) async {
+    // Dispatch Webhook notification once before entering the Telegram retry
+    // loop so Telegram timeouts/retries never deliver duplicate Webhook events.
+    (dispatchWebhookOverride ?? _dispatchNotificationWebhook)(reply);
+    final delays =
+        retryDelays ??
+        const <Duration>[
+          Duration(seconds: 2),
+          Duration(seconds: 5),
+        ];
+    final sendTelegram = sendTelegramOverride ?? _sendTelegramOnly;
+    for (var attempt = 0; attempt <= delays.length; attempt++) {
       try {
-        await _sendTelegramReply(reply);
+        await sendTelegram(reply);
         return;
       } catch (sendError) {
-        if (attempt < retryDelays.length && _running) {
+        if (attempt < delays.length && _running) {
           _log.warning(
             'Failed to send telegram reply (attempt ${attempt + 1}), '
-            'retrying in ${retryDelays[attempt].inSeconds}s: $sendError',
+            'retrying in ${delays[attempt].inSeconds}s: $sendError',
           );
-          await Future<void>.delayed(retryDelays[attempt]);
+          await Future<void>.delayed(delays[attempt]);
         } else {
           _log.warning('Telegram reply failed after retries: $sendError');
           return;
@@ -4764,19 +5044,27 @@ class RemoteGatewayService {
     }
   }
 
+  @visibleForTesting
+  Future<void> sendTelegramReplyWithRetryForTesting(
+    String text, {
+    List<Duration>? retryDelays,
+    Future<void> Function()? sendTelegram,
+    void Function()? dispatchWebhook,
+  }) => _sendTelegramReplyWithRetry(
+    _TelegramReply(text),
+    retryDelays: retryDelays,
+    sendTelegramOverride: sendTelegram == null ? null : (_) => sendTelegram(),
+    dispatchWebhookOverride:
+        dispatchWebhook == null ? null : (_) => dispatchWebhook(),
+  );
+
   Future<void> _sendTelegramReply(_TelegramReply reply) async {
+    _dispatchNotificationWebhook(reply);
+    await _sendTelegramOnly(reply);
+  }
+
+  Future<void> _sendTelegramOnly(_TelegramReply reply) async {
     final config = _configuration;
-    if (config?.webhookEndpoint != null && config?.webhookToken != null) {
-      final rawPayload = reply.toPayload('webhook');
-      unawaited(
-        _postWebhookEventPayload({
-          'event': 'gateway.notification',
-          'text': rawPayload['text'],
-          if (rawPayload['reply_markup'] != null)
-            'reply_markup': rawPayload['reply_markup'],
-        }).catchError((Object _) {}),
-      );
-    }
     final token = config?.telegramToken;
     final chatId = config?.telegramChatId;
     if (token == null || chatId == null) return;
@@ -4804,6 +5092,7 @@ class RemoteGatewayService {
   }
 
   Map<String, Object?> _profileJson(RemoteProfileEntry profile) => {
+    'iccid': profile.iccid,
     'alias': profile.alias,
     'enabled': profile.enabled,
     'iccidSuffix': _suffix(profile.iccid),
@@ -4979,7 +5268,7 @@ const $=(s,r=document)=>r.querySelector(s);
 const FLAG={US:'🇺🇸',HK:'🇭🇰',TW:'🇹🇼',JP:'🇯🇵',SG:'🇸🇬',GB:'🇬🇧',EE:'🇪🇪',DE:'🇩🇪',CA:'🇨🇦',AU:'🇦🇺',FR:'🇫🇷',KR:'🇰🇷',NL:'🇳🇱',TH:'🇹🇭',MY:'🇲🇾',PH:'🇵🇭',VN:'🇻🇳',CN:'🇨🇳',IN:'🇮🇳',TR:'🇹🇷',BR:'🇧🇷',RU:'🇷🇺'};
 const KEYWORDS=[[/(?:^|[^a-z])(us|usa|america)(?:[^a-z]|$)|美国|美卡|saily|t-mobile|verizon|at&t|洛杉矶|硅谷|纽约/i,'US'],[/hong\s*kong|香港|港卡|csl|clubsim|(?<![a-z])hk(?![a-z])/i,'HK'],[/taiwan|台湾|中華|中华|(?<![a-z])tw(?![a-z])/i,'TW'],[/japan|日本|docomo|softbank|(?<![a-z])jp(?![a-z])/i,'JP'],[/singapore|新加坡|(?<![a-z])sg(?![a-z])/i,'SG'],[/estonia|爱沙尼亚|elisa|(?<![a-z])ee(?![a-z])/i,'EE'],[/united\s*kingdom|britain|英国|giffgaff|vodafone|(?<![a-z])(uk|gb)(?![a-z])/i,'GB'],[/germany|德国|telekom|(?<![a-z])de(?![a-z])/i,'DE'],[/canada|加拿大|(?<![a-z])ca(?![a-z])/i,'CA'],[/australia|澳洲|澳大利亚|(?<![a-z])au(?![a-z])/i,'AU'],[/france|法国|(?<![a-z])fr(?![a-z])/i,'FR'],[/korea|韩国|(?<![a-z])kr(?![a-z])/i,'KR'],[/netherlands|荷兰|(?<![a-z])nl(?![a-z])/i,'NL'],[/thailand|泰国|(?<![a-z])th(?![a-z])/i,'TH'],[/malaysia|马来|(?<![a-z])my(?![a-z])/i,'MY'],[/philippines|菲律宾|(?<![a-z])ph(?![a-z])/i,'PH'],[/vietnam|越南|(?<![a-z])vn(?![a-z])/i,'VN'],[/中国|china|(?<![a-z])cn(?![a-z])/i,'CN']];
 const PREFIX={'204':'NL','208':'FR','214':'ES','222':'IT','228':'CH','232':'AT','234':'GB','235':'GB','238':'DK','240':'SE','242':'NO','244':'FI','248':'EE','250':'RU','255':'UA','262':'DE','268':'PT','272':'IE','274':'IS','276':'AL','278':'MT','280':'CY','282':'GE','286':'TR','302':'CA','310':'US','311':'US','312':'US','313':'US','314':'US','315':'US','316':'US','334':'MX','404':'IN','405':'IN','406':'IN','410':'PK','413':'LK','414':'MM','415':'LB','416':'JO','417':'SY','418':'IQ','419':'KW','420':'SA','421':'YE','422':'OM','424':'AE','425':'IL','426':'BH','427':'QA','428':'MN','429':'NP','430':'AE','431':'AE','432':'IR','440':'JP','441':'JP','450':'KR','452':'VN','454':'HK','455':'MO','456':'KH','457':'LA','460':'CN','461':'CN','466':'TW','467':'KP','470':'BD','472':'MV','502':'MY','505':'AU','510':'ID','514':'TL','515':'PH','520':'TH','525':'SG','528':'BN','530':'NZ','536':'NR','537':'PG','539':'TO','540':'SB','541':'VU','542':'FJ','544':'AS','546':'NC','547':'PF','548':'CK','549':'WS','550':'FM','551':'MH','552':'PW','553':'TV','555':'NU','602':'EG','603':'DZ','604':'MA','605':'TN','606':'LY','607':'GM','608':'SN','609':'MR','610':'ML','611':'GN','612':'CI','613':'BF','614':'NE','615':'TG','616':'BJ','617':'MU','618':'LR','619':'SL','620':'GH','621':'NG','622':'TD','623':'CF','624':'CM','625':'CV','626':'ST','627':'GQ','628':'GA','629':'CG','630':'CD','631':'AO','632':'GW','633':'SC','634':'SD','635':'RW','636':'ET','637':'SO','638':'DJ','639':'KE','640':'TZ','641':'UG','642':'BI','643':'MZ','645':'ZM','646':'MG','647':'RE','648':'ZW','649':'NA','650':'MW','651':'LS','652':'BW','653':'SZ','654':'KM','655':'ZA','657':'ER','659':'SS','702':'BZ','704':'GT','706':'SV','708':'HN','710':'NI','712':'CR','714':'PA','716':'PE','722':'AR','724':'BR','730':'CL','732':'CO','734':'VE','736':'BO','738':'GY','740':'EC','742':'GF','744':'PY','746':'SR','748':'UY','750':'FK'};
-const S={token:sessionStorage.getItem('matrix_token')||sessionStorage.getItem('nexus_token')||'',data:null,timer:null,busy:false,proxyCfg:null};
+const S={token:sessionStorage.getItem('matrix_token')||sessionStorage.getItem('nexus_token')||'',data:null,timer:null,busy:false,proxyCfg:null,activeReaderKey:null,selectedProfileId:'',pendingDeleteToken:'',pendingDeleteProfileId:'',pendingDeleteTargetLabel:'',deleteReqSeq:0};
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function toast(msg,isErr){const t=$('#toast');t.textContent=msg;t.className='toast show'+(isErr?' err':'');clearTimeout(t._h);t._h=setTimeout(()=>t.className='toast',2600)}
 async function api(path,method='GET',body){
@@ -5000,6 +5289,18 @@ function flagOf(alias,prefix){const c=countryOf(alias,prefix);return c?(FLAG[c]|
 function signalBars(dbm){const n=dbm==null?0:dbm>=-70?4:dbm>=-85?3:dbm>=-100?2:dbm>=-110?1:0;return '<span class="signal">'+[3,6,9,12].map((h,i)=>'<i class="'+(i<n?'on':'')+'" style="height:'+h+'px"></i>').join('')+'</span>'}
 function fmtEpoch(ms){if(!ms)return '—';const d=new Date(ms);const p=n=>String(n).padStart(2,'0');return p(d.getMonth()+1)+'-'+p(d.getDate())+' '+p(d.getHours())+':'+p(d.getMinutes())}
 function fmtRemain(sec){if(sec==null)return null;const s=Math.max(0,sec|0);const m=Math.floor(s/60);return m+'分'+String(s%60).padStart(2,'0')+'秒'}
+function profileIdOf(p,i){return (p&&p.iccid)?String(p.iccid):String(i+1)}
+function clearPendingDeleteUi(){
+  S.pendingDeleteToken='';
+  S.pendingDeleteProfileId='';
+  S.pendingDeleteTargetLabel='';
+  const tk=$('#aToken');if(tk)tk.value='';
+  const hint=$('#aDeleteHint');if(hint)hint.textContent='';
+}
+function syncPendingDeleteHint(){
+  const hint=$('#aDeleteHint');if(!hint)return;
+  hint.textContent=S.pendingDeleteToken?('⚠️ 当前删除令牌仅绑定：'+(S.pendingDeleteTargetLabel||S.pendingDeleteProfileId)):'';
+}
 
 function render(){
   const snap={};
@@ -5110,8 +5411,9 @@ function render(){
   const chipBar=otherChip?'<div class="row" style="margin:0 0 12px"><button data-act="chipQuick" data-reader="'+esc(otherChip.id)+'" class="primary">🔀 一键切至 '+esc(otherChip.name)+'</button></div>':'';
   $('#profilesBox').innerHTML=chipBar+(profiles.length?profiles.map((p,i)=>{
     const flag=flagOf(p.alias,p.iccidPrefix);
+    const pid=profileIdOf(p,i);
     return '<div class="profile'+(p.enabled?' active':'')+'"><div class="flag">'+flag+'</div><div class="meta"><div>'+esc(p.alias||('Profile '+(i+1)))+'</div><small class="mono">'+(p.iccidSuffix?('尾号 '+esc(p.iccidSuffix)):'')+(p.enabled?' · 当前激活':'')+'</small></div><div class="acts">'+
-      (p.enabled?'<button disabled>已激活</button>':'<button data-act="switch5" data-idx="'+(i+1)+'" class="primary">⏱️ 5分钟接码</button><button data-act="switchPerm" data-idx="'+(i+1)+'">常驻</button><button data-act="kaNow" data-idx="'+(i+1)+'">⚡保号</button>')+
+      (p.enabled?'<button disabled>已激活</button>':'<button data-act="switch5" data-profile="'+esc(pid)+'" class="primary">⏱️ 5分钟接码</button><button data-act="switchPerm" data-profile="'+esc(pid)+'">常驻</button><button data-act="kaNow" data-profile="'+esc(pid)+'">⚡保号</button>')+
       '</div></div>';
   }).join(''):'<div class="muted">卡内暂无 Profile。</div>');
 
@@ -5124,7 +5426,7 @@ function render(){
   }).join(''):'<div class="muted">暂无短信记录。</div>';
 
   // advanced
-  const opts=profiles.map((p,i)=>'<option value="'+(i+1)+'">'+esc((p.alias||('Profile '+(i+1)))+' (尾号 '+(p.iccidSuffix||'?')+')')+'</option>').join('');
+  const opts=profiles.map((p,i)=>'<option value="'+esc(profileIdOf(p,i))+'">'+esc((p.alias||('Profile '+(i+1)))+' (尾号 '+(p.iccidSuffix||'?')+')')+'</option>').join('');
   const readerOpts=readers.map(r=>'<option value="'+esc(r.id)+'"'+(r.selected?' selected':'')+'>'+esc((r.selected?'🟢 ':'')+r.name+' ('+r.id+')')+'</option>').join('');
   const activeReaderKey=readers.filter(r=>r.selected).map(r=>r.id).join(',');
   const readerChanged=S.activeReaderKey!=null&&S.activeReaderKey!==activeReaderKey;
@@ -5134,21 +5436,43 @@ function render(){
     '<label for="aAlias">新备注名（重命名）</label><input id="aAlias" placeholder="例如 Saily US">'+
     '<div class="row"><button data-act="rename">✏️ 重命名</button><button data-act="kaSet">🛡️ 每90天保号</button><button data-act="kaOff">关闭保号</button><button data-act="deleteReq" class="danger">🗑️ 申请删除</button></div>'+
     '<label for="aToken">删除确认令牌</label><input id="aToken" placeholder="由“申请删除”返回">'+
+    '<div id="aDeleteHint" class="muted" style="margin-top:6px;color:var(--warn)"></div>'+
     '<div class="row"><button data-act="deleteConfirm" class="danger">确认删除</button></div>'+
     '<label for="aAc">激活码 LPA:1$…</label><input id="aAc" placeholder="LPA:1$smdp$matching-id">'+
     '<label for="aCc">确认码（可选）</label><input id="aCc">'+
     '<div class="row"><button data-act="download" class="primary">⬇️ 下载安装</button></div>'+
     (readers.length?'<label for="aReader">卡槽 / 芯片切换</label><select id="aReader">'+readerOpts+'</select><div class="row"><button data-act="reader">🔀 切换读卡器/芯片</button></div>':'');
 
+  const aProfileEl=$('#aProfile');
+  const prevProfileId=snap.aProfile||S.selectedProfileId||'';
+  const hasPrevProfile=Boolean(prevProfileId)&&aProfileEl&&[...aProfileEl.options].some(o=>o.value===prevProfileId);
+  if(!readerChanged&&hasPrevProfile){
+    aProfileEl.value=prevProfileId;
+  }
+  const nextProfileId=aProfileEl?aProfileEl.value:'';
+  const profileTargetChanged=readerChanged||(Boolean(prevProfileId)&&prevProfileId!==nextProfileId);
+  S.selectedProfileId=nextProfileId;
+  if(profileTargetChanged){
+    S.deleteReqSeq++;
+  }
+  if(profileTargetChanged||!S.pendingDeleteProfileId||S.pendingDeleteProfileId!==nextProfileId){
+    S.pendingDeleteToken='';
+    S.pendingDeleteProfileId='';
+    S.pendingDeleteTargetLabel='';
+  }
+
   Object.keys(snap).forEach(id=>{
+    if(id==='aProfile')return;
     if(id==='aReader'&&readerChanged)return;
+    if((id==='aAlias'||id==='aToken')&&profileTargetChanged)return;
     if(snap[id]==null||snap[id]==='')return;
     const el=$('#'+id);if(!el)return;
     if(el.tagName==='SELECT'){if([...el.options].some(o=>o.value===snap[id]))el.value=snap[id]}
     else el.value=snap[id];
   });
-  if(S.pendingDeleteToken){const tk=$('#aToken');if(tk)tk.value=S.pendingDeleteToken}
-  if(focusId){const fe=$('#'+focusId);if(fe)try{fe.focus()}catch(_){}}
+  if(S.pendingDeleteToken&&S.pendingDeleteProfileId===nextProfileId){const tk=$('#aToken');if(tk)tk.value=S.pendingDeleteToken}
+  syncPendingDeleteHint();
+  if(focusId&&!(profileTargetChanged&&(focusId==='aAlias'||focusId==='aToken'))){const fe=$('#'+focusId);if(fe)try{fe.focus()}catch(_){}}
 }
 
 async function refresh(quiet){
@@ -5163,22 +5487,86 @@ async function refresh(quiet){
   }finally{S.busy=false}
 }
 
+document.addEventListener('change',ev=>{
+  if(ev.target&&ev.target.id==='aProfile'){
+    const nextId=ev.target.value||'';
+    if(S.selectedProfileId&&S.selectedProfileId!==nextId){
+      S.deleteReqSeq++;
+      const al=$('#aAlias');if(al)al.value='';
+      clearPendingDeleteUi();
+    }
+    S.selectedProfileId=nextId;
+  }
+});
+
 document.addEventListener('click',async ev=>{
   const btn=ev.target.closest('[data-act]');if(!btn)return;
   const act=btn.dataset.act;
-  const idx=btn.dataset.idx;
+  const targetProfile=btn.dataset.profile||btn.dataset.idx;
   const run=async(fn,okMsg)=>{btn.disabled=true;try{const r=await fn();toast(okMsg||'完成');await refresh(true);return r}catch(e){toast(e.message,true)}finally{btn.disabled=false}};
   if(act==='back')return run(()=>api('/api/v1/back','POST',{}),'已切回默认主卡');
   if(act==='default')return run(()=>api('/api/v1/default','POST',{}),'已设为默认主卡');
   if(act==='retry')return run(()=>api('/api/v1/sms/retry','POST',{}),'已触发补发');
-  if(act==='switch5')return run(()=>api('/api/v1/switch','POST',{profile:String(idx),temporaryMinutes:5}),'已开始切卡（5分钟后回滚）');
-  if(act==='switchPerm')return run(()=>api('/api/v1/switch','POST',{profile:String(idx)}),'已开始常驻切卡');
-  if(act==='kaNow')return run(()=>api('/api/v1/keepalive','POST',{profile:String(idx),runNow:true}),'保号任务已启动');
+  if(act==='switch5')return run(()=>api('/api/v1/switch','POST',{profile:String(targetProfile),temporaryMinutes:5}),'已开始切卡（5分钟后回滚）');
+  if(act==='switchPerm')return run(()=>api('/api/v1/switch','POST',{profile:String(targetProfile)}),'已开始常驻切卡');
+  if(act==='kaNow')return run(()=>api('/api/v1/keepalive','POST',{profile:String(targetProfile),runNow:true}),'保号任务已启动');
   if(act==='kaSet')return run(()=>api('/api/v1/keepalive','POST',{profile:$('#aProfile').value,intervalDays:90}),'已设定 90 天保号');
   if(act==='kaOff')return run(()=>api('/api/v1/keepalive','POST',{profile:$('#aProfile').value,intervalDays:0}),'已关闭定时保号');
-  if(act==='rename')return run(()=>api('/api/v1/rename','POST',{profile:$('#aProfile').value,alias:$('#aAlias').value}),'已重命名');
-  if(act==='deleteReq')return run(async()=>{const r=await api('/api/v1/delete/request','POST',{profile:$('#aProfile').value});S.pendingDeleteToken=r.token||'';$('#aToken').value=S.pendingDeleteToken;return r},'删除令牌已生成');
-  if(act==='deleteConfirm')return run(async()=>{const tok=$('#aToken').value;S.pendingDeleteToken='';const r=await api('/api/v1/delete/confirm','POST',{token:tok});$('#aToken').value='';return r},'已删除');
+  if(act==='rename')return run(async()=>{const r=await api('/api/v1/rename','POST',{profile:$('#aProfile').value,alias:$('#aAlias').value});const al=$('#aAlias');if(al)al.value='';return r},'已重命名');
+  if(act==='deleteReq')return (async()=>{
+    const sel=$('#aProfile');
+    const pid=sel?sel.value:'';
+    if(!pid){toast('请先选择目标 Profile',true);return}
+    const reqSeq=++S.deleteReqSeq;
+    const reqReaderKey=S.activeReaderKey;
+    btn.disabled=true;
+    try{
+      const r=await api('/api/v1/delete/request','POST',{profile:pid});
+      const boundId=(r&&r.iccid)?String(r.iccid):String(pid);
+      const curSel=$('#aProfile');
+      const curPid=curSel?curSel.value:'';
+      if(reqSeq!==S.deleteReqSeq||reqReaderKey!==S.activeReaderKey||curPid!==boundId){
+        toast('目标 Profile 已切换，已丢弃原卡的删除令牌',true);
+        return;
+      }
+      const suffix=boundId.length>=4?boundId.slice(-4):boundId;
+      const boundLabel=(r.target||'目标卡')+(suffix?(' (尾号 '+suffix+')'):'');
+      S.pendingDeleteToken=r.token||'';
+      S.pendingDeleteProfileId=boundId;
+      S.pendingDeleteTargetLabel=boundLabel;
+      const tk=$('#aToken');if(tk)tk.value=S.pendingDeleteToken;
+      syncPendingDeleteHint();
+      toast('删除令牌已生成（绑定：'+boundLabel+'）');
+      await refresh(true);
+    }catch(e){toast(e.message,true)}finally{btn.disabled=false}
+  })();
+  if(act==='deleteConfirm')return (async()=>{
+    const sel=$('#aProfile');
+    const curPid=sel?sel.value:'';
+    const tk=$('#aToken');
+    const tok=(tk?tk.value:'').trim();
+    if(!curPid){toast('请先选择目标 Profile',true);return}
+    if(!tok){toast('请先填写删除确认令牌',true);return}
+    if(S.pendingDeleteToken&&tok===S.pendingDeleteToken&&S.pendingDeleteProfileId!==curPid){
+      clearPendingDeleteUi();
+      toast('删除令牌与当前选中 Profile 不匹配，已取消，请重新申请',true);
+      return;
+    }
+    btn.disabled=true;
+    try{
+      const r=await api('/api/v1/delete/confirm','POST',{token:tok,profile:curPid});
+      clearPendingDeleteUi();
+      toast('已删除：'+(r.target||curPid));
+      await refresh(true);
+    }catch(e){
+      if(e.message==='delete_target_mismatch'){
+        clearPendingDeleteUi();
+        toast('删除令牌与当前目标不匹配，已拒绝删除',true);
+      }else{
+        toast(e.message,true);
+      }
+    }finally{btn.disabled=false}
+  })();
   if(act==='download')return run(()=>api('/api/v1/download','POST',{activationCode:$('#aAc').value,confirmationCode:$('#aCc').value||undefined}),'下载已完成');
   if(act==='reader')return run(()=>{const sel=$('#aReader');return api('/api/v1/reader','POST',{reader:sel?sel.value:'1'})},'已切换读卡器/芯片');
   if(act==='chipQuick')return run(()=>api('/api/v1/reader','POST',{reader:btn.dataset.reader}),'已切换芯片');
@@ -5278,6 +5666,7 @@ class _RemoteSession {
     required this.targetAlias,
     required this.defaultIccid,
     required this.defaultAlias,
+    this.defaultReaderId,
     this.defaultChipSelector,
     required this.readerId,
     required this.deadlineEpochMillis,
@@ -5292,6 +5681,7 @@ class _RemoteSession {
   final String targetAlias;
   final String defaultIccid;
   final String defaultAlias;
+  final String? defaultReaderId;
   final String? defaultChipSelector;
   final String readerId;
   final int deadlineEpochMillis;
@@ -5308,6 +5698,7 @@ class _RemoteSession {
     String? targetAlias,
     String? defaultIccid,
     String? defaultAlias,
+    Object? defaultReaderId = _absent,
     Object? defaultChipSelector = _absent,
     Object? guardSubscriptionId = _absent,
     Object? guardDataEnabledBefore = _absent,
@@ -5319,6 +5710,9 @@ class _RemoteSession {
     targetAlias: targetAlias ?? this.targetAlias,
     defaultIccid: defaultIccid ?? this.defaultIccid,
     defaultAlias: defaultAlias ?? this.defaultAlias,
+    defaultReaderId: defaultReaderId == _absent
+        ? this.defaultReaderId
+        : defaultReaderId as String?,
     defaultChipSelector: defaultChipSelector == _absent
         ? this.defaultChipSelector
         : defaultChipSelector as String?,
@@ -5342,6 +5736,7 @@ class _RemoteSession {
     'targetAlias': targetAlias,
     'defaultIccid': defaultIccid,
     'defaultAlias': defaultAlias,
+    if (defaultReaderId != null) 'defaultReaderId': defaultReaderId,
     if (defaultChipSelector != null) 'defaultChipSelector': defaultChipSelector,
     'readerId': readerId,
     'deadlineEpochMillis': deadlineEpochMillis,
@@ -5369,6 +5764,9 @@ class _RemoteSession {
       targetAlias: map['targetAlias']! as String,
       defaultIccid: map['defaultIccid']! as String,
       defaultAlias: map['defaultAlias']! as String,
+      defaultReaderId: map['defaultReaderId'] is String
+          ? map['defaultReaderId']! as String
+          : null,
       defaultChipSelector: map['defaultChipSelector'] is String
           ? map['defaultChipSelector']! as String
           : null,
@@ -5480,7 +5878,7 @@ class _KeepAliveRule {
     int? dwellSeconds,
     int? lastRunEpochMillis,
     String? readerId,
-    String? chipSelector,
+    Object? chipSelector = _absent,
   }) => _KeepAliveRule(
     iccid: iccid,
     alias: alias ?? this.alias,
@@ -5488,7 +5886,9 @@ class _KeepAliveRule {
     dwellSeconds: dwellSeconds ?? this.dwellSeconds,
     lastRunEpochMillis: lastRunEpochMillis ?? this.lastRunEpochMillis,
     readerId: readerId ?? this.readerId,
-    chipSelector: chipSelector ?? this.chipSelector,
+    chipSelector: chipSelector == _absent
+        ? this.chipSelector
+        : chipSelector as String?,
   );
 
   Map<String, Object?> toJson() => {
@@ -5514,6 +5914,41 @@ class _KeepAliveRule {
       chipSelector: map['chipSelector'] is String
           ? map['chipSelector']! as String
           : null,
+    );
+  }
+}
+
+class _PendingKeepAliveRestore {
+  const _PendingKeepAliveRestore({
+    this.readerId,
+    this.chipSelector,
+  });
+
+  final String? readerId;
+  final String? chipSelector;
+
+  bool get hasTarget =>
+      (readerId != null && readerId!.isNotEmpty) ||
+      (chipSelector != null && chipSelector!.isNotEmpty);
+
+  Map<String, Object?> toJson() => {
+    if (readerId != null && readerId!.isNotEmpty) 'readerId': readerId,
+    if (chipSelector != null && chipSelector!.isNotEmpty)
+      'chipSelector': chipSelector,
+  };
+
+  factory _PendingKeepAliveRestore.fromJson(Object? value) {
+    if (value is! Map) {
+      throw const FormatException('invalid pending keep-alive restore');
+    }
+    final map = Map<Object?, Object?>.from(value);
+    final rawReader =
+        map['readerId'] is String ? map['readerId']! as String : null;
+    final rawChip =
+        map['chipSelector'] is String ? map['chipSelector']! as String : null;
+    return _PendingKeepAliveRestore(
+      readerId: (rawReader != null && rawReader.isNotEmpty) ? rawReader : null,
+      chipSelector: (rawChip != null && rawChip.isNotEmpty) ? rawChip : null,
     );
   }
 }

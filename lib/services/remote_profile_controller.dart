@@ -1,3 +1,5 @@
+import 'package:flutter/services.dart' show PlatformException;
+
 import '../adapter/composite_adapter.dart';
 import '../adapter/euicc_adapter.dart';
 import '../adapter/omapi/omapi_safety.dart';
@@ -10,10 +12,17 @@ import '../services/notification_service.dart';
 import '../services/profile_metadata_service.dart';
 import '../services/vowifi_platform_service.dart';
 import '../settings/app_settings.dart';
+import '../utils/apdu_exception.dart';
 import '../utils/error_codes.dart';
 import '../utils/foreground_card_session.dart';
 import '../utils/profile_tag_utils.dart';
 import 'transfer_downloader.dart';
+
+enum _EstkSe1ProbeOutcome {
+  supported,
+  unsupported,
+  inconclusive,
+}
 class RemoteProfileEntry {
   const RemoteProfileEntry({
     required this.iccid,
@@ -114,6 +123,7 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
   DateTime? _resourceCachedAt;
   final Map<String, String> _lastOpenedAidByReader = {};
   final Map<String, String> _lastOpenedAtrByReader = {};
+  final Map<String, String> _lastOpenedEidByReader = {};
   final Map<String, bool> _estkSe1ProbeCache = {};
   @override
   String? get selectedReaderId => AppSettings().lastSelectedReader;
@@ -236,7 +246,10 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
           try {
             await _adapter.setProfileSwitchInProgress(true);
             switchMarkerSet = true;
-            final channel = await _manager.openSession();
+            final channel = await _openVerifiedSessionLocked(
+              reader,
+              allowFallbackOnUnsupported: false,
+            );
             try {
               final isRefresh = await _manager.enableProfile(
                 target.rawIccid,
@@ -321,6 +334,10 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
         activationCode: activationCode,
         confirmationCode: confirmationCode,
         enableAfterInstall: false,
+        openSession: () => _openVerifiedSessionLocked(
+          reader,
+          allowFallbackOnUnsupported: false,
+        ),
         onStatus: onStatus,
       );
       _cachedProfiles = null;
@@ -346,8 +363,10 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
 
       await _adapter.runExclusive(() async {
         await _adapter.connect(reader);
-        _syncEstkWorkingAidFromSettings(reader.id);
-        final channel = await _manager.openSession();
+        final channel = await _openVerifiedSessionLocked(
+          reader,
+          allowFallbackOnUnsupported: false,
+        );
         try {
           await _manager.deleteProfile(target.rawIccid, useChannel: channel);
           final settings = AppSettings();
@@ -398,8 +417,7 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
       await _adapter.runExclusive(() async {
         if (ForegroundCardSession.isOpen) return;
         await _adapter.connect(reader);
-        _syncEstkWorkingAidFromSettings(reader.id);
-        final channel = await _manager.openSession();
+        final channel = await _openVerifiedSessionLocked(reader);
         try {
           await NotificationService().processPendingNotifications(
             _manager,
@@ -441,14 +459,21 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
       }
       return await _adapter.runExclusive(() async {
         await _adapter.connect(reader);
-        _syncEstkWorkingAidFromSettings(reader.id);
-        final channel = await _manager.openSession();
+        final channel = await _openVerifiedSessionLocked(reader);
         try {
           final info = await _readResourceInfoOnChannel(channel);
           _cachedResourceInfo = info;
           _cachedReaderId = reader.id;
           _cachedWorkingAid = _manager.getWorkingAid(reader.id)?.toUpperCase();
           _resourceCachedAt = DateTime.now();
+          final openedAid = channel.aid?.toUpperCase();
+          if (openedAid != null && openedAid.isNotEmpty) {
+            _recordLastOpenedChannel(
+              reader.id,
+              aid: openedAid,
+              eid: info.eid,
+            );
+          }
           return info;
         } finally {
           try {
@@ -470,8 +495,10 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
       final reader = await _selectedReader();
       await _adapter.runExclusive(() async {
         await _adapter.connect(reader);
-        _syncEstkWorkingAidFromSettings(reader.id);
-        final channel = await _manager.openSession();
+        final channel = await _openVerifiedSessionLocked(
+          reader,
+          allowFallbackOnUnsupported: false,
+        );
         try {
           final rawProfiles = await _manager.listProfiles(
             useChannel: channel,
@@ -523,29 +550,87 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
   static const String _estkAidSe1 = 'A06573746B6D65FFFF4953442D522031';
   static const String _noAtrFallbackKey = '__NO_ATR__';
 
+  void _clearCachedDataForReader(String readerId) {
+    if (_cachedReaderId == readerId) {
+      _cachedProfiles = null;
+      _cachedResourceInfo = null;
+      _cachedWorkingAid = null;
+      _profilesCachedAt = null;
+      _resourceCachedAt = null;
+    }
+  }
+
+  void _invalidateLastOpenedCache(String readerId) {
+    _lastOpenedAidByReader.remove(readerId);
+    _lastOpenedAtrByReader.remove(readerId);
+    _lastOpenedEidByReader.remove(readerId);
+    _clearCachedDataForReader(readerId);
+  }
+
+  void _recordLastOpenedChannel(
+    String readerId, {
+    required String aid,
+    String? eid,
+  }) {
+    final normalizedAid = aid.toUpperCase();
+    final previousEid = _lastOpenedEidByReader[readerId]?.toUpperCase();
+    _lastOpenedAidByReader[readerId] = normalizedAid;
+    final liveAtr = (_adapter.connectedReader?.id == readerId
+            ? _adapter.lastAtr
+            : null)
+        ?.toUpperCase();
+    if (liveAtr != null && liveAtr.isNotEmpty) {
+      _lastOpenedAtrByReader[readerId] = liveAtr;
+    } else {
+      _lastOpenedAtrByReader.remove(readerId);
+    }
+    final normalizedEid = eid?.toUpperCase();
+    if (normalizedEid != null && normalizedEid.isNotEmpty) {
+      _lastOpenedEidByReader[readerId] = normalizedEid;
+      if (_adapter.connectedReader?.id == readerId) {
+        _adapter.currentEid = normalizedEid;
+      }
+      if (previousEid != null &&
+          previousEid.isNotEmpty &&
+          previousEid != normalizedEid) {
+        _estkSe1ProbeCache.removeWhere(
+          (key, _) => key.startsWith('$readerId|'),
+        );
+      }
+    } else {
+      _lastOpenedEidByReader.remove(readerId);
+    }
+  }
+
+  /// True when the connected reader's card identity changed or cannot be
+  /// verified (for example, on ROMs that omit `session.atr`).
   bool _hasAtrChangedForReader(String readerId) {
     if (_adapter.connectedReader?.id != readerId) return false;
     final liveAtr = (_adapter.lastAtr ?? '').toUpperCase();
     final savedAtr = (_lastOpenedAtrByReader[readerId] ?? '').toUpperCase();
-    return liveAtr.isNotEmpty && savedAtr.isNotEmpty && liveAtr != savedAtr;
+    if (liveAtr.isEmpty) {
+      // Without a live ATR we cannot confirm whether the card in this slot was
+      // hot-swapped (Adapter.currentEid is not cleared by disconnect()), so
+      // force cache invalidation and re-probing.
+      return true;
+    }
+    if (savedAtr.isNotEmpty && liveAtr != savedAtr) {
+      return true;
+    }
+    if (savedAtr.isEmpty && _lastOpenedAidByReader.containsKey(readerId)) {
+      return true;
+    }
+    final liveEid = (_adapter.currentEid ?? '').toUpperCase();
+    final savedEid = (_lastOpenedEidByReader[readerId] ?? '').toUpperCase();
+    return liveEid.isNotEmpty && savedEid.isNotEmpty && liveEid != savedEid;
   }
 
   String? _validLastOpenedAid(String readerId) {
-    final cachedAid = _lastOpenedAidByReader[readerId];
-    if (cachedAid == null) return null;
     if (_hasAtrChangedForReader(readerId)) {
-      _lastOpenedAidByReader.remove(readerId);
-      _lastOpenedAtrByReader.remove(readerId);
-      if (_cachedReaderId == readerId) {
-        _cachedProfiles = null;
-        _cachedResourceInfo = null;
-        _cachedWorkingAid = null;
-        _profilesCachedAt = null;
-        _resourceCachedAt = null;
-      }
+      _invalidateLastOpenedCache(readerId);
       return null;
     }
-    return cachedAid;
+    return _lastOpenedAidByReader[readerId];
   }
 
   String? _syncEstkWorkingAidFromSettings(String readerId) {
@@ -561,12 +646,16 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
     if (persisted != null &&
         (persisted == _estkAidSe0 || persisted == _estkAidSe1)) {
       final lastOpened = _validLastOpenedAid(readerId)?.toUpperCase();
-      if (currentWorking != persisted || lastOpened != persisted) {
+      if (currentWorking != persisted ||
+          (lastOpened != null && lastOpened != persisted)) {
         _manager.setWorkingAid(readerId, persisted);
         _lastOpenedAidByReader[readerId] = persisted;
         if (atr.isNotEmpty) {
           _lastOpenedAtrByReader[readerId] = atr;
+        } else {
+          _lastOpenedAtrByReader.remove(readerId);
         }
+        _lastOpenedEidByReader.remove(readerId);
         _cachedProfiles = null;
         _cachedResourceInfo = null;
         _cachedWorkingAid = null;
@@ -597,6 +686,78 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
     return false;
   }
 
+  static bool _isDefinitiveAidNotFoundError(Object error) {
+    if (error is AppException) {
+      if (error.code == AppErrorCode.ERROR_APPLICATION_NOT_FOUND ||
+          error.code == AppErrorCode.ERROR_ESTK_MAX_NOT_FOUND ||
+          error.code == AppErrorCode.ERROR_CARD_UNSUPPORTED) {
+        return true;
+      }
+      final original = error.originalError;
+      if (original is Object) {
+        return _isDefinitiveAidNotFoundError(original);
+      }
+      return false;
+    }
+    if (error is ApduException) {
+      return error.sw1 == 0x6A && (error.sw2 == 0x82 || error.sw2 == 0x81);
+    }
+    if (error is PlatformException) {
+      final details = error.details;
+      if (details is Map && details['reason'] == 'AID_NOT_FOUND') {
+        return true;
+      }
+      if (error.code == 'CHANNEL_FAILED') {
+        final msg = (error.message ?? '').toLowerCase();
+        if (msg.contains('nosuchelement') ||
+            msg.contains('no such element') ||
+            msg.contains('application not found') ||
+            msg.contains('applet not found') ||
+            msg.contains('aid not found') ||
+            msg.contains('6a82') ||
+            msg.contains('6a81')) {
+          return true;
+        }
+      }
+      return false;
+    }
+    if (error is StateError) {
+      final msg = error.message.toLowerCase();
+      return msg == 'estk_chip_unavailable' ||
+          msg.startsWith('no_matching_aid:');
+    }
+    return false;
+  }
+
+  Future<_EstkSe1ProbeOutcome> _probeEstkSe1Locked(
+    Reader reader, {
+    bool ensureConnected = true,
+  }) async {
+    if (ensureConnected || _adapter.connectedReader?.id != reader.id) {
+      try {
+        await _adapter.connect(reader);
+      } catch (_) {
+        return _EstkSe1ProbeOutcome.inconclusive;
+      }
+    }
+    try {
+      final probe = await _adapter.openChannel(aids: const [_estkAidSe1]);
+      try {
+        return probe.aid?.toUpperCase() == _estkAidSe1
+            ? _EstkSe1ProbeOutcome.supported
+            : _EstkSe1ProbeOutcome.unsupported;
+      } finally {
+        try {
+          await probe.close();
+        } catch (_) {}
+      }
+    } catch (error) {
+      return _isDefinitiveAidNotFoundError(error)
+          ? _EstkSe1ProbeOutcome.unsupported
+          : _EstkSe1ProbeOutcome.inconclusive;
+    }
+  }
+
   Future<bool> _detectEstkOnReader(Reader reader) async {
     if (reader.source is SeHalAdapter) return false;
     if (reader.isEstkMax) return true;
@@ -622,7 +783,7 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
 
     final activeAid =
         (_validLastOpenedAid(reader.id) ??
-                (connected ? _adapter.connectedReader?.aid : null) ??
+                (connected && !atrChanged ? _adapter.connectedReader?.aid : null) ??
                 (atrChanged ? null : _manager.getWorkingAid(reader.id)) ??
                 '')
             .toUpperCase();
@@ -642,33 +803,74 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
 
     // Some Android ROMs hide session.atr (empty) or ESTK MAX runs with a
     // standard/masked ATR that does not contain "estk". Probe SE1 AID once per
-    // reader/ATR/EID so dual-chip ESTK MAX is still detected reliably.
+    // reader/ATR/EID when ATR is available; when ATR is empty, re-probe the
+    // live card because ATR cannot detect hot-swaps.
     if (!ForegroundCardSession.isOpen &&
         reader.id.toLowerCase().startsWith('omapi:')) {
-      final probeKey = '${reader.id}|$atr|${candidateEid ?? ''}';
-      final cachedProbe = _estkSe1ProbeCache[probeKey];
-      if (cachedProbe != null) return cachedProbe;
-      var detected = false;
+      final canCacheInitialProbe = atr.isNotEmpty;
+      final initialProbeKey = '${reader.id}|$atr|${candidateEid ?? ''}';
+      if (canCacheInitialProbe) {
+        final cachedProbe = _estkSe1ProbeCache[initialProbeKey];
+        if (cachedProbe != null) return cachedProbe;
+      }
+      var probeOutcome = _EstkSe1ProbeOutcome.inconclusive;
       try {
-        detected = await _adapter.runExclusive(() async {
-          await _adapter.connect(reader);
-          final probe = await _adapter.openChannel(aids: const [_estkAidSe1]);
-          try {
-            return probe.aid?.toUpperCase() == _estkAidSe1;
-          } finally {
-            try {
-              await probe.close();
-            } catch (_) {}
-          }
-        });
+        probeOutcome = await _adapter.runExclusive(
+          () => _probeEstkSe1Locked(reader),
+        );
       } catch (_) {
-        detected = false;
+        probeOutcome = _EstkSe1ProbeOutcome.inconclusive;
       }
-      _estkSe1ProbeCache[probeKey] = detected;
-      if (detected && candidateEid != null && candidateEid.isNotEmpty) {
-        await AppSettings().markAsEstkMax(candidateEid);
+      final effectiveAtr =
+          (_adapter.connectedReader?.id == reader.id ? _adapter.lastAtr : null)
+              ?.toUpperCase() ??
+          atr;
+      final canCacheProbe = effectiveAtr.isNotEmpty;
+      final probeKey = '${reader.id}|$effectiveAtr|${candidateEid ?? ''}';
+      if (probeOutcome == _EstkSe1ProbeOutcome.supported) {
+        if (canCacheProbe) {
+          _estkSe1ProbeCache[probeKey] = true;
+        }
+        if (candidateEid != null && candidateEid.isNotEmpty) {
+          await AppSettings().markAsEstkMax(candidateEid);
+        }
+        return true;
       }
-      return detected;
+      if (probeOutcome == _EstkSe1ProbeOutcome.unsupported) {
+        if (canCacheProbe) {
+          _estkSe1ProbeCache[probeKey] = false;
+        }
+        if (atrChanged || effectiveAtr.isEmpty) {
+          final working = _manager.getWorkingAid(reader.id)?.toUpperCase();
+          if (working == _estkAidSe0 || working == _estkAidSe1) {
+            _manager.clearWorkingAid(reader.id);
+          }
+          if (effectiveAtr.isEmpty) {
+            await AppSettings().clearPreferredEstkAid(
+              reader.id,
+              _noAtrFallbackKey,
+            );
+          }
+        }
+        return false;
+      }
+      // Transient communication failure (for example during SIM reset):
+      // never cache a negative probe result and preserve any saved ESTK
+      // selection so subsequent reads stay on the chosen chip and can retry.
+      final atrKey = effectiveAtr.isNotEmpty ? effectiveAtr : _noAtrFallbackKey;
+      final persisted = AppSettings()
+          .getPreferredEstkAid(reader.id, atrKey)
+          ?.toUpperCase();
+      if (persisted == _estkAidSe0 || persisted == _estkAidSe1) {
+        return true;
+      }
+      if (!atrChanged || effectiveAtr.isEmpty) {
+        final working = _manager.getWorkingAid(reader.id)?.toUpperCase();
+        if (working == _estkAidSe0 || working == _estkAidSe1) {
+          return true;
+        }
+      }
+      return false;
     }
 
     return false;
@@ -692,11 +894,15 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
           if (openedAid != targetAid) {
             throw StateError('estk_chip_unavailable');
           }
-          _lastOpenedAidByReader[current.id] = targetAid;
-          final liveAtr = (_adapter.lastAtr ?? '').toUpperCase();
-          if (liveAtr.isNotEmpty) {
-            _lastOpenedAtrByReader[current.id] = liveAtr;
-          }
+          String? openedEid;
+          try {
+            openedEid = await _manager.getEid(useChannel: channel);
+          } catch (_) {}
+          _recordLastOpenedChannel(
+            current.id,
+            aid: targetAid,
+            eid: openedEid,
+          );
         } finally {
           await channel.close();
         }
@@ -886,12 +1092,87 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
     );
   }
 
+  Future<Channel> _openVerifiedSessionLocked(
+    Reader reader, {
+    bool allowFallbackOnUnsupported = true,
+  }) async {
+    final desiredAid = _syncEstkWorkingAidFromSettings(reader.id)
+        ?.toUpperCase();
+    final liveAtr = (_adapter.lastAtr ?? '').toUpperCase();
+    final channel = await _manager.openSession();
+    final openedAid = channel.aid?.toUpperCase();
+
+    if (desiredAid != _estkAidSe1 || openedAid == _estkAidSe1) {
+      return channel;
+    }
+
+    // openSession() fell back away from the selected SE1 chip (typically to
+    // standard ISD-R, which exposes SE0). Never operate on SE0 while SE1 is
+    // selected: probe SE1 explicitly to distinguish hot-swap from transient
+    // unavailability.
+    try {
+      await channel.close();
+    } catch (_) {}
+
+    final outcome = await _probeEstkSe1Locked(
+      reader,
+      ensureConnected: false,
+    );
+    if (outcome == _EstkSe1ProbeOutcome.unsupported) {
+      _manager.clearWorkingAid(reader.id);
+      if (liveAtr.isEmpty) {
+        await AppSettings().clearPreferredEstkAid(
+          reader.id,
+          _noAtrFallbackKey,
+        );
+      } else {
+        await AppSettings().clearPreferredEstkAid(reader.id, liveAtr);
+      }
+      if (!allowFallbackOnUnsupported) {
+        throw AppException(
+          AppErrorCode.ERROR_ESTK_MAX_NOT_FOUND,
+          message: 'Selected SE1 chip is not available on this card',
+        );
+      }
+      return _manager.openSession();
+    }
+    if (outcome == _EstkSe1ProbeOutcome.supported) {
+      _manager.setWorkingAid(reader.id, _estkAidSe1);
+      final se1Channel = await _adapter.openChannel(
+        aids: const [_estkAidSe1],
+      );
+      if (se1Channel.aid?.toUpperCase() != _estkAidSe1) {
+        try {
+          await se1Channel.close();
+        } catch (_) {}
+        throw AppException(
+          AppErrorCode.ERROR_OMAPI_CHANNEL_OPEN_FAILED,
+          message: 'Selected SE1 chip channel did not open SE1',
+        );
+      }
+      reader.aid = _estkAidSe1;
+      _adapter.updateConnectedReader(reader);
+      return se1Channel;
+    }
+    // SE1 is still transiently unavailable: keep SE1 selected and report a
+    // retryable error instead of falling back to SE0.
+    _manager.setWorkingAid(reader.id, _estkAidSe1);
+    throw AppException(
+      AppErrorCode.ERROR_OMAPI_CHANNEL_OPEN_FAILED,
+      message: 'Selected SE1 chip is temporarily unavailable',
+    );
+  }
+
   Future<List<RemoteProfileEntry>> _readProfiles(Reader reader) async {
     _syncEstkWorkingAidFromSettings(reader.id);
     return _adapter.runExclusive(() async {
       await _adapter.connect(reader);
-      _syncEstkWorkingAidFromSettings(reader.id);
-      final channel = await _manager.openSession();
+      final channel = await _openVerifiedSessionLocked(reader);
+      final liveAtr = (_adapter.lastAtr ?? '').toUpperCase();
+      final openedAid = channel.aid?.toUpperCase();
+      final isEstkAid =
+          openedAid == _estkAidSe0 || openedAid == _estkAidSe1;
+      late final List<RemoteProfileEntry> result;
       try {
         final profiles = await _manager.listProfiles(
           useChannel: channel,
@@ -900,28 +1181,35 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
         _cachedResourceInfo = await _readResourceInfoOnChannel(channel);
         _cachedReaderId = reader.id;
         _resourceCachedAt = DateTime.now();
-        final openedAid = channel.aid?.toUpperCase();
-        if (openedAid != null && openedAid.isNotEmpty) {
-          _lastOpenedAidByReader[reader.id] = openedAid;
-          final liveAtr = (_adapter.lastAtr ?? '').toUpperCase();
-          if (liveAtr.isNotEmpty) {
-            _lastOpenedAtrByReader[reader.id] = liveAtr;
-          } else {
-            _lastOpenedAtrByReader.remove(reader.id);
-          }
-        }
         final eid = _cachedResourceInfo?.eid;
-        if (eid != null &&
-            eid.isNotEmpty &&
-            openedAid == _estkAidSe1) {
+        if (openedAid != null && openedAid.isNotEmpty) {
+          _recordLastOpenedChannel(reader.id, aid: openedAid, eid: eid);
+        }
+        if (eid != null && eid.isNotEmpty && openedAid == _estkAidSe1) {
           await AppSettings().markAsEstkMax(eid);
         }
-        return profiles
-            .map(_toRemoteProfile)
-            .toList(growable: false);
+        result = profiles.map(_toRemoteProfile).toList(growable: false);
       } finally {
         await channel.close();
       }
+      if (!isEstkAid && liveAtr.isEmpty) {
+        final savedNoAtrAid = AppSettings()
+            .getPreferredEstkAid(reader.id, _noAtrFallbackKey)
+            ?.toUpperCase();
+        if (savedNoAtrAid == _estkAidSe0 || savedNoAtrAid == _estkAidSe1) {
+          final outcome = await _probeEstkSe1Locked(
+            reader,
+            ensureConnected: false,
+          );
+          if (outcome == _EstkSe1ProbeOutcome.unsupported) {
+            await AppSettings().clearPreferredEstkAid(
+              reader.id,
+              _noAtrFallbackKey,
+            );
+          }
+        }
+      }
+      return result;
     });
   }
 

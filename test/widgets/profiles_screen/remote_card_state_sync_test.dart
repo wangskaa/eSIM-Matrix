@@ -407,6 +407,52 @@ void main() {
       expect(coordinator.apply(), RemoteSyncAction.ignored);
     },
   );
+
+  test(
+    'shouldLoadProfilesOnReaderSelection forces refresh on remote switch even with cached profiles',
+    () {
+      expect(
+        shouldLoadProfilesOnReaderSelection(
+          forceRefresh: true,
+          autoLoadProfiles: true,
+          hasCachedProfiles: true,
+          hasError: false,
+          isNoCard: false,
+        ),
+        isTrue,
+      );
+      expect(
+        shouldLoadProfilesOnReaderSelection(
+          forceRefresh: true,
+          autoLoadProfiles: false,
+          hasCachedProfiles: true,
+          hasError: true,
+          isNoCard: true,
+        ),
+        isTrue,
+      );
+      expect(
+        shouldLoadProfilesOnReaderSelection(
+          forceRefresh: false,
+          autoLoadProfiles: true,
+          hasCachedProfiles: true,
+          hasError: false,
+          isNoCard: false,
+        ),
+        isFalse,
+      );
+      expect(
+        shouldLoadProfilesOnReaderSelection(
+          forceRefresh: false,
+          autoLoadProfiles: true,
+          hasCachedProfiles: false,
+          hasError: false,
+          isNoCard: false,
+        ),
+        isTrue,
+      );
+    },
+  );
 }
 
 class _FakeAdapter extends Fake implements Adapter {}

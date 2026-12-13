@@ -92,7 +92,15 @@ void main() {
       expect(body, contains('id="guardBox"'));
       expect(body, contains('/api/v1/dashboard'));
       expect(body, contains('pendingDeleteToken'));
+      expect(body, contains('pendingDeleteProfileId'));
+      expect(body, contains('pendingDeleteTargetLabel'));
+      expect(body, contains('deleteReqSeq'));
+      expect(body, contains('aDeleteHint'));
+      expect(body, contains('delete_target_mismatch'));
+      expect(body, contains('profileIdOf'));
+      expect(body, contains('profileTargetChanged'));
       expect(body, isNot(contains("{reader:'2'}")));
+      expect(body, isNot(contains('<option value="\'+(i+1)+\'">')));
     });
 
     test('dashboard endpoint rejects a missing token', () async {
@@ -115,6 +123,7 @@ void main() {
 
       final profiles = (body['profiles'] as List).cast<Map>();
       expect(profiles.length, 2);
+      expect(profiles.first['iccid'], '8901000000000000001');
       expect(profiles.first['iccidPrefix'], '890100');
 
       final messages = (body['messages'] as List).cast<Map>();
@@ -136,6 +145,37 @@ void main() {
       expect(delReq.status, HttpStatus.ok);
       expect((delReq.body! as Map)['target'], 'Saily US (+1 805)');
       expect((delReq.body! as Map)['token'], isNotEmpty);
+    });
+
+    test('delete confirm rejects mismatched target profile and deletes only on match', () async {
+      final delReq = await post(
+        '/api/v1/delete/request',
+        payload: {'profile': '8901000000000000002'},
+      );
+      expect(delReq.status, HttpStatus.ok);
+      final deleteToken = (delReq.body! as Map)['token'] as String;
+      expect(deleteToken, isNotEmpty);
+
+      // Confirming with a mismatched profile selector must be rejected without
+      // deleting the originally requested profile.
+      final mismatchConfirm = await post(
+        '/api/v1/delete/confirm',
+        payload: {'token': deleteToken, 'profile': '8901000000000000001'},
+      );
+      expect(mismatchConfirm.status, HttpStatus.conflict);
+      expect(
+        (mismatchConfirm.body! as Map)['error'],
+        'delete_target_mismatch',
+      );
+      expect(profiles.deletedIccids, isEmpty);
+
+      // Confirming with the bound profile succeeds and deletes that profile.
+      final matchedConfirm = await post(
+        '/api/v1/delete/confirm',
+        payload: {'token': deleteToken, 'profile': '8901000000000000002'},
+      );
+      expect(matchedConfirm.status, HttpStatus.ok);
+      expect(profiles.deletedIccids, ['8901000000000000002']);
     });
 
     test('sms history endpoint honours the limit and keeps otp', () async {
@@ -446,8 +486,12 @@ class _Profiles implements RemoteProfileControl {
     void Function(String message)? onStatus,
   }) async => '';
 
+  final List<String> deletedIccids = <String>[];
+
   @override
-  Future<void> deleteProfile(String iccid) async {}
+  Future<void> deleteProfile(String iccid) async {
+    deletedIccids.add(iccid);
+  }
 
   @override
   Future<void> purgeSwitchNotifications() async {}

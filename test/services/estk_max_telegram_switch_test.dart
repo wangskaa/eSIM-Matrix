@@ -1,14 +1,17 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:logging/logging.dart';
 import 'package:nlpa2/adapter/euicc_adapter.dart';
+import 'package:nlpa2/logic/profile_manager.dart';
 import 'package:nlpa2/models/asn1/rsp_definitions.g.dart';
 import 'package:nlpa2/services/remote_gateway_service.dart';
 import 'package:nlpa2/services/remote_profile_controller.dart';
 import 'package:nlpa2/services/sms_relay_service.dart';
 import 'package:nlpa2/settings/app_settings.dart';
+import 'package:nlpa2/utils/error_codes.dart';
 import 'package:nlpa2/utils/hex_utils.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -1165,6 +1168,1111 @@ void main() {
         expect(sim1Profiles.single.alias, equals('SIM1 Regular Card'));
       },
     );
+
+    test(
+      'switching or reverting to a regular reader after ESTK SE0/SE1 clears stale estkAid',
+      () async {
+        final adapter = _FakeDualSlotEstkAdapter(
+          slots: {
+            'omapi:SIM1': _FakeSlotCard.estkMax(),
+            'omapi:SIM2': _FakeSlotCard.standardSim1WithTwoProfiles(),
+          },
+        );
+        final controller = LpaRemoteProfileControl(adapter: adapter);
+        final service = RemoteGatewayService(
+          smsRelay: const _NoopSmsRelay(),
+          profiles: controller,
+        );
+        await service.start();
+        addTearDown(service.stop);
+
+        // 1. Select ESTK SE1 on SIM1 -> cardStateChange carries SE1 AID.
+        await service.selectReader('omapi:SIM1');
+        await service.selectReader('estk:SE1');
+        expect(service.cardStateChange.value.estkAid, equals(_estkAidSe1));
+
+        // 2. Switch to regular SIM2 via controller directly (as App UI does) and
+        //    switch profiles -> cardStateChange must clear stale SE1 AID.
+        await controller.selectReader('omapi:SIM2');
+        final switchRes = await service.switchProfile('SIM1 Backup Card');
+        expect(switchRes['state'], equals('waiting_for_service'));
+        expect(service.cardStateChange.value.readerId, equals('omapi:SIM2'));
+        expect(service.cardStateChange.value.estkAid, equals(''));
+
+        // 3. Revert back to regular SIM2 default (clears active session).
+        final firstRevert = await service.revertProfile();
+        expect(firstRevert['state'], equals('reverted'));
+
+        // 4. Switch to SIM1 / SE1, then revert with no active session while
+        //    regular SIM2 default is already enabled -> must still clear SE1 AID.
+        await service.selectReader('omapi:SIM1');
+        await service.selectReader('estk:SE1');
+        expect(service.cardStateChange.value.estkAid, equals(_estkAidSe1));
+
+        final secondRevert = await service.revertProfile();
+        expect(secondRevert['state'], equals('reverted'));
+        expect(controller.selectedReaderId, equals('omapi:SIM2'));
+        expect(service.cardStateChange.value.readerId, equals('omapi:SIM2'));
+        expect(service.cardStateChange.value.estkAid, equals(''));
+      },
+    );
+
+    test(
+      'hot-swapping same reader slot from ESTK SE1 to regular card clears stale estkAid on switch',
+      () async {
+        final adapter = _FakeDualSlotEstkAdapter(
+          slots: {
+            'omapi:SIM1': _FakeSlotCard.estkMax(),
+          },
+        );
+        final controller = LpaRemoteProfileControl(adapter: adapter);
+        final service = RemoteGatewayService(
+          smsRelay: const _NoopSmsRelay(),
+          profiles: controller,
+        );
+        await service.start();
+        addTearDown(service.stop);
+
+        await service.selectReader('estk:SE1');
+        expect(service.cardStateChange.value.estkAid, equals(_estkAidSe1));
+
+        // Replace ESTK MAX in SIM1 with a single-chip regular card.
+        await adapter.disconnect();
+        adapter.slots['omapi:SIM1'] = _FakeSlotCard.standardSim1WithTwoProfiles();
+
+        final switchRes = await service.switchProfile('SIM1 Backup Card');
+        expect(switchRes['state'], equals('waiting_for_service'));
+        expect(service.cardStateChange.value.readerId, equals('omapi:SIM1'));
+        expect(service.cardStateChange.value.estkAid, equals(''));
+      },
+    );
+
+    test(
+      'cross-reader KeepAlive succeeds when default is on SIM1 and target rule is on SIM2/SE1, then reverts to SIM1',
+      () async {
+        final adapter = _FakeDualSlotEstkAdapter(
+          slots: {
+            'omapi:SIM1': _FakeSlotCard.standardSim1(),
+            'omapi:SIM2': _FakeSlotCard.estkMaxWithDisabledSe1(),
+          },
+        );
+        final controller = LpaRemoteProfileControl(adapter: adapter);
+        final service = RemoteGatewayService(
+          smsRelay: const _NoopSmsRelay(),
+          profiles: controller,
+        );
+        await service.start();
+        addTearDown(service.stop);
+
+        // Save default on regular SIM1.
+        await service.selectReader('omapi:SIM1');
+        await service.setDefaultProfile();
+
+        // Register keep-alive rule on SIM2 / SE1.
+        await service.selectReader('omapi:SIM2');
+        await service.selectReader('estk:SE1');
+        final setRes = await service.setKeepAliveRule(
+          'SE1 Secondary HK',
+          intervalDays: 90,
+        );
+        final se1Iccid = '${setRes['iccid']}';
+
+        // Return to SIM1 and trigger cross-reader keep-alive.
+        await service.selectReader('omapi:SIM1');
+        expect(service.cardStateChange.value.estkAid, equals(''));
+
+        final kaRun = await service.runKeepAliveNow(se1Iccid);
+        expect(kaRun['state'], equals('waiting_for_service'));
+        expect(kaRun['target'], equals('SE1 Secondary HK'));
+        expect(kaRun['keepAlive'], isTrue);
+        expect(controller.selectedReaderId, equals('omapi:SIM2'));
+        expect(service.cardStateChange.value.readerId, equals('omapi:SIM2'));
+        expect(service.cardStateChange.value.estkAid, equals(_estkAidSe1));
+
+        // Revert must switch back to SIM1 (not SIM2) and clear ESTK AID.
+        final revertRes = await service.revertProfile();
+        expect(revertRes['state'], equals('reverted'));
+        expect(revertRes['profile'], equals('SIM1 Regular Card'));
+        expect(controller.selectedReaderId, equals('omapi:SIM1'));
+        expect(service.cardStateChange.value.readerId, equals('omapi:SIM1'));
+        expect(service.cardStateChange.value.estkAid, equals(''));
+        final sim1Profiles = await controller.listProfiles();
+        expect(sim1Profiles.single.alias, equals('SIM1 Regular Card'));
+      },
+    );
+
+    test(
+      'cross-reader KeepAlive from ESTK SIM1/SE0 default to regular SIM2 clears AID during dwell and reverts to SIM1/SE0',
+      () async {
+        final adapter = _FakeDualSlotEstkAdapter(
+          slots: {
+            'omapi:SIM1': _FakeSlotCard.estkMax(),
+            'omapi:SIM2': _FakeSlotCard.standardSim1WithTwoProfiles(),
+          },
+        );
+        final controller = LpaRemoteProfileControl(adapter: adapter);
+        final service = RemoteGatewayService(
+          smsRelay: const _NoopSmsRelay(),
+          profiles: controller,
+        );
+        await service.start();
+        addTearDown(service.stop);
+
+        // Save default on SIM1 / SE0.
+        await service.selectReader('omapi:SIM1');
+        await service.selectReader('estk:SE0');
+        await service.setDefaultProfile();
+
+        // Register keep-alive rule on regular SIM2.
+        await service.selectReader('omapi:SIM2');
+        final setRes = await service.setKeepAliveRule(
+          'SIM1 Backup Card',
+          intervalDays: 90,
+        );
+        final sim2BackupIccid = '${setRes['iccid']}';
+
+        // Return to SIM1 / SE0 and trigger cross-reader keep-alive to regular SIM2.
+        await service.selectReader('omapi:SIM1');
+        await service.selectReader('estk:SE0');
+        expect(service.cardStateChange.value.estkAid, equals(_estkAidSe0));
+
+        final kaRun = await service.runKeepAliveNow(sim2BackupIccid);
+        expect(kaRun['state'], equals('waiting_for_service'));
+        expect(controller.selectedReaderId, equals('omapi:SIM2'));
+        expect(service.cardStateChange.value.readerId, equals('omapi:SIM2'));
+        expect(service.cardStateChange.value.estkAid, equals(''));
+
+        // Revert returns to SIM1 / SE0 with SE0 AID restored.
+        final revertRes = await service.revertProfile();
+        expect(revertRes['state'], equals('reverted'));
+        expect(revertRes['profile'], equals('SE0 Primary UK'));
+        expect(controller.selectedReaderId, equals('omapi:SIM1'));
+        expect(service.cardStateChange.value.readerId, equals('omapi:SIM1'));
+        expect(service.cardStateChange.value.estkAid, equals(_estkAidSe0));
+      },
+    );
+
+    test(
+      'cross-chip and cross-reader KeepAlive restore original chip/reader when target profile is already enabled',
+      () async {
+        final adapter = _FakeDualSlotEstkAdapter(
+          slots: {
+            'omapi:SIM1': _FakeSlotCard.estkMax(),
+            'omapi:SIM2': _FakeSlotCard.standardSim1(),
+          },
+        );
+        final controller = LpaRemoteProfileControl(adapter: adapter);
+        final service = RemoteGatewayService(
+          smsRelay: const _NoopSmsRelay(),
+          profiles: controller,
+        );
+        await service.start();
+        addTearDown(service.stop);
+
+        // Register keep-alive rules for profiles that are ALREADY enabled on
+        // SIM1/SE1 and on regular SIM2.
+        await service.selectReader('omapi:SIM1');
+        await service.selectReader('estk:SE1');
+        final se1Rule = await service.setKeepAliveRule(
+          'SE1 Secondary HK',
+          intervalDays: 90,
+        );
+        final se1Iccid = '${se1Rule['iccid']}';
+
+        await service.selectReader('omapi:SIM2');
+        final sim2Rule = await service.setKeepAliveRule(
+          'SIM1 Regular Card',
+          intervalDays: 90,
+        );
+        final sim2Iccid = '${sim2Rule['iccid']}';
+
+        // Return to SIM1 / SE0.
+        await service.selectReader('omapi:SIM1');
+        await service.selectReader('estk:SE0');
+        expect(service.cardStateChange.value.estkAid, equals(_estkAidSe0));
+
+        // 1. Cross-chip already-active must restore SE0 instead of stranding on SE1.
+        final kaSe1 = await service.runKeepAliveNow(se1Iccid);
+        expect(kaSe1['state'], equals('already_active'));
+        expect(kaSe1['keepAlive'], isTrue);
+        expect(controller.selectedReaderId, equals('omapi:SIM1'));
+        expect(service.cardStateChange.value.estkAid, equals(_estkAidSe0));
+        expect(
+          (await controller.listProfiles()).single.alias,
+          equals('SE0 Primary UK'),
+        );
+
+        // 2. Cross-reader already-active must restore SIM1/SE0 instead of stranding on SIM2.
+        final kaSim2 = await service.runKeepAliveNow(sim2Iccid);
+        expect(kaSim2['state'], equals('already_active'));
+        expect(kaSim2['keepAlive'], isTrue);
+        expect(controller.selectedReaderId, equals('omapi:SIM1'));
+        expect(service.cardStateChange.value.readerId, equals('omapi:SIM1'));
+        expect(service.cardStateChange.value.estkAid, equals(_estkAidSe0));
+        expect(
+          (await controller.listProfiles()).single.alias,
+          equals('SE0 Primary UK'),
+        );
+      },
+    );
+
+    test(
+      'hot-swapping ESTK MAX to regular eUICC on no-ATR ROM invalidates cached AID and re-probes',
+      () async {
+        final adapter = _FakeDualSlotEstkAdapter(
+          slots: {
+            'omapi:SIM1': _FakeSlotCard.estkMax(exposeAtr: false),
+          },
+        );
+        final controller = LpaRemoteProfileControl(adapter: adapter);
+        final service = RemoteGatewayService(
+          smsRelay: const _NoopSmsRelay(),
+          profiles: controller,
+        );
+        await service.start();
+        addTearDown(service.stop);
+
+        // 1. Select SE1 and read profiles on ESTK MAX with empty ATR.
+        await service.selectReader('estk:SE1');
+        final se1Profiles = await controller.listProfiles();
+        expect(se1Profiles.single.alias, equals('SE1 Secondary HK'));
+        expect(
+          AppSettings().getPreferredEstkAid('omapi:SIM1', '__NO_ATR__'),
+          equals(_estkAidSe1),
+        );
+        // Even if adapter still holds a stale currentEid across swap.
+        adapter.currentEid = _eidSe1;
+
+        // 2. Hot-swap to a regular single-chip eUICC that ALSO returns empty ATR.
+        await adapter.disconnect();
+        adapter.slots['omapi:SIM1'] = _FakeSlotCard.standardSim1WithTwoProfiles(
+          exposeAtr: false,
+        );
+
+        // /readers must re-probe instead of trusting cached SE1 AID / EID.
+        final readersAfterSwap = await service.listReaders();
+        expect(
+          readersAfterSwap.any((r) => '${r['id']}'.startsWith('estk:')),
+          isFalse,
+        );
+        expect(
+          AppSettings().getPreferredEstkAid('omapi:SIM1', '__NO_ATR__'),
+          isNull,
+        );
+
+        // Profile operations must target the regular card cleanly with empty estkAid.
+        final switchRes = await service.switchProfile('SIM1 Backup Card');
+        expect(switchRes['state'], equals('waiting_for_service'));
+        expect(service.cardStateChange.value.estkAid, equals(''));
+
+        final revertRes = await service.revertProfile();
+        expect(revertRes['state'], equals('reverted'));
+        expect(revertRes['profile'], equals('SIM1 Regular Card'));
+      },
+    );
+
+    test(
+      'hot-swapping ESTK MAX (with ATR) to regular eUICC (empty ATR) clears stale AID via listProfiles and listReaders',
+      () async {
+        final adapter = _FakeDualSlotEstkAdapter(
+          slots: {
+            'omapi:SIM1': _FakeSlotCard.estkMax(),
+          },
+        );
+        final controller = LpaRemoteProfileControl(adapter: adapter);
+        final service = RemoteGatewayService(
+          smsRelay: const _NoopSmsRelay(),
+          profiles: controller,
+        );
+        await service.start();
+        addTearDown(service.stop);
+
+        await service.selectReader('estk:SE1');
+        expect(
+          (await controller.listProfiles()).single.alias,
+          equals('SE1 Secondary HK'),
+        );
+
+        // Swap to a regular card whose ROM reports empty ATR; call listProfiles first.
+        await adapter.disconnect();
+        adapter.slots['omapi:SIM1'] = _FakeSlotCard.standardSim1WithTwoProfiles(
+          exposeAtr: false,
+        );
+
+        final regularProfiles = await controller.listProfiles();
+        expect(regularProfiles.first.alias, equals('SIM1 Regular Card'));
+
+        final readersAfterSwap = await service.listReaders();
+        expect(
+          readersAfterSwap.any((r) => '${r['id']}'.startsWith('estk:')),
+          isFalse,
+        );
+      },
+    );
+
+    test(
+      'switching from ESTK SIM1 to regular SIM2 clears adapter.currentEid so SIM1 EID does not misclassify SIM2',
+      () async {
+        final adapter = _FakeDualSlotEstkAdapter(
+          slots: {
+            'omapi:SIM1': _FakeSlotCard.estkMax(),
+            'omapi:SIM2': _FakeSlotCard.standardSim1(),
+          },
+        );
+        final controller = LpaRemoteProfileControl(adapter: adapter);
+        final service = RemoteGatewayService(
+          smsRelay: const _NoopSmsRelay(),
+          profiles: controller,
+        );
+        await service.start();
+        addTearDown(service.stop);
+
+        // 1. Read SE0, then switch to SE1 on SIM1 -> adapter.currentEid tracks SE1 EID.
+        await service.selectReader('omapi:SIM1');
+        await controller.listProfiles();
+        expect(adapter.currentEid, equals(_eidSe0));
+
+        await service.selectReader('estk:SE1');
+        expect(adapter.currentEid, equals(_eidSe1));
+        await AppSettings().markAsEstkMax(_eidSe1);
+
+        // Listing readers on SIM1/SE1 must keep SE1 selected (no false EID mismatch).
+        final sim1Readers = await service.listReaders();
+        final se1Entry = sim1Readers
+            .where((r) => r['id'] == 'estk:SE1')
+            .firstOrNull;
+        expect(se1Entry, isNotNull);
+        expect(se1Entry!['selected'], isTrue);
+
+        // 2. Switch to regular SIM2 -> adapter.currentEid must be cleared on reader change
+        //    so SIM1's ESTK EID cannot falsely flag regular SIM2 as ESTK MAX.
+        await service.selectReader('omapi:SIM2');
+        final sim2Readers = await service.listReaders();
+        expect(adapter.currentEid, isNull);
+        expect(
+          sim2Readers.any((r) => '${r['id']}'.startsWith('estk:')),
+          isFalse,
+        );
+      },
+    );
+
+    test(
+      'ProfileManager preserves explicit pre-connect eSTK working AID on masked non-eSTK ATR cards',
+      () async {
+        final adapter = _FakeDualSlotEstkAdapter(
+          slots: {
+            'omapi:SIM1': _FakeSlotCard.estkMax(atrOverride: _nonEstkAtr),
+          },
+        );
+        final manager = ProfileManager(adapter);
+        final reader = (await adapter.listReaders()).single;
+
+        // Persist SE0 as the old preference for this masked ATR.
+        await AppSettings().setPreferredEstkAid(
+          reader.id,
+          _nonEstkAtr,
+          _estkAidSe0,
+        );
+
+        // Caller selects SE1 while reader is disconnected (simulating local
+        // _switchEstkSlot before _listProfiles finishes connecting).
+        expect(adapter.connectedReader, isNull);
+        manager.setWorkingAid(reader.id, _estkAidSe1);
+
+        // Connect exposes a standard/non-eSTK ATR; openSession must NOT discard
+        // the pending explicit SE1 selection in favor of persisted SE0.
+        await adapter.connect(reader);
+        final channel = await manager.openSession();
+        try {
+          expect(channel.aid?.toUpperCase(), equals(_estkAidSe1));
+        } finally {
+          await channel.close();
+        }
+      },
+    );
+
+    test(
+      'ProfileManager still discards historical empty-ATR eSTK AID after hot-swap to regular card',
+      () async {
+        final adapter = _FakeDualSlotEstkAdapter(
+          slots: {
+            'omapi:SIM1': _FakeSlotCard.estkMax(exposeAtr: false),
+          },
+        );
+        final manager = ProfileManager(adapter);
+        final reader = (await adapter.listReaders()).single;
+
+        // Open SE1 on a no-ATR ESTK MAX card so openSession records a
+        // non-pending historical entry with empty ATR.
+        manager.setWorkingAid(reader.id, _estkAidSe1);
+        await adapter.connect(reader);
+        final se1Channel = await manager.openSession();
+        expect(se1Channel.aid?.toUpperCase(), equals(_estkAidSe1));
+        await se1Channel.close();
+
+        // Hot-swap to a regular card exposing a non-eSTK ATR.
+        await adapter.disconnect();
+        adapter.slots['omapi:SIM1'] = _FakeSlotCard.standardSim1();
+        await adapter.connect(reader);
+
+        final regularChannel = await manager.openSession();
+        try {
+          expect(regularChannel.aid?.toUpperCase(), equals(_standardIsdrAid));
+        } finally {
+          await regularChannel.close();
+        }
+      },
+    );
+
+    test(
+      'runKeepAliveNow resolves cross-slot rule even when current chip has no profiles',
+      () async {
+        final adapter = _FakeDualSlotEstkAdapter(
+          slots: {
+            'omapi:SIM1': _FakeSlotCard.emptySim1(),
+            'omapi:SIM2': _FakeSlotCard.estkMaxWithTwoSe1Profiles(),
+          },
+        );
+        final controller = LpaRemoteProfileControl(adapter: adapter);
+        final service = RemoteGatewayService(
+          smsRelay: const _NoopSmsRelay(),
+          profiles: controller,
+        );
+        await service.start();
+        addTearDown(service.stop);
+
+        // Save default card and keep-alive rule on SIM2 / SE1.
+        await service.selectReader('omapi:SIM2');
+        await service.selectReader('estk:SE1');
+        await service.setDefaultProfile();
+        await service.setKeepAliveRule('SE1 Backup JP', intervalDays: 30);
+
+        // Move to SIM1, whose chip currently holds zero profiles.
+        await service.selectReader('omapi:SIM1');
+        expect(await controller.listProfiles(), isEmpty);
+
+        // Cross-slot rule must still be resolved rather than aborting with no_profiles.
+        final res = await service.runKeepAliveNow('SE1 Backup JP');
+        expect(res['keepAlive'], isTrue);
+        expect(res['state'], equals('waiting_for_service'));
+        expect(res['target'], equals('SE1 Backup JP'));
+        expect(controller.selectedReaderId, equals('omapi:SIM2'));
+
+        // Without a matching cross-slot rule, an empty chip still reports no_profiles.
+        await service.revertProfile();
+        await service.selectReader('omapi:SIM1');
+        await expectLater(
+          service.runKeepAliveNow('Nonexistent Card'),
+          throwsA(
+            isA<RemoteGatewayException>().having(
+              (e) => e.code,
+              'code',
+              equals('no_profiles'),
+            ),
+          ),
+        );
+      },
+    );
+
+    test(
+      'transient SE1 probe failure on empty-ATR ROM preserves saved SE1 selection for retry',
+      () async {
+        final adapter = _FakeDualSlotEstkAdapter(
+          slots: {
+            'omapi:SIM1': _FakeSlotCard.estkMax(exposeAtr: false),
+          },
+        );
+        final controller = LpaRemoteProfileControl(adapter: adapter);
+        await AppSettings().setLastSelectedReader('omapi:SIM1');
+
+        // Select SE1 on an empty-ATR ROM so __NO_ATR__ persists SE1.
+        await controller.selectReader('estk:SE1');
+        expect(
+          AppSettings().getPreferredEstkAid('omapi:SIM1', '__NO_ATR__'),
+          equals(_estkAidSe1),
+        );
+
+        // Simulate a transient OMAPI error during SIM reset when listing readers.
+        adapter.failNextOpenChannelError = AppException(
+          AppErrorCode.ERROR_OMAPI_CHANNEL_OPEN_FAILED,
+          originalError: PlatformException(
+            code: 'NOT_CONNECTED',
+            message: 'No session for reader SIM1',
+          ),
+        );
+
+        final readersDuringReset = await controller.listReaders();
+        expect(
+          AppSettings().getPreferredEstkAid('omapi:SIM1', '__NO_ATR__'),
+          equals(_estkAidSe1),
+        );
+        expect(
+          readersDuringReset.any((r) => r.id == 'estk:SE1' && r.selected),
+          isTrue,
+        );
+
+        // Once the card settles, subsequent profile read stays on SE1.
+        final profiles = await controller.listProfiles();
+        expect(profiles.single.alias, equals('SE1 Secondary HK'));
+      },
+    );
+
+    test(
+      'transient SE1 probe failure on masked-ATR ROM does not cache false, while definitive unsupported does',
+      () async {
+        final adapter = _FakeDualSlotEstkAdapter(
+          slots: {
+            'omapi:SIM1': _FakeSlotCard.estkMax(atrOverride: _nonEstkAtr),
+          },
+        );
+        final controller = LpaRemoteProfileControl(adapter: adapter);
+        await AppSettings().setLastSelectedReader('omapi:SIM1');
+
+        // First probe fails transiently during SIM reset.
+        adapter.failNextOpenChannelError = AppException(
+          AppErrorCode.ERROR_OMAPI_READER_NOT_AVAILABLE,
+          message: 'SIM resetting',
+        );
+        final firstReaders = await controller.listReaders();
+        expect(
+          firstReaders.any((r) => r.id.startsWith('estk:')),
+          isFalse,
+        );
+
+        // Next call must re-probe (not use a cached false) and detect ESTK MAX.
+        final secondReaders = await controller.listReaders();
+        expect(
+          secondReaders.any((r) => r.id == 'estk:SE1'),
+          isTrue,
+        );
+
+        // Definitive AID-not-found on a regular card still caches false for that ATR.
+        final regularAdapter = _FakeDualSlotEstkAdapter(
+          slots: {
+            'omapi:SIM1': _FakeSlotCard.standardSim1(),
+          },
+        );
+        final regularController = LpaRemoteProfileControl(
+          adapter: regularAdapter,
+        );
+        await AppSettings().setLastSelectedReader('omapi:SIM1');
+
+        final regFirst = await regularController.listReaders();
+        expect(regFirst.any((r) => r.id.startsWith('estk:')), isFalse);
+        expect(regularAdapter.openChannelCount, equals(1));
+
+        final regSecond = await regularController.listReaders();
+        expect(regSecond.any((r) => r.id.startsWith('estk:')), isFalse);
+        expect(regularAdapter.openChannelCount, equals(1));
+      },
+    );
+
+    test(
+      '_readProfiles validates selected SE1 chip on ISD-R fallback: retries SE1 on recovery and throws retryable error while unavailable',
+      () async {
+        final adapter = _FakeDualSlotEstkAdapter(
+          slots: {
+            'omapi:SIM1': _FakeSlotCard.estkMax(exposeAtr: false),
+          },
+        );
+        final controller = LpaRemoteProfileControl(adapter: adapter);
+        await AppSettings().setLastSelectedReader('omapi:SIM1');
+
+        await controller.selectReader('estk:SE1');
+        expect(
+          AppSettings().getPreferredEstkAid('omapi:SIM1', '__NO_ATR__'),
+          equals(_estkAidSe1),
+        );
+
+        // Case 1: openSession() transiently skips SE1 and falls back to
+        // standard ISD-R, and the follow-up SE1 probe also hits a transient
+        // error -> must NOT return SE0 profiles; must throw a retryable error
+        // while keeping SE1 selected.
+        adapter.skipAidOnceOnMultiAidOpen = _estkAidSe1;
+        adapter.onBeforeOpenChannel = (aids) {
+          if (aids != null &&
+              aids.length == 1 &&
+              aids.single.toUpperCase() == _estkAidSe1) {
+            adapter.onBeforeOpenChannel = null;
+            return AppException(
+              AppErrorCode.ERROR_OMAPI_READER_NOT_AVAILABLE,
+              message: 'SE1 temporarily busy',
+            );
+          }
+          return null;
+        };
+        await expectLater(
+          controller.listProfiles(),
+          throwsA(
+            isA<AppException>().having(
+              (e) => e.code,
+              'code',
+              equals(AppErrorCode.ERROR_OMAPI_CHANNEL_OPEN_FAILED),
+            ),
+          ),
+        );
+        expect(
+          AppSettings().getPreferredEstkAid('omapi:SIM1', '__NO_ATR__'),
+          equals(_estkAidSe1),
+        );
+
+        // Once settled, next read must return SE1's profiles.
+        expect(
+          (await controller.listProfiles()).single.alias,
+          equals('SE1 Secondary HK'),
+        );
+
+        // Case 2: openSession() falls back once, and dedicated SE1 probe
+        // confirms SE1 recovered -> must immediately re-read SE1 and return
+        // SE1 profiles (never SE0's).
+        adapter.skipAidOnceOnMultiAidOpen = _estkAidSe1;
+        final recoveredProfiles = await controller.listProfiles();
+        expect(recoveredProfiles.single.alias, equals('SE1 Secondary HK'));
+        expect(
+          AppSettings().getPreferredEstkAid('omapi:SIM1', '__NO_ATR__'),
+          equals(_estkAidSe1),
+        );
+      },
+    );
+
+    test(
+      'runKeepAliveNow preserves pending chip restore target across retry rounds and stamps rule only after restore succeeds',
+      () async {
+        final adapter = _FakeDualSlotEstkAdapter(
+          slots: {
+            'omapi:SIM1': _FakeSlotCard.estkMax(),
+          },
+        );
+        final controller = LpaRemoteProfileControl(adapter: adapter);
+        final service = RemoteGatewayService(
+          smsRelay: const _NoopSmsRelay(),
+          profiles: controller,
+        );
+        await service.start();
+        addTearDown(service.stop);
+
+        // Configure keep-alive rule on SE1 (where SE1 Secondary HK is already active),
+        // then return to SE0.
+        await service.selectReader('estk:SE1');
+        await service.setKeepAliveRule('SE1 Secondary HK', intervalDays: 30);
+        await service.selectReader('estk:SE0');
+
+        // Round 1: once SE1 is opened, every attempt to reopen SE0 fails ->
+        // throws keepalive_restore_failed, leaves lastRunEpochMillis at 0,
+        // and persists SE0 as the pending restore target.
+        var se1Visited = false;
+        adapter.onBeforeOpenChannel = (aids) {
+          final primaryAid = (aids == null || aids.isEmpty)
+              ? ''
+              : aids.first.toUpperCase();
+          if (primaryAid == _estkAidSe1) {
+            se1Visited = true;
+            return null;
+          }
+          if (se1Visited && primaryAid == _estkAidSe0) {
+            return AppException(
+              AppErrorCode.ERROR_OMAPI_READER_NOT_AVAILABLE,
+              message: 'SE0 restore failed',
+            );
+          }
+          return null;
+        };
+
+        await expectLater(
+          service.runKeepAliveNow('SE1 Secondary HK'),
+          throwsA(
+            isA<RemoteGatewayException>().having(
+              (e) => e.code,
+              'code',
+              equals('keepalive_restore_failed'),
+            ),
+          ),
+        );
+        expect(
+          (await service.listKeepAliveRules()).single['lastRunEpochMillis'],
+          equals(0),
+        );
+
+        // Round 2: starts while still parked on SE1 and SE0 is still failing ->
+        // must NOT lose original SE0 target or falsely succeed on already_active.
+        await expectLater(
+          service.runKeepAliveNow('SE1 Secondary HK'),
+          throwsA(
+            isA<RemoteGatewayException>().having(
+              (e) => e.code,
+              'code',
+              equals('keepalive_restore_failed'),
+            ),
+          ),
+        );
+        expect(
+          (await service.listKeepAliveRules()).single['lastRunEpochMillis'],
+          equals(0),
+        );
+
+        // Round 3: still starting on SE1, SE0 fails once then succeeds on retry ->
+        // must restore SE0, clear pending restore, stamp lastRunEpochMillis, and
+        // report already_active.
+        var remainingRestoreFailures = 1;
+        adapter.onBeforeOpenChannel = (aids) {
+          final primaryAid = (aids == null || aids.isEmpty)
+              ? ''
+              : aids.first.toUpperCase();
+          if (primaryAid == _estkAidSe0 && remainingRestoreFailures > 0) {
+            remainingRestoreFailures--;
+            return AppException(
+              AppErrorCode.ERROR_OMAPI_READER_NOT_AVAILABLE,
+              message: 'transient SE0 busy',
+            );
+          }
+          return null;
+        };
+
+        final recovered = await service.runKeepAliveNow('SE1 Secondary HK');
+        expect(recovered['state'], equals('already_active'));
+        expect(remainingRestoreFailures, equals(0));
+        expect(
+          (await controller.listProfiles()).single.alias,
+          equals('SE0 Primary UK'),
+        );
+        final rulesAfterRecovery = await service.listKeepAliveRules();
+        expect(
+          rulesAfterRecovery.single['lastRunEpochMillis'] as int,
+          greaterThan(0),
+        );
+      },
+    );
+
+    test(
+      'runKeepAliveNow preserves pending physical reader restore across retry rounds until SIM1 recovers',
+      () async {
+        final adapter = _FakeDualSlotEstkAdapter(
+          slots: {
+            'omapi:SIM1': _FakeSlotCard.standardSim1(),
+            'omapi:SIM2': _FakeSlotCard.estkMax(),
+          },
+        );
+        final control = _FailOnSelectReaderControl(adapter: adapter);
+        final service = RemoteGatewayService(
+          smsRelay: const _NoopSmsRelay(),
+          profiles: control,
+        );
+        await service.start();
+        addTearDown(service.stop);
+
+        // Create keep-alive rule on SIM2 / SE1 (already active), then switch to SIM1.
+        await service.selectReader('omapi:SIM2');
+        await service.selectReader('estk:SE1');
+        await service.setKeepAliveRule('SE1 Secondary HK', intervalDays: 30);
+        await service.selectReader('omapi:SIM1');
+
+        // Round 1: fails restoring SIM1 -> stays parked on SIM2 with rule unstamped.
+        control.failSelector = 'omapi:SIM1';
+        await expectLater(
+          service.runKeepAliveNow('SE1 Secondary HK'),
+          throwsA(
+            isA<RemoteGatewayException>().having(
+              (e) => e.code,
+              'code',
+              equals('keepalive_restore_failed'),
+            ),
+          ),
+        );
+        expect(control.selectedReaderId, equals('omapi:SIM2'));
+        expect(
+          (await service.listKeepAliveRules()).single['lastRunEpochMillis'],
+          equals(0),
+        );
+
+        // Round 2: starts from SIM2 while SIM1 still fails -> must keep failing
+        // instead of skipping restore on already_active.
+        await expectLater(
+          service.runKeepAliveNow('SE1 Secondary HK'),
+          throwsA(
+            isA<RemoteGatewayException>().having(
+              (e) => e.code,
+              'code',
+              equals('keepalive_restore_failed'),
+            ),
+          ),
+        );
+        expect(control.selectedReaderId, equals('omapi:SIM2'));
+        expect(
+          (await service.listKeepAliveRules()).single['lastRunEpochMillis'],
+          equals(0),
+        );
+
+        // Round 3: SIM1 recovers while still parked on SIM2 -> restores SIM1
+        // and only then stamps lastRunEpochMillis and reports already_active.
+        control.failSelector = null;
+        final recovered = await service.runKeepAliveNow('SE1 Secondary HK');
+        expect(recovered['state'], equals('already_active'));
+        expect(control.selectedReaderId, equals('omapi:SIM1'));
+        expect(
+          (await service.listKeepAliveRules()).single['lastRunEpochMillis']
+              as int,
+          greaterThan(0),
+        );
+      },
+    );
+
+    test(
+      'downloadProfile verifies selected SE1 channel before SM-DP+ auth and refuses to fall back to SE0',
+      () async {
+        final adapter = _FakeDualSlotEstkAdapter(
+          slots: {
+            'omapi:SIM1': _FakeSlotCard.estkMax(exposeAtr: false),
+          },
+        );
+        final controller = LpaRemoteProfileControl(adapter: adapter);
+        await AppSettings().setLastSelectedReader('omapi:SIM1');
+        await controller.selectReader('estk:SE1');
+        adapter.transmitCount = 0;
+
+        // 1. Transient SE1 unavailability: openSession() falls back to standard
+        // ISD-R (SE0) and dedicated SE1 probe hits a transient error -> must
+        // throw retryable ERROR_OMAPI_CHANNEL_OPEN_FAILED with zero APDUs sent
+        // to SE0, while preserving SE1 preference.
+        adapter.skipAidOnceOnMultiAidOpen = _estkAidSe1;
+        adapter.onBeforeOpenChannel = (aids) {
+          if (aids != null &&
+              aids.length == 1 &&
+              aids.single.toUpperCase() == _estkAidSe1) {
+            adapter.onBeforeOpenChannel = null;
+            return AppException(
+              AppErrorCode.ERROR_OMAPI_READER_NOT_AVAILABLE,
+              message: 'SE1 temporarily busy',
+            );
+          }
+          return null;
+        };
+        await expectLater(
+          controller.downloadProfile(
+            'LPA:1\$smdp.example.invalid\$MATCHING-ID-123',
+          ),
+          throwsA(
+            isA<AppException>().having(
+              (e) => e.code,
+              'code',
+              equals(AppErrorCode.ERROR_OMAPI_CHANNEL_OPEN_FAILED),
+            ),
+          ),
+        );
+        expect(adapter.transmitCount, equals(0));
+        expect(
+          AppSettings().getPreferredEstkAid('omapi:SIM1', '__NO_ATR__'),
+          equals(_estkAidSe1),
+        );
+
+        // 2. Definitive SE1 absence (card swapped to regular eUICC): must refuse
+        // to consume the activation code on the swapped card and clear stale SE1.
+        await adapter.disconnect();
+        adapter.slots['omapi:SIM1'] = _FakeSlotCard.standardSim1WithTwoProfiles(
+          exposeAtr: false,
+        );
+        await expectLater(
+          controller.downloadProfile(
+            'LPA:1\$smdp.example.invalid\$MATCHING-ID-123',
+          ),
+          throwsA(
+            isA<AppException>().having(
+              (e) => e.code,
+              'code',
+              equals(AppErrorCode.ERROR_ESTK_MAX_NOT_FOUND),
+            ),
+          ),
+        );
+        expect(adapter.transmitCount, equals(0));
+        expect(
+          AppSettings().getPreferredEstkAid('omapi:SIM1', '__NO_ATR__'),
+          isNull,
+        );
+      },
+    );
+
+    test(
+      'manual /back (revertProfile) with no active session clears pending keep-alive restore target',
+      () async {
+        final adapter = _FakeDualSlotEstkAdapter(
+          slots: {
+            'omapi:SIM1': _FakeSlotCard.standardSim1(),
+            'omapi:SIM2': _FakeSlotCard.estkMax(),
+          },
+        );
+        final control = _FailOnSelectReaderControl(adapter: adapter);
+        final service = RemoteGatewayService(
+          smsRelay: const _NoopSmsRelay(),
+          profiles: control,
+        );
+        await service.start();
+        addTearDown(service.stop);
+
+        // Set default card to SIM2 / SE0 and keep-alive rule to SIM2 / SE1.
+        await service.selectReader('omapi:SIM2');
+        await service.selectReader('estk:SE0');
+        await service.setDefaultProfile();
+        await service.selectReader('estk:SE1');
+        await service.setKeepAliveRule('SE1 Secondary HK', intervalDays: 30);
+
+        // Move to SIM1 (different slot from the default card) and fail restore
+        // back to SIM1 so a pending keep-alive restore for SIM1 is recorded
+        // with no active session.
+        await service.selectReader('omapi:SIM1');
+        control.failSelector = 'omapi:SIM1';
+        await expectLater(
+          service.runKeepAliveNow('SE1 Secondary HK'),
+          throwsA(
+            isA<RemoteGatewayException>().having(
+              (e) => e.code,
+              'code',
+              equals('keepalive_restore_failed'),
+            ),
+          ),
+        );
+        final prefs = await SharedPreferences.getInstance();
+        expect(
+          prefs.getString('remote_gateway.keepalive_restore.v1'),
+          isNotNull,
+        );
+
+        // User manually runs /back (no active session) to return to default
+        // SIM2 / SE0 -> must clear the stale pending restore targeting SIM1.
+        control.failSelector = null;
+        final revertRes = await service.revertProfile();
+        expect(revertRes['state'], equals('reverted'));
+        expect(revertRes['profile'], equals('SE0 Primary UK'));
+        expect(control.selectedReaderId, equals('omapi:SIM2'));
+        expect(
+          prefs.getString('remote_gateway.keepalive_restore.v1'),
+          isNull,
+        );
+
+        // A later keep-alive run starts from SIM2 / SE0 and restores back to
+        // SIM2 / SE0 rather than yanking the phone back to SIM1.
+        final nextRun = await service.runKeepAliveNow('SE1 Secondary HK');
+        expect(nextRun['state'], equals('already_active'));
+        expect(control.selectedReaderId, equals('omapi:SIM2'));
+        expect(
+          (await control.listProfiles()).single.alias,
+          equals('SE0 Primary UK'),
+        );
+      },
+    );
+
+    test(
+      'explicit phone-side card selection cancels pending keep-alive restore before next maintenance tick',
+      () async {
+        final adapter = _FakeDualSlotEstkAdapter(
+          slots: {
+            'omapi:SIM1': _FakeSlotCard.standardSim1(),
+            'omapi:SIM2': _FakeSlotCard.estkMax(),
+          },
+        );
+        final control = _FailOnSelectReaderControl(adapter: adapter);
+        final service = RemoteGatewayService(
+          smsRelay: const _NoopSmsRelay(),
+          profiles: control,
+        );
+        await service.start();
+        addTearDown(service.stop);
+
+        // Configure keep-alive rule on SIM2 / SE1, move to SIM1, and force
+        // restore to SIM1 to fail so SIM1 is persisted as pending restore.
+        await service.selectReader('omapi:SIM2');
+        await service.selectReader('estk:SE1');
+        await service.setKeepAliveRule('SE1 Secondary HK', intervalDays: 30);
+        await service.selectReader('omapi:SIM1');
+
+        control.failSelector = 'omapi:SIM1';
+        await expectLater(
+          service.runKeepAliveNow('SE1 Secondary HK'),
+          throwsA(
+            isA<RemoteGatewayException>().having(
+              (e) => e.code,
+              'code',
+              equals('keepalive_restore_failed'),
+            ),
+          ),
+        );
+        final prefs = await SharedPreferences.getInstance();
+        expect(
+          prefs.getString('remote_gateway.keepalive_restore.v1'),
+          isNotNull,
+        );
+
+        // User explicitly chooses SIM2 on the phone UI (updating AppSettings
+        // directly and notifying RemoteGatewayService.instance).
+        control.failSelector = null;
+        await AppSettings().setLastSelectedReader('omapi:SIM2');
+        await RemoteGatewayService.instance
+            .cancelPendingKeepAliveRestoreForUserSelection();
+        expect(
+          prefs.getString('remote_gateway.keepalive_restore.v1'),
+          isNull,
+        );
+
+        // Next scheduled maintenance pass must respect the phone-side choice
+        // and stay on SIM2 instead of restoring old SIM1.
+        await service.runScheduledKeepAliveForTesting();
+        expect(control.selectedReaderId, equals('omapi:SIM2'));
+      },
+    );
+
+    test(
+      '_sendTelegramReplyWithRetry dispatches webhook only once even when Telegram retries',
+      () async {
+        final adapter = _FakeDualSlotEstkAdapter(
+          slots: {
+            'omapi:SIM1': _FakeSlotCard.standardSim1(),
+          },
+        );
+        final controller = LpaRemoteProfileControl(adapter: adapter);
+        final service = RemoteGatewayService(
+          smsRelay: const _NoopSmsRelay(),
+          profiles: controller,
+        );
+        await service.start();
+        addTearDown(service.stop);
+
+        // Case 1: Telegram fails twice, succeeds on 3rd attempt -> Webhook fires once.
+        var webhookCalls = 0;
+        var telegramCalls = 0;
+        await service.sendTelegramReplyWithRetryForTesting(
+          'keep-alive notice',
+          retryDelays: const [
+            Duration(milliseconds: 1),
+            Duration(milliseconds: 1),
+          ],
+          dispatchWebhook: () => webhookCalls++,
+          sendTelegram: () async {
+            telegramCalls++;
+            if (telegramCalls < 3) {
+              throw const RemoteGatewayException('telegram_send_failed');
+            }
+          },
+        );
+        expect(webhookCalls, equals(1));
+        expect(telegramCalls, equals(3));
+
+        // Case 2: Telegram fails all 3 attempts -> Webhook still fires only once.
+        webhookCalls = 0;
+        telegramCalls = 0;
+        await service.sendTelegramReplyWithRetryForTesting(
+          'failed telegram notice',
+          retryDelays: const [
+            Duration(milliseconds: 1),
+            Duration(milliseconds: 1),
+          ],
+          dispatchWebhook: () => webhookCalls++,
+          sendTelegram: () async {
+            telegramCalls++;
+            throw const RemoteGatewayException('telegram_send_failed');
+          },
+        );
+        expect(webhookCalls, equals(1));
+        expect(telegramCalls, equals(3));
+      },
+    );
   });
 }
 
@@ -1388,9 +2496,23 @@ class _FakeSlotCard {
     );
   }
 
-  factory _FakeSlotCard.standardSim1WithTwoProfiles() {
+  factory _FakeSlotCard.emptySim1({bool exposeAtr = true}) {
     return _FakeSlotCard(
-      atr: _nonEstkAtr,
+      atr: exposeAtr ? _nonEstkAtr : null,
+      chipsByAid: {
+        _standardIsdrAid: _FakeChipData(
+          eidHex: _eidSim1,
+          iccidBcdHex: '98100000000000000099',
+          nickname: 'Empty SIM1',
+          profiles: <_FakeProfileEntry>[],
+        ),
+      },
+    );
+  }
+
+  factory _FakeSlotCard.standardSim1WithTwoProfiles({bool exposeAtr = true}) {
+    return _FakeSlotCard(
+      atr: exposeAtr ? _nonEstkAtr : null,
       chipsByAid: {
         _standardIsdrAid: _FakeChipData(
           eidHex: _eidSim1,
@@ -1424,6 +2546,11 @@ class _FakeDualSlotEstkAdapter extends BaseAdapter {
   final Map<String, _FakeSlotCard> slots;
   String? _lastAtr;
   String? failNextProfileListForAid;
+  Object? failNextOpenChannelError;
+  String? skipAidOnceOnMultiAidOpen;
+  Object? Function(List<String>? aids)? onBeforeOpenChannel;
+  int openChannelCount = 0;
+  int transmitCount = 0;
 
   bool consumeFailProfileList(String aid) {
     final target = failNextProfileListForAid;
@@ -1472,12 +2599,28 @@ class _FakeDualSlotEstkAdapter extends BaseAdapter {
 
   @override
   Future<Channel> openChannel({List<String>? aids}) async {
+    openChannelCount++;
+    final pendingError = failNextOpenChannelError;
+    if (pendingError != null) {
+      failNextOpenChannelError = null;
+      throw pendingError;
+    }
+    final hookError = onBeforeOpenChannel?.call(aids);
+    if (hookError != null) {
+      throw hookError;
+    }
     final reader = connectedReader;
     if (reader == null) throw StateError('not_connected');
     final card = slots[reader.id]!;
     final candidates = aids ?? const [_standardIsdrAid];
+    String? skipAid;
+    if (candidates.length > 1 && skipAidOnceOnMultiAidOpen != null) {
+      skipAid = skipAidOnceOnMultiAidOpen!.toUpperCase();
+      skipAidOnceOnMultiAidOpen = null;
+    }
     for (final candidate in candidates) {
       final upper = candidate.toUpperCase();
+      if (skipAid != null && upper == skipAid) continue;
       final chip = card.chipsByAid[upper];
       if (chip != null) {
         return _FakeEstkChannel(this, upper, chip);
@@ -1517,6 +2660,7 @@ class _FakeEstkChannel implements Channel {
     Uint8List? data,
     int? le,
   ]) async {
+    (adapter as _FakeDualSlotEstkAdapter).transmitCount++;
     // SGP.22 STORE DATA (80 E2 91 00 <ASN.1 command>)
     if (ins == 0xE2 && data != null && data.length >= 2) {
       // BF2D: ProfileInfoListRequest
@@ -1630,4 +2774,19 @@ class _FakeEstkChannel implements Channel {
 
   static Uint8List _withSw9000(Uint8List payload) =>
       Uint8List.fromList([...payload, 0x90, 0x00]);
+}
+
+class _FailOnSelectReaderControl extends LpaRemoteProfileControl {
+  _FailOnSelectReaderControl({required super.adapter});
+
+  String? failSelector;
+
+  @override
+  Future<RemoteReaderEntry> selectReader(String selector) async {
+    if (failSelector != null &&
+        selector.trim().toLowerCase() == failSelector!.toLowerCase()) {
+      throw StateError('reader_restore_unavailable');
+    }
+    return super.selectReader(selector);
+  }
 }

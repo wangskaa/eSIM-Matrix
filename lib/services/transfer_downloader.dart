@@ -47,6 +47,7 @@ class TransferDownloader {
     required String activationCode,
     String? confirmationCode,
     bool enableAfterInstall = true,
+    Future<Channel> Function()? openSession,
     void Function(String message)? onStatus,
     void Function(double progress)? onProgress,
   }) async {
@@ -63,7 +64,9 @@ class TransferDownloader {
     return await adapter.runExclusive(() async {
       await adapter.connect(reader);
       onStatus?.call('Connecting to eUICC');
-      final channel = await manager.openSession();
+      final channel = openSession != null
+          ? await openSession()
+          : await manager.openSession();
       try {
       // --- Mutual authentication (ES9+ / ES10b) ---
       onStatus?.call('Getting challenge');

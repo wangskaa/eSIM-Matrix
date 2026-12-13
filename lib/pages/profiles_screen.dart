@@ -1062,25 +1062,37 @@ class _ProfilesScreenState extends State<ProfilesScreen>
     RemoteCardStateChange event,
   ) {
     final remoteAid = event.estkAid;
-    if (remoteAid != null && remoteAid.isNotEmpty) {
-      _pendingRemoteEstkAid = remoteAid;
-      _manager.setWorkingAid(matched.id, remoteAid);
+    final preferredWorkingAid = (remoteAid != null && remoteAid.isNotEmpty)
+        ? remoteAid
+        : null;
+    if (preferredWorkingAid != null) {
+      _pendingRemoteEstkAid = preferredWorkingAid;
+      _manager.setWorkingAid(matched.id, preferredWorkingAid);
       matched.isEstkMax = true;
     } else {
       _pendingRemoteEstkAid = null;
+      if (remoteAid != null) {
+        _manager.clearWorkingAid(matched.id);
+      }
     }
-    if (_tabController != null && matchedIdx < _tabController!.length) {
-      _tabController!.animateTo(matchedIdx);
-    }
-    unawaited(_selectReader(matched));
+    unawaited(
+      _selectReader(
+        matched,
+        forceRefresh: true,
+        preferredWorkingAid: preferredWorkingAid,
+        userInitiated: false,
+      ),
+    );
   }
 
   void _applyRemoteSelectedReaderSync(
     Reader reader,
     RemoteCardStateChange event,
   ) {
+    String? preferredWorkingAid;
     final remoteAid = event.estkAid;
     if (remoteAid != null && remoteAid.isNotEmpty) {
+      preferredWorkingAid = remoteAid;
       _pendingRemoteEstkAid = remoteAid;
       _manager.setWorkingAid(reader.id, remoteAid);
       if (!reader.isEstkMax) {
@@ -1088,6 +1100,9 @@ class _ProfilesScreenState extends State<ProfilesScreen>
           reader.isEstkMax = true;
         });
       }
+    } else if (remoteAid != null) {
+      _pendingRemoteEstkAid = null;
+      _manager.clearWorkingAid(reader.id);
     } else if (_adapter.connectedReader?.id == reader.id) {
       final atr = _adapter.lastAtr ?? '';
       final atrKey = atr.isNotEmpty ? atr : '__NO_ATR__';
@@ -1095,11 +1110,12 @@ class _ProfilesScreenState extends State<ProfilesScreen>
           .getPreferredEstkAid(reader.id, atrKey)
           ?.toUpperCase();
       if (persisted != null && persisted.isNotEmpty) {
+        preferredWorkingAid = persisted;
         _pendingRemoteEstkAid = persisted;
         _manager.setWorkingAid(reader.id, persisted);
       }
     }
-    unawaited(_listProfiles());
+    unawaited(_listProfiles(preferredWorkingAid: preferredWorkingAid));
   }
 
   @override
@@ -1525,7 +1541,7 @@ class _ProfilesScreenState extends State<ProfilesScreen>
     try {
       _manager.setWorkingAid(reader.id, targetAid);
       await Future.delayed(const Duration(milliseconds: 300));
-      await _listProfiles();
+      await _listProfiles(preferredWorkingAid: targetAid);
 
       final activeAid = _adapter.connectedReader?.aid?.toUpperCase();
       final atr = _adapter.lastAtr;
@@ -1536,7 +1552,10 @@ class _ProfilesScreenState extends State<ProfilesScreen>
         } else {
           _manager.clearWorkingAid(reader.id);
         }
-        await _listProfiles(disableRetry: true);
+        await _listProfiles(
+          disableRetry: true,
+          preferredWorkingAid: previousWorkingAid,
+        );
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
@@ -1551,6 +1570,8 @@ class _ProfilesScreenState extends State<ProfilesScreen>
 
       final atrKey = (atr != null && atr.isNotEmpty) ? atr : '__NO_ATR__';
       await AppSettings().setPreferredEstkAid(reader.id, atrKey, targetAid);
+      await RemoteGatewayService.instance
+          .cancelPendingKeepAliveRestoreForUserSelection();
       _log.info("Persisted eSTKme slot for ${reader.id}: $targetAid");
 
       if (mounted) {
@@ -1594,13 +1615,24 @@ class _ProfilesScreenState extends State<ProfilesScreen>
       if (index < 0 || index >= _readers.length) return;
       final newReader = _readers[index];
       if (newReader != _selectedReader) {
-        _selectReader(newReader);
+        _selectReader(newReader, userInitiated: true);
       }
     });
   }
 
-  Future<void> _selectReader(Reader reader) async {
+  Future<void> _selectReader(
+    Reader reader, {
+    bool forceRefresh = false,
+    String? preferredWorkingAid,
+    bool userInitiated = false,
+  }) async {
     if (_rejectVoWifiConflict()) return;
+    if (userInitiated) {
+      unawaited(
+        RemoteGatewayService.instance
+            .cancelPendingKeepAliveRestoreForUserSelection(),
+      );
+    }
     _restoredReaders.remove(reader.id);
     if (_selectedReader?.id == reader.id) {
       // Picking the reader that is already selected is how a user retries one
@@ -1608,14 +1640,15 @@ class _ProfilesScreenState extends State<ProfilesScreen>
       // rather than as a no-op.
       final state = _readerStates[reader.id];
       final needsConnect =
+          forceRefresh ||
           (state?.profiles?.isEmpty ?? true) ||
           state?.lastError != null ||
           state?.status == ReaderStatus.bleError;
       if (needsConnect && !_loading && !_isConnecting) {
         _log.info(
-          'Reader ${reader.id} reselected while not ready; connecting.',
+          'Reader ${reader.id} reselected while ${forceRefresh ? "refresh requested" : "not ready"}; connecting.',
         );
-        await _listProfiles();
+        await _listProfiles(preferredWorkingAid: preferredWorkingAid);
       }
       return;
     }
@@ -1623,12 +1656,24 @@ class _ProfilesScreenState extends State<ProfilesScreen>
     if (!_readers.contains(reader)) {
       await _loadReaders(skipLoading: true);
       if (mounted && _readers.contains(reader)) {
-        await _selectReader(reader);
+        await _selectReader(
+          reader,
+          forceRefresh: forceRefresh,
+          preferredWorkingAid: preferredWorkingAid,
+          userInitiated: userInitiated,
+        );
       }
       return;
     }
 
     final state = _readerStates.putIfAbsent(reader.id, () => ReaderState());
+    if (forceRefresh) {
+      state.error = null;
+      state.lastError = null;
+      state.isNoCard = false;
+      state.isUnsupported = false;
+      state.isAraMFailed = false;
+    }
 
     setState(() {
       _selectedReader = reader;
@@ -1664,11 +1709,14 @@ class _ProfilesScreenState extends State<ProfilesScreen>
       }
     }
 
-    if (AppSettings().autoLoadProfiles &&
-        (_profiles?.isEmpty ?? true) &&
-        _error == null &&
-        !_isNoCard) {
-      await _listProfiles();
+    if (shouldLoadProfilesOnReaderSelection(
+      forceRefresh: forceRefresh,
+      autoLoadProfiles: AppSettings().autoLoadProfiles,
+      hasCachedProfiles: _profiles?.isNotEmpty ?? false,
+      hasError: _error != null,
+      isNoCard: _isNoCard,
+    )) {
+      await _listProfiles(preferredWorkingAid: preferredWorkingAid);
     } else {
       // Connect on an explicit selection, Bluetooth included. Skipping BLE here
       // left a deliberately chosen card sitting at "Bluetooth Not Connected"
@@ -1868,6 +1916,7 @@ class _ProfilesScreenState extends State<ProfilesScreen>
   Future<void> _listProfiles({
     int retryCount = 0,
     bool disableRetry = false,
+    String? preferredWorkingAid,
   }) async {
     if (_rejectVoWifiConflict()) return;
     final reader = _selectedReader;
@@ -1914,7 +1963,10 @@ class _ProfilesScreenState extends State<ProfilesScreen>
           // Ensure reader is still the selected one or at least the one we started with
           await _adapter.connect(reader);
           connectedAtr = _adapter.lastAtr;
-          if (_pendingRemoteEstkAid != null &&
+          if (preferredWorkingAid != null && preferredWorkingAid.isNotEmpty) {
+            _manager.setWorkingAid(reader.id, preferredWorkingAid);
+            _pendingRemoteEstkAid = null;
+          } else if (_pendingRemoteEstkAid != null &&
               _pendingRemoteEstkAid!.isNotEmpty) {
             _manager.setWorkingAid(reader.id, _pendingRemoteEstkAid!);
             _pendingRemoteEstkAid = null;
@@ -2056,14 +2108,19 @@ class _ProfilesScreenState extends State<ProfilesScreen>
         );
         await Future.delayed(retryDelay);
         if (mounted) {
-          await _listProfiles(retryCount: retryCount + 1);
+          await _listProfiles(
+            retryCount: retryCount + 1,
+            preferredWorkingAid: preferredWorkingAid,
+          );
         }
         return;
       }
 
       if (await _handleInvalidPassword(e)) {
         await Future.delayed(const Duration(milliseconds: 300));
-        if (mounted) await _listProfiles();
+        if (mounted) {
+          await _listProfiles(preferredWorkingAid: preferredWorkingAid);
+        }
         return;
       }
 
@@ -2348,7 +2405,7 @@ class _ProfilesScreenState extends State<ProfilesScreen>
                   final reader = _readers.firstWhere(
                     (r) => r.id == newReaderId,
                   );
-                  _selectReader(reader);
+                  _selectReader(reader, userInitiated: true);
                 } catch (_) {}
               }
             } else {
@@ -2359,7 +2416,7 @@ class _ProfilesScreenState extends State<ProfilesScreen>
                   final reader = _readers.firstWhere(
                     (r) => r.id == newReaderId,
                   );
-                  _selectReader(reader);
+                  _selectReader(reader, userInitiated: true);
                 } catch (_) {}
               }
             }
@@ -2922,6 +2979,12 @@ class _ProfilesScreenState extends State<ProfilesScreen>
                             useChannel: channel,
                           );
                     commandCompleted = true;
+                    if (enable) {
+                      unawaited(
+                        RemoteGatewayService.instance
+                            .cancelPendingKeepAliveRestoreForUserSelection(),
+                      );
+                    }
                     if (isRefresh) {
                       refreshRequested = true;
                       _log.info(
@@ -4038,7 +4101,7 @@ class _ProfilesScreenState extends State<ProfilesScreen>
 
     // Ensure it's selected
     if (_selectedReader?.id != reader.id) {
-      await _selectReader(reader);
+      await _selectReader(reader, userInitiated: true);
     }
 
     if (mounted) {
@@ -5830,7 +5893,8 @@ class _ProfilesScreenState extends State<ProfilesScreen>
                         AppSettings().hasNoRedactionsConfigured,
                     downloadButtonKey1: _downloadButtonKey,
                     downloadButtonKey2: _downloadButtonKey2,
-                    onReaderChanged: _selectReader,
+                    onReaderChanged: (reader) =>
+                        _selectReader(reader, userInitiated: true),
                     onReaderRemove: (r) {
                       if (_rejectVoWifiConflict()) return;
                       _adapter.removeReader(r.id);
@@ -5925,7 +5989,10 @@ class _ProfilesScreenState extends State<ProfilesScreen>
                                       .firstOrNull;
                                   if (reader != null) {
                                     _log.info("Found reader $id, selecting...");
-                                    await _selectReader(reader);
+                                    await _selectReader(
+                                      reader,
+                                      userInitiated: true,
+                                    );
                                     return;
                                   }
                                   _log.info(

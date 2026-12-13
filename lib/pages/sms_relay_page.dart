@@ -53,6 +53,7 @@ class _SmsRelayPageState extends State<SmsRelayPage>
   String? _gatewayDefaultProfile;
   String? _gatewayApiToken;
   bool _loadingGatewayProfiles = false;
+  bool _pendingGatewayProfileRefresh = false;
   bool _downloadingProfile = false;
   bool _runningCardOp = false;
   String? _remoteOpStatus;
@@ -85,7 +86,17 @@ class _SmsRelayPageState extends State<SmsRelayPage>
 
   void _onRemoteCardChanged() {
     if (!mounted || _saving || _runningCardOp || _downloadingProfile) return;
-    unawaited(_load());
+    if (!_available || _loading) {
+      _pendingGatewayProfileRefresh = true;
+      return;
+    }
+    unawaited(_refreshRemoteCardState());
+  }
+
+  Future<void> _refreshRemoteCardState() async {
+    await _loadGatewayProfiles();
+    if (!mounted) return;
+    await _refreshStatusOnly();
   }
 
   void _hydrateLinkage() {
@@ -826,21 +837,39 @@ class _SmsRelayPageState extends State<SmsRelayPage>
   }
 
   Future<void> _loadGatewayProfiles() async {
-    if (_loadingGatewayProfiles) return;
+    if (_loadingGatewayProfiles) {
+      _pendingGatewayProfileRefresh = true;
+      return;
+    }
+    _pendingGatewayProfileRefresh = false;
     if (mounted) setState(() => _loadingGatewayProfiles = true);
     try {
       final st = await RemoteGatewayService.instance.status();
       final list = await RemoteGatewayService.instance.listProfiles();
-      final gwConfig = await _service.loadGatewayConfiguration();
+      RemoteGatewayConfiguration? gwConfig;
+      try {
+        gwConfig = await _service.loadGatewayConfiguration();
+      } catch (_) {}
       if (!mounted) return;
       setState(() {
         _gatewayProfiles = list;
         _gatewayDefaultProfile = st['defaultProfile'] as String?;
-        _gatewayApiToken = gwConfig.apiToken;
+        if (gwConfig != null) {
+          _gatewayApiToken = gwConfig.apiToken;
+        }
       });
     } catch (_) {
     } finally {
-      if (mounted) setState(() => _loadingGatewayProfiles = false);
+      if (mounted) {
+        setState(() => _loadingGatewayProfiles = false);
+        if (_pendingGatewayProfileRefresh &&
+            !_saving &&
+            !_runningCardOp &&
+            !_downloadingProfile) {
+          _pendingGatewayProfileRefresh = false;
+          unawaited(_loadGatewayProfiles());
+        }
+      }
     }
   }
 
