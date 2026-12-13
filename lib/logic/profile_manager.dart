@@ -2447,6 +2447,12 @@ class ProfileManager {
           );
           await Future.delayed(Duration(seconds: sleepSecs));
         } else {
+          if (!retryAidErrors) {
+            _log.info(
+              "$desc failed on caller-owned channel: $e. Letting caller handle recovery.",
+            );
+            rethrow;
+          }
           final bool isNotConnected =
               e is AppException &&
               e.code == AppErrorCode.ERROR_BLUETOOTH_NOT_CONNECTED;
