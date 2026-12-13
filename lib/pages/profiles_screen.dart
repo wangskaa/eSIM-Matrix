@@ -1553,7 +1553,6 @@ class _ProfilesScreenState extends State<ProfilesScreen>
 
   void _recreateTabController(List<Reader> readers) {
     _tabController?.dispose();
-    _searchController.dispose();
     _tabController = TabController(length: readers.length, vsync: this);
     if (_selectedReader != null) {
       final idx = readers.indexOf(_selectedReader!);
