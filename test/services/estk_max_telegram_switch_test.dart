@@ -1111,6 +1111,60 @@ void main() {
         expect(listAfterCooldown.first.alias, equals('SE0 Primary UK'));
       },
     );
+
+    test(
+      'runKeepAliveNow restores original reader and chip when listProfiles throws after switch',
+      () async {
+        final adapter = _FakeDualSlotEstkAdapter(
+          slots: {
+            'omapi:SIM1': _FakeSlotCard.standardSim1(),
+            'omapi:SIM2': _FakeSlotCard.estkMaxWithDisabledSe1(),
+          },
+        );
+        final controller = LpaRemoteProfileControl(adapter: adapter);
+        final service = RemoteGatewayService(
+          smsRelay: const _NoopSmsRelay(),
+          profiles: controller,
+        );
+        await service.start();
+        addTearDown(service.stop);
+
+        // Register keep-alive rule on SIM2 / SE1.
+        await service.selectReader('omapi:SIM2');
+        await service.selectReader('estk:SE1');
+        final setRes = await service.setKeepAliveRule(
+          'SE1 Secondary HK',
+          intervalDays: 90,
+        );
+        final se1Iccid = '${setRes['iccid']}';
+
+        // 1. Cross-chip failure: start on SIM2 / SE0; fail listProfiles on SE1.
+        await service.selectReader('estk:SE0');
+        adapter.failNextProfileListForAid = _estkAidSe1;
+
+        await expectLater(
+          service.runKeepAliveNow(se1Iccid),
+          throwsA(isA<StateError>()),
+        );
+        expect(controller.selectedReaderId, equals('omapi:SIM2'));
+        expect(service.cardStateChange.value.estkAid, equals(_estkAidSe0));
+        final se0Profiles = await controller.listProfiles();
+        expect(se0Profiles.single.alias, equals('SE0 Primary UK'));
+
+        // 2. Cross-reader + chip failure: start on SIM1; fail listProfiles on SIM2 / SE1.
+        await service.selectReader('omapi:SIM1');
+        adapter.failNextProfileListForAid = _estkAidSe1;
+
+        await expectLater(
+          service.runKeepAliveNow(se1Iccid),
+          throwsA(isA<StateError>()),
+        );
+        expect(controller.selectedReaderId, equals('omapi:SIM1'));
+        expect(service.cardStateChange.value.readerId, equals('omapi:SIM1'));
+        final sim1Profiles = await controller.listProfiles();
+        expect(sim1Profiles.single.alias, equals('SIM1 Regular Card'));
+      },
+    );
   });
 }
 
@@ -1369,6 +1423,16 @@ class _FakeDualSlotEstkAdapter extends BaseAdapter {
 
   final Map<String, _FakeSlotCard> slots;
   String? _lastAtr;
+  String? failNextProfileListForAid;
+
+  bool consumeFailProfileList(String aid) {
+    final target = failNextProfileListForAid;
+    if (target != null && target.toUpperCase() == aid.toUpperCase()) {
+      failNextProfileListForAid = null;
+      return true;
+    }
+    return false;
+  }
 
   @override
   Stream<EuiccPortState> get stateStream => const Stream.empty();
@@ -1457,6 +1521,11 @@ class _FakeEstkChannel implements Channel {
     if (ins == 0xE2 && data != null && data.length >= 2) {
       // BF2D: ProfileInfoListRequest
       if (data[0] == 0xBF && data[1] == 0x2D) {
+        if ((adapter as _FakeDualSlotEstkAdapter).consumeFailProfileList(
+          _aid,
+        )) {
+          throw StateError('reader_temporarily_unavailable');
+        }
         final payload = ProfileInfoListResponse(
           profileInfoListOk: [
             for (final p in _chip.profiles)

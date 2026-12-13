@@ -75,6 +75,7 @@ import '../widgets/profiles_screen/profile_list_section.dart';
 import '../widgets/profiles_screen/proxy_node_picker_dialog.dart';
 import '../widgets/profiles_screen/location_picker_dialog.dart';
 import '../widgets/profiles_screen/reader_helper.dart';
+import '../widgets/profiles_screen/remote_card_state_sync.dart';
 import '../widgets/profiles_screen/state_messages.dart' hide ColumnStateMessage;
 import '../widgets/profiles_screen/error_state.dart';
 import '../widgets/profiles_screen/profiles_header.dart';
@@ -595,8 +596,35 @@ class _ProfilesScreenState extends State<ProfilesScreen>
     AppSettings().addListener(_onSettingsChanged);
     BleManager().addListener(_onBleManagerChanged);
     NotificationService().isProcessing.addListener(_onProcessingChanged);
-    _lastHandledRemoteCardVersion =
-        RemoteGatewayService.instance.cardStateChange.value.version;
+    _remoteSyncCoordinator = RemoteCardStateSyncCoordinator(
+      readLatestEvent: () => RemoteGatewayService.instance.cardStateChange.value,
+      isMounted: () => mounted,
+      isAppInForeground: () => _isAppInForeground,
+      isBusy: () =>
+          _isSwitching ||
+          ProfilesScreen.isSwitchingGlobal ||
+          _loading ||
+          ForegroundCardSession.isOpen,
+      readReaders: () => _readers,
+      readSelectedReader: () => _selectedReader,
+      refreshReaders: () => _loadReaders(
+        skipLoading: true,
+        force: true,
+        autoLoad: false,
+        persistSelection: false,
+        rethrowError: true,
+      ),
+      onSwitchReader: _applyRemoteReaderSwitch,
+      onSyncSelectedReader: _applyRemoteSelectedReaderSync,
+      onDeferRetry: _scheduleRemoteSyncRetry,
+      onMissingTargetAfterRefresh: (targetReaderId, _) {
+        _log.warning(
+          'Remote target reader $targetReaderId not found after reader refresh; skipping sync',
+        );
+      },
+      initialHandledVersion:
+          RemoteGatewayService.instance.cardStateChange.value.version,
+    );
     RemoteGatewayService.instance.cardStateChange.addListener(
       _onRemoteCardStateChanged,
     );
@@ -988,28 +1016,33 @@ class _ProfilesScreenState extends State<ProfilesScreen>
     return _keyMap[key]!;
   }
 
-  int _lastHandledRemoteCardVersion = 0;
+  late final RemoteCardStateSyncCoordinator _remoteSyncCoordinator;
   bool _isAppInForeground = true;
-  bool _pendingRemoteSyncOnResume = false;
   String? _pendingRemoteEstkAid;
   Timer? _remoteSyncDebounce;
+
+  void _scheduleRemoteSyncRetry() {
+    _remoteSyncDebounce?.cancel();
+    _remoteSyncDebounce = Timer(const Duration(seconds: 2), () {
+      if (mounted && _isAppInForeground) {
+        _applyRemoteCardStateSync();
+      }
+    });
+  }
 
   void _onRemoteCardStateChanged() {
     if (!mounted) return;
     final event = RemoteGatewayService.instance.cardStateChange.value;
-    if (event.version <= _lastHandledRemoteCardVersion) return;
+    if (event.version <= _remoteSyncCoordinator.lastHandledVersion) return;
     final remoteAid = event.estkAid;
-    if (remoteAid != null) {
-      if (remoteAid.isEmpty) {
-        _pendingRemoteEstkAid = null;
-      } else if (event.readerId == null ||
-          event.readerId!.isEmpty ||
-          event.readerId == _selectedReader?.id) {
-        _pendingRemoteEstkAid = remoteAid;
-      }
+    if (remoteAid != null &&
+        (event.readerId == null ||
+            event.readerId!.isEmpty ||
+            event.readerId == _selectedReader?.id)) {
+      _pendingRemoteEstkAid = remoteAid.isEmpty ? null : remoteAid;
     }
     if (!_isAppInForeground) {
-      _pendingRemoteSyncOnResume = true;
+      _remoteSyncCoordinator.pendingSyncOnResume = true;
       return;
     }
     _remoteSyncDebounce?.cancel();
@@ -1020,51 +1053,32 @@ class _ProfilesScreenState extends State<ProfilesScreen>
   }
 
   void _applyRemoteCardStateSync() {
-    if (!mounted) return;
-    final event = RemoteGatewayService.instance.cardStateChange.value;
-    if (event.version <= _lastHandledRemoteCardVersion) return;
-    if (_isSwitching ||
-        ProfilesScreen.isSwitchingGlobal ||
-        _loading ||
-        ForegroundCardSession.isOpen) {
-      _pendingRemoteSyncOnResume = true;
-      _remoteSyncDebounce?.cancel();
-      _remoteSyncDebounce = Timer(const Duration(seconds: 2), () {
-        if (mounted && _isAppInForeground) {
-          _applyRemoteCardStateSync();
-        }
-      });
-      return;
+    _remoteSyncCoordinator.apply();
+  }
+
+  void _applyRemoteReaderSwitch(
+    Reader matched,
+    int matchedIdx,
+    RemoteCardStateChange event,
+  ) {
+    final remoteAid = event.estkAid;
+    if (remoteAid != null && remoteAid.isNotEmpty) {
+      _pendingRemoteEstkAid = remoteAid;
+      _manager.setWorkingAid(matched.id, remoteAid);
+      matched.isEstkMax = true;
+    } else {
+      _pendingRemoteEstkAid = null;
     }
-
-    _lastHandledRemoteCardVersion = event.version;
-    _pendingRemoteSyncOnResume = false;
-
-    final targetReaderId = event.readerId;
-    if (targetReaderId != null &&
-        targetReaderId.isNotEmpty &&
-        _selectedReader?.id != targetReaderId) {
-      final matchedIdx = _readers.indexWhere((r) => r.id == targetReaderId);
-      if (matchedIdx != -1) {
-        final matched = _readers[matchedIdx];
-        final remoteAid = event.estkAid;
-        if (remoteAid != null && remoteAid.isNotEmpty) {
-          _pendingRemoteEstkAid = remoteAid;
-          _manager.setWorkingAid(matched.id, remoteAid);
-          matched.isEstkMax = true;
-        } else {
-          _pendingRemoteEstkAid = null;
-        }
-        if (_tabController != null && matchedIdx < _tabController!.length) {
-          _tabController!.animateTo(matchedIdx);
-        }
-        unawaited(_selectReader(matched));
-        return;
-      }
+    if (_tabController != null && matchedIdx < _tabController!.length) {
+      _tabController!.animateTo(matchedIdx);
     }
+    unawaited(_selectReader(matched));
+  }
 
-    final reader = _selectedReader;
-    if (reader == null) return;
+  void _applyRemoteSelectedReaderSync(
+    Reader reader,
+    RemoteCardStateChange event,
+  ) {
     final remoteAid = event.estkAid;
     if (remoteAid != null && remoteAid.isNotEmpty) {
       _pendingRemoteEstkAid = remoteAid;
@@ -1105,11 +1119,18 @@ class _ProfilesScreenState extends State<ProfilesScreen>
       _isAppInForeground = true;
       unawaited(_adapter.setAppInBackground(false));
       _log.info("App resumed, refreshing readers and checking for deep links");
-      // Reload readers when app returns to foreground (e.g. after USB permission dialog)
-      _loadReaders(skipLoading: true);
-      if (_pendingRemoteSyncOnResume ||
-          RemoteGatewayService.instance.cardStateChange.value.version >
-              _lastHandledRemoteCardVersion) {
+      final hasPendingRemote =
+          _remoteSyncCoordinator.pendingSyncOnResume ||
+          _remoteSyncCoordinator.hasUnhandledEvent();
+      // Reload readers when app returns to foreground (e.g. after USB permission dialog).
+      // When a remote reader/chip change is pending, skip persisting or auto-loading
+      // the stale selected reader before the remote sync runs.
+      _loadReaders(
+        skipLoading: true,
+        autoLoad: !hasPendingRemote,
+        persistSelection: !hasPendingRemote,
+      );
+      if (hasPendingRemote) {
         _remoteSyncDebounce?.cancel();
         _remoteSyncDebounce = Timer(const Duration(milliseconds: 500), () {
           if (mounted && _isAppInForeground) {
@@ -1269,6 +1290,9 @@ class _ProfilesScreenState extends State<ProfilesScreen>
   Future<void> _loadReaders({
     bool skipLoading = false,
     bool force = false,
+    bool autoLoad = true,
+    bool persistSelection = true,
+    bool rethrowError = false,
   }) async {
     if (_voWifiOwnsReader) return;
     if (!skipLoading && mounted) {
@@ -1414,7 +1438,7 @@ class _ProfilesScreenState extends State<ProfilesScreen>
               _recreateTabController(readers);
             }
 
-            if (_selectedReader != null) {
+            if (persistSelection && _selectedReader != null) {
               AppSettings().setLastSelectedReader(_selectedReader!.id);
             }
 
@@ -1458,12 +1482,13 @@ class _ProfilesScreenState extends State<ProfilesScreen>
             _unsupportedFallbackDetails = null;
           }
         });
-        if (shouldAutoLoad) {
+        if (autoLoad && shouldAutoLoad) {
           await _listProfiles();
         }
       }
     } catch (e) {
       _log.severe("Failed to load readers: $e");
+      if (rethrowError) rethrow;
       if (mounted) setState(() => _error = e);
     } finally {
       if (mounted && !skipLoading) {

@@ -1356,7 +1356,7 @@ class ProfileManager {
         }
         return resp.notificationMetadataList ?? [];
       });
-    }, desc: "listNotifications");
+    }, desc: "listNotifications", retryAidErrors: useChannel == null);
   }
 
   Future<PendingNotification> retrieveNotification(
@@ -1387,7 +1387,7 @@ class ProfileManager {
         }
         return resp.notificationList!.first;
       });
-    }, desc: "retrieveNotification");
+    }, desc: "retrieveNotification", retryAidErrors: useChannel == null);
   }
 
   Future<NotificationSentResponse_deleteNotificationStatus?> removeNotification(

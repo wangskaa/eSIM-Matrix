@@ -170,6 +170,8 @@ jobs:
           for extra_test in \
             test/services/estk_max_telegram_switch_test.dart \
             test/services/remote_gateway_dashboard_test.dart \
+            test/services/operator_icon_service_test.dart \
+            test/widgets/profiles_screen/remote_card_state_sync_test.dart \
             test/services/profile_proxy_binding_test.dart \
             test/services/update_feed_selection_test.dart \
             test/services/update_feed_test.dart; do

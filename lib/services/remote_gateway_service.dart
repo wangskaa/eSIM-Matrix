@@ -715,81 +715,90 @@ class RemoteGatewayService {
         } on RemoteGatewayException catch (e) {
           if (e.code != 'profile_not_found') rethrow;
         }
-        if (target == null) {
-          // If no explicit default profile was saved yet, capture the active
-          // profile on the current chip BEFORE switching to the other chip so
-          // auto-revert returns here after the 3-minute keep-alive dwell.
-          if (originalReader != null && await _loadDefault() == null) {
-            final activeHere = profiles.where((p) => p.enabled).toList();
-            if (activeHere.length == 1) {
-              await _saveDefault(
-                _RemoteDefault(
-                  iccid: activeHere.single.iccid,
-                  alias: activeHere.single.alias,
-                  readerId: originalReader,
-                  chipSelector: originalChip,
-                ),
-              );
-            }
-          }
-          final normalized = selector.trim().toLowerCase();
-          final matchedRule = rules
-              .where(
-                (r) =>
-                    r.iccid.toLowerCase() == normalized ||
-                    r.alias.trim().toLowerCase() == normalized,
-              )
-              .firstOrNull;
-          final targetReader = matchedRule?.readerId;
-          final targetChip =
-              matchedRule?.chipSelector ?? _otherEstkChipSelector(originalChip);
-          if (targetReader != null &&
-              targetReader.isNotEmpty &&
-              originalReader != null &&
-              originalReader != targetReader) {
-            await _profiles.selectReader(targetReader);
-            _notifyCardStateChanged(readerId: targetReader, estkAid: '');
-            switchedReaderOrChip = true;
-          }
-          if (targetChip != null &&
-              targetChip.isNotEmpty &&
-              targetChip.toLowerCase() != originalChip?.toLowerCase()) {
-            try {
-              await _profiles.selectReader(targetChip);
-              final aid = _estkAidForChipSelector(targetChip);
-              if (aid != null) {
-                _notifyCardStateChanged(
-                  readerId: _profiles.selectedReaderId,
-                  estkAid: aid,
+        var switchSucceeded = false;
+        late final RemoteProfileEntry resolvedTarget;
+        late final int idx;
+        late final int dwell;
+        String? currentReaderId;
+        String? currentChip;
+        late final Map<String, Object?> res;
+        try {
+          if (target == null) {
+            // If no explicit default profile was saved yet, capture the active
+            // profile on the current chip BEFORE switching to the other chip so
+            // auto-revert returns here after the 3-minute keep-alive dwell.
+            if (originalReader != null && await _loadDefault() == null) {
+              final activeHere = profiles.where((p) => p.enabled).toList();
+              if (activeHere.length == 1) {
+                await _saveDefault(
+                  _RemoteDefault(
+                    iccid: activeHere.single.iccid,
+                    alias: activeHere.single.alias,
+                    readerId: originalReader,
+                    chipSelector: originalChip,
+                  ),
                 );
               }
+            }
+            final normalized = selector.trim().toLowerCase();
+            final matchedRule = rules
+                .where(
+                  (r) =>
+                      r.iccid.toLowerCase() == normalized ||
+                      r.alias.trim().toLowerCase() == normalized,
+                )
+                .firstOrNull;
+            final targetReader = matchedRule?.readerId;
+            var switchedPhysicalReader = false;
+            if (targetReader != null &&
+                targetReader.isNotEmpty &&
+                originalReader != null &&
+                originalReader != targetReader) {
+              await _profiles.selectReader(targetReader);
+              _notifyCardStateChanged(readerId: targetReader, estkAid: '');
+              switchedPhysicalReader = true;
               switchedReaderOrChip = true;
-            } catch (_) {}
-          }
-          if (switchedReaderOrChip) {
-            profiles = await _profiles.listProfiles();
-            try {
+            }
+            final targetChip =
+                matchedRule?.chipSelector ??
+                (switchedPhysicalReader
+                    ? null
+                    : _otherEstkChipSelector(originalChip));
+            if (targetChip != null &&
+                targetChip.isNotEmpty &&
+                (switchedPhysicalReader ||
+                    targetChip.toLowerCase() != originalChip?.toLowerCase())) {
+              try {
+                await _profiles.selectReader(targetChip);
+                final aid = _estkAidForChipSelector(targetChip);
+                if (aid != null) {
+                  _notifyCardStateChanged(
+                    readerId: _profiles.selectedReaderId,
+                    estkAid: aid,
+                  );
+                }
+                switchedReaderOrChip = true;
+              } catch (_) {}
+            }
+            if (switchedReaderOrChip) {
+              profiles = await _profiles.listProfiles();
               target = _resolveProfileSelector(profiles, selector);
-            } on RemoteGatewayException {
-              await restoreOriginalReaderAndChip();
-              rethrow;
             }
           }
-        }
-        final resolvedTarget = target ?? _resolveProfileSelector(profiles, selector);
-        final idx = rules.indexWhere((r) => r.iccid == resolvedTarget.iccid);
-        final dwell = idx >= 0 ? rules[idx].dwellSeconds : 180;
-        final currentReaderId = _profiles.selectedReaderId;
-        final currentChip = await _currentChipSelector();
-        final Map<String, Object?> res;
-        try {
+          resolvedTarget = target ?? _resolveProfileSelector(profiles, selector);
+          idx = rules.indexWhere((r) => r.iccid == resolvedTarget.iccid);
+          dwell = idx >= 0 ? rules[idx].dwellSeconds : 180;
+          currentReaderId = _profiles.selectedReaderId;
+          currentChip = await _currentChipSelector();
           res = await _switchProfile(
             resolvedTarget.iccid,
             duration: Duration(seconds: dwell),
           );
-        } catch (_) {
-          await restoreOriginalReaderAndChip();
-          rethrow;
+          switchSucceeded = true;
+        } finally {
+          if (!switchSucceeded) {
+            await restoreOriginalReaderAndChip();
+          }
         }
         // Only stamp the run once the switch actually landed: a cooldown
         // rejection or a card error must leave the rule due, otherwise a failed
