@@ -1065,7 +1065,6 @@ void main() {
         final service = RemoteGatewayService(
           smsRelay: const _NoopSmsRelay(),
           profiles: controller,
-          switchCooldown: const Duration(seconds: 60),
         );
         await service.start();
         addTearDown(service.stop);
@@ -1096,7 +1095,7 @@ void main() {
         expect(revertRes['profile'], equals('SE0 Primary UK'));
         expect(service.cardStateChange.value.estkAid, equals(_estkAidSe0));
 
-        // 2. Immediate second cross-chip KeepAlive hits 60s cooldown -> must NOT strand on SE1!
+        // 2. Immediate second cross-chip KeepAlive hits 15s cooldown -> must NOT strand on SE1!
         await expectLater(
           service.runKeepAliveNow(se1BackupIccid),
           throwsA(
