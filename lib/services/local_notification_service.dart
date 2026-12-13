@@ -173,12 +173,22 @@ class LocalNotificationService {
         return res ?? false;
       }
     } else if (PlatformX.isAndroid) {
-      return await _notificationsPlugin
-              .resolvePlatformSpecificImplementation<
-                fln.AndroidFlutterLocalNotificationsPlugin
-              >()
-              ?.requestNotificationsPermission() ??
-          false;
+      try {
+        final status = await Permission.notification.status;
+        if (status.isGranted) return true;
+        return await _notificationsPlugin
+                .resolvePlatformSpecificImplementation<
+                  fln.AndroidFlutterLocalNotificationsPlugin
+                >()
+                ?.requestNotificationsPermission() ??
+            false;
+      } catch (e) {
+        // Headless boot/upgrade (MY_PACKAGE_REPLACED / BOOT_COMPLETED) starts
+        // the cached FlutterEngine before any Activity attaches, so
+        // requestNotificationsPermission() throws NPE on a null Activity.
+        _log.fine('Skipping Android notification permission request: $e');
+        return false;
+      }
     }
     return true;
   }
