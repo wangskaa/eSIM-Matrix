@@ -5117,6 +5117,9 @@ function render(){
   // advanced
   const opts=profiles.map((p,i)=>'<option value="'+(i+1)+'">'+esc((p.alias||('Profile '+(i+1)))+' (尾号 '+(p.iccidSuffix||'?')+')')+'</option>').join('');
   const readerOpts=readers.map(r=>'<option value="'+esc(r.id)+'"'+(r.selected?' selected':'')+'>'+esc((r.selected?'🟢 ':'')+r.name+' ('+r.id+')')+'</option>').join('');
+  const activeReaderKey=readers.filter(r=>r.selected).map(r=>r.id).join(',');
+  const readerChanged=S.activeReaderKey!=null&&S.activeReaderKey!==activeReaderKey;
+  S.activeReaderKey=activeReaderKey;
   $('#advancedBox').innerHTML=
     '<label for="aProfile">目标 Profile</label><select id="aProfile">'+opts+'</select>'+
     '<label for="aAlias">新备注名（重命名）</label><input id="aAlias" placeholder="例如 Saily US">'+
@@ -5129,6 +5132,7 @@ function render(){
     (readers.length?'<label for="aReader">卡槽 / 芯片切换</label><select id="aReader">'+readerOpts+'</select><div class="row"><button data-act="reader">🔀 切换读卡器/芯片</button></div>':'');
 
   Object.keys(snap).forEach(id=>{
+    if(id==='aReader'&&readerChanged)return;
     if(snap[id]==null||snap[id]==='')return;
     const el=$('#'+id);if(!el)return;
     if(el.tagName==='SELECT'){if([...el.options].some(o=>o.value===snap[id]))el.value=snap[id]}
