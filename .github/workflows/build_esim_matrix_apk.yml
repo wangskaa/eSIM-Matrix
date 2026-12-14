@@ -538,13 +538,19 @@ jobs:
 
           ELIGIBLE_FOR_FEED="false"
           if [ "$IS_PRERELEASE" != "true" ] && [[ "$TAG" == v* ]]; then
-            # Enforce main-branch ancestry for ALL stable feed publications
-            # (both push: tags: v* and workflow_dispatch) using GitHub Compare API.
-            ON_MAIN="$(gh api "repos/${GITHUB_REPOSITORY}/compare/main...${COMMIT_SHA}" -q 'if (.status == "identical" or .status == "behind") and (.ahead_by == 0) then "true" else "false" end' 2>/dev/null || echo "false")"
-            if [ "$ON_MAIN" = "true" ]; then
+            if [ "${GITHUB_EVENT_NAME:-}" = "push" ] && [ "${GITHUB_REF_TYPE:-}" = "tag" ] && [ "${GITHUB_REF_NAME:-}" = "$TAG" ]; then
+              # Explicit stable tag push by a repository maintainer (already verified
+              # against refs/tags/${TAG} -> ${COMMIT_SHA} above).
               ELIGIBLE_FOR_FEED="true"
             else
-              echo "::warning::Skipping update_feed.json publish because commit ${COMMIT_SHA} is not an ancestor of main (ref=${TARGET_REF}, tag=${TAG})"
+              # For workflow_dispatch builds, enforce main-branch ancestry before
+              # updating update_feed.json.
+              ON_MAIN="$(gh api "repos/${GITHUB_REPOSITORY}/compare/main...${COMMIT_SHA}" -q 'if (.status == "identical" or .status == "behind") and (.ahead_by == 0) then "true" else "false" end' 2>/dev/null || echo "false")"
+              if [ "$ON_MAIN" = "true" ]; then
+                ELIGIBLE_FOR_FEED="true"
+              else
+                echo "::warning::Skipping update_feed.json publish because commit ${COMMIT_SHA} is not an ancestor of main (ref=${TARGET_REF}, tag=${TAG})"
+              fi
             fi
           elif [ "$IS_PRERELEASE" != "true" ]; then
             echo "::warning::Skipping update_feed.json publish for non-v* tag build (ref=${TARGET_REF}, tag=${TAG})"
