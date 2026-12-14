@@ -464,7 +464,7 @@ class RemoteGatewayService {
       'gateway': _running ? 'running' : 'stopped',
       'apiUrl': apiUrl,
       'selectedReader': _profiles.selectedReaderId,
-      if (activeChipName != null) 'selectedChip': activeChipName,
+      'selectedChip': ?activeChipName,
       'defaultProfile': savedDefault?.alias,
       'registeredChats': registeredChats,
       'card': cardInfo.toJson(),

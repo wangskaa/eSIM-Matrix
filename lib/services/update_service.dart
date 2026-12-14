@@ -150,8 +150,7 @@ class UpdateService {
       return _githubReleaseCdnHosts.contains(host);
     }
 
-    if (configuredFeedHost != null &&
-        configuredFeedHost.isNotEmpty &&
+    if (configuredFeedHost.isNotEmpty &&
         !configuredFeedHost.endsWith('.githubusercontent.com') &&
         host == configuredFeedHost) {
       return true;
