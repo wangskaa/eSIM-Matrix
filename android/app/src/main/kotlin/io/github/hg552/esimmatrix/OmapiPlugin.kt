@@ -1333,10 +1333,20 @@ class OmapiPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
             if (channel != null) {
                 try {
                     val apduBytes = hexStringToByteArray(apduHex)
-                    Log.i(TAG, "[$readerName] >> $apduHex")
+                    if (BuildConfig.DEBUG) {
+                        Log.d(TAG, "[$readerName] >> $apduHex")
+                    } else {
+                        val headerHex = apduHex.take(8).uppercase()
+                        Log.i(TAG, "[$readerName] >> hdr=$headerHex len=${apduBytes.size}")
+                    }
                     val response = channel.transmit(apduBytes)
                     val responseHex = response.toHex()
-                    Log.i(TAG, "[$readerName] << $responseHex")
+                    if (BuildConfig.DEBUG) {
+                        Log.d(TAG, "[$readerName] << $responseHex")
+                    } else {
+                        val swHex = if (responseHex.length >= 4) responseHex.takeLast(4).uppercase() else responseHex.uppercase()
+                        Log.i(TAG, "[$readerName] << len=${response.size} sw=$swHex")
+                    }
 
                     if (response.size < 2) {
                         return runOnUiThread {

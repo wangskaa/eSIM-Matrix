@@ -216,7 +216,8 @@ void main() {
       expect(dlPayload, isNotNull);
       expect(mockProfiles.downloadedCodes, contains(RemoteGatewayService.speedtestActivationCode));
       expect('${dlPayload!['text']}', contains('Speedtest 公开测试 eSIM 下载并安装成功'));
-      expect('${dlPayload['text']}', contains('8900000000000000999'));
+      expect('${dlPayload['text']}', contains('89****0999'));
+      expect('${dlPayload['text']}', isNot(contains('8900000000000000999')));
       final markup = dlPayload['reply_markup'] as Map<String, Object?>?;
       expect(markup, isNotNull);
       final rows = markup!['inline_keyboard'] as List;

@@ -6,6 +6,8 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -150,5 +152,68 @@ class SmsRelayDeliveryPolicyTest {
         } finally {
             releaseSecondary.countDown()
         }
+    }
+
+    @Test
+    fun deliverCallAlertsReportsQueueFullWhenBoundedSecondaryExecutorRejects() {
+        val saturated = ThreadPoolExecutor(
+            1,
+            1,
+            1L,
+            TimeUnit.SECONDS,
+            LinkedBlockingQueue(1),
+            ThreadPoolExecutor.AbortPolicy(),
+        )
+        val blocker = CountDownLatch(1)
+        try {
+            // Fill the single worker thread + single queue slot so the next submit rejects.
+            saturated.submit { blocker.await(2, TimeUnit.SECONDS) }
+            saturated.submit { blocker.await(2, TimeUnit.SECONDS) }
+
+            val result = SmsRelayDeliveryPolicy.deliverCallAlerts(
+                deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(5),
+                sendPrimary = { null },
+                sendSecondary = { null },
+                secondaryExecutor = saturated,
+            )
+
+            assertNull(result.primaryError)
+            assertEquals("queue_full", result.secondaryError)
+        } finally {
+            blocker.countDown()
+            saturated.shutdownNow()
+        }
+    }
+
+    @Test
+    fun webhookAndCfWorkerClientsRejectControlCharactersAndCrlfHeaderInjection() {
+        assertTrue(SmsRelayWebhookClient.isHeaderSafeToken("valid_Token-1234567890_ok"))
+        assertFalse(SmsRelayWebhookClient.isHeaderSafeToken(""))
+        assertFalse(SmsRelayWebhookClient.isHeaderSafeToken("bad token with space"))
+        assertFalse(SmsRelayWebhookClient.isHeaderSafeToken("tok\r\nX-Injected: 1"))
+        assertFalse(SmsRelayWebhookClient.isHeaderSafeToken("tok\nEvil: 1"))
+
+        var caughtInvalidToken = false
+        try {
+            SmsRelayWebhookClient.post(
+                endpoint = "http://127.0.0.1:9787/webhook",
+                token = "smuggle\r\nContent-Length: 0\r\n\r\nPOST /evil HTTP/1.1",
+                payload = "{}",
+            )
+        } catch (e: IllegalArgumentException) {
+            caughtInvalidToken = e.message == "invalid_token"
+        }
+        assertTrue(caughtInvalidToken)
+
+        val cfResult = SmsRelayCfWorkerClient.post(
+            endpoint = "https://relay.example.workers.dev",
+            channelId = "ch_1\r\nX-Injected: true",
+            secretKey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            sender = "10086",
+            body = "OTP 123456",
+            origin = SmsRelayOrigin(null, 0, "CMCC"),
+            receivedAtMillis = 1700000000000L,
+        )
+        assertEquals("invalid_channel", cfResult)
     }
 }

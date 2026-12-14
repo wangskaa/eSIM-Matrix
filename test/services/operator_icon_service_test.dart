@@ -234,6 +234,140 @@ void main() {
       expect(service.getIconFromMemory(mcc: '505', mnc: '71'), expectedBase64);
     },
   );
+
+  test(
+    'rejects non-HTTPS URLs, non-PNG responses, and oversized icon payloads',
+    () async {
+      final db = _InMemoryIconDatabase();
+      var httpRequests = 0;
+
+      final client = MockClient((request) async {
+        httpRequests++;
+        if (request.url.path.endsWith('/bad.png')) {
+          return http.Response('<html>not a png</html>', 200);
+        }
+        return http.Response.bytes(
+          Uint8List(OperatorIconService.maxIconBytes + 1)
+            ..[0] = 0x89
+            ..[1] = 0x50
+            ..[2] = 0x4E
+            ..[3] = 0x47,
+          200,
+        );
+      });
+      addTearDown(client.close);
+
+      final service = OperatorIconService.withDatabase(
+        DatabaseService.withDatabase(db),
+        httpClient: client,
+        iconUrlResolver: ({
+          required String mcc,
+          required String mnc,
+          String? gid1,
+          String? gid2,
+          String? profileName,
+          String? serviceProviderName,
+        }) async {
+          if (mnc == '01') return 'http://operator-icons.pages.dev/icons/1.png';
+          if (mnc == '02') return 'https://operator-icons.pages.dev/icons/bad.png';
+          return 'https://operator-icons.pages.dev/icons/huge.png';
+        },
+      );
+
+      await service.fetchMissingIcons([
+        {'mcc': '310', 'mnc': '01'},
+        {'mcc': '310', 'mnc': '02'},
+        {'mcc': '310', 'mnc': '03'},
+      ]);
+      await service.waitForPendingDownloads();
+
+      // Only the 2 HTTPS URLs reach the network; neither invalid payload is saved.
+      expect(httpRequests, 2);
+      expect(db.savedIcons, isEmpty);
+    },
+  );
+
+  test(
+    'follows same-host HTTPS redirect and blocks cleartext downgrade, cross-host, or private-IP redirects',
+    () async {
+      final db = _InMemoryIconDatabase();
+      final pngBytes = Uint8List.fromList([0x89, 0x50, 0x4E, 0x47, 5, 6, 7]);
+      final expectedBase64 = base64Encode(pngBytes);
+      final seenUrls = <String>[];
+
+      final client = MockClient((request) async {
+        expect(request.followRedirects, isFalse);
+        seenUrls.add(request.url.toString());
+        switch (request.url.path) {
+          case '/icons/redirect-ok.png':
+            return http.Response(
+              '',
+              302,
+              headers: {'location': '/icons/final-ok.png'},
+            );
+          case '/icons/final-ok.png':
+            return http.Response.bytes(pngBytes, 200);
+          case '/icons/redirect-http.png':
+            return http.Response(
+              '',
+              302,
+              headers: {
+                'location': 'http://operator-icons.pages.dev/icons/cleartext.png',
+              },
+            );
+          case '/icons/redirect-foreign.png':
+            return http.Response(
+              '',
+              302,
+              headers: {'location': 'https://evil.example/icons/hijack.png'},
+            );
+          default:
+            fail('Unexpected request to ${request.url}');
+        }
+      });
+      addTearDown(client.close);
+
+      final service = OperatorIconService.withDatabase(
+        DatabaseService.withDatabase(db),
+        httpClient: client,
+        iconUrlResolver: ({
+          required String mcc,
+          required String mnc,
+          String? gid1,
+          String? gid2,
+          String? profileName,
+          String? serviceProviderName,
+        }) async => switch (mnc) {
+          '10' => 'https://operator-icons.pages.dev/icons/redirect-ok.png',
+          '11' => 'https://operator-icons.pages.dev/icons/redirect-http.png',
+          '12' => 'https://operator-icons.pages.dev/icons/redirect-foreign.png',
+          _ => 'https://127.0.0.1/icons/local.png',
+        },
+      );
+
+      await service.fetchMissingIcons([
+        {'mcc': '310', 'mnc': '10'},
+        {'mcc': '310', 'mnc': '11'},
+        {'mcc': '310', 'mnc': '12'},
+        {'mcc': '310', 'mnc': '13'},
+      ]);
+      await service.waitForPendingDownloads();
+
+      expect(db.savedIcons, {'310-10--': expectedBase64});
+      expect(
+        seenUrls,
+        isNot(contains('http://operator-icons.pages.dev/icons/cleartext.png')),
+      );
+      expect(
+        seenUrls,
+        isNot(contains('https://evil.example/icons/hijack.png')),
+      );
+      expect(
+        seenUrls,
+        isNot(contains('https://127.0.0.1/icons/local.png')),
+      );
+    },
+  );
 }
 
 class _InMemoryIconDatabase extends Fake implements Database {

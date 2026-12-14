@@ -53,7 +53,7 @@ class TransferDownloader {
   }) async {
     final ac = ActivationCode.parse(activationCode);
     if (ac == null) {
-      throw Exception('Invalid TS.43 activation code: $activationCode');
+      throw const FormatException('Invalid TS.43 activation code');
     }
     final effectiveCc = (confirmationCode != null && confirmationCode.isNotEmpty)
         ? confirmationCode

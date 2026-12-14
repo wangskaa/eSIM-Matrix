@@ -59,6 +59,8 @@ android {
         }
     }
 
+    val hasEsim9Keystore = file("9eSIMCommunityKey.jks").exists()
+
     flavorDimensions += "version"
 
     productFlavors {
@@ -79,7 +81,9 @@ android {
             dimension = "version"
             applicationId = "io.github.hg552.esimmatrix.multi"
             manifestPlaceholders["appName"] = "eSIM-Matrix"
-            signingConfig = signingConfigs.getByName("esim9")
+            // Fall back to the tracked community keystore when 9eSIMCommunityKey.jks
+            // is absent (e.g. isolated CI build job before the 3-cert apksigner step).
+            signingConfig = signingConfigs.getByName(if (hasEsim9Keystore) "esim9" else "community")
         }
 
         create("privileged") {
@@ -129,7 +133,7 @@ android {
             }
         }
         debug {
-            signingConfig = signingConfigs.getByName("esim9")
+            signingConfig = signingConfigs.getByName(if (hasEsim9Keystore) "esim9" else "community")
         }
     }
     lint {

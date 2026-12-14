@@ -247,7 +247,7 @@ class _SmsRelayPageState extends State<SmsRelayPage>
         _error = null;
         _loading = false;
       });
-      if (_enabled || (_telegramTokenConfigured && (_savedChatId?.isNotEmpty ?? false))) {
+      if (_enabled) {
         unawaited(RemoteGatewayService.instance.resumeIfEnabled());
       }
       unawaited(_loadGatewayProfiles());
@@ -325,8 +325,10 @@ class _SmsRelayPageState extends State<SmsRelayPage>
         token: _tokenController.text,
         enabled: enabled,
       );
-      if (enabled || (_telegramTokenConfigured && telegramChatId.isNotEmpty)) {
+      if (enabled) {
         unawaited(RemoteGatewayService.instance.resumeIfEnabled());
+      } else {
+        unawaited(RemoteGatewayService.instance.stop());
       }
     } catch (_) {
       if (mounted) {
@@ -548,7 +550,7 @@ class _SmsRelayPageState extends State<SmsRelayPage>
       if (!mounted) return;
       _tokenController.clear();
       await _load();
-      if (_enabled || (_telegramTokenConfigured && (_savedChatId?.isNotEmpty ?? false))) {
+      if (_enabled) {
         unawaited(RemoteGatewayService.instance.resumeIfEnabled());
       } else {
         unawaited(RemoteGatewayService.instance.stop());

@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data' show BytesBuilder;
 
 import 'package:http/http.dart' as http;
 import 'package:logging/logging.dart';
@@ -16,6 +18,18 @@ class OperatorIconSource {
   static const String baseUrl = 'https://operator-icons.pages.dev';
   static const String catalogBaseUrl = '$baseUrl/catalog';
   static const String iconBaseUrl = '$baseUrl/icons';
+  static const int maxCatalogBytes = 512 * 1024;
+  static const int _maxCatalogRedirects = 3;
+  static final String _expectedCatalogHost = Uri.parse(baseUrl).host.toLowerCase();
+
+  static bool _isTrustedCatalogUri(Uri? uri) =>
+      uri != null &&
+      uri.scheme.toLowerCase() == 'https' &&
+      uri.hasAuthority &&
+      uri.userInfo.isEmpty &&
+      !uri.toString().contains('\\') &&
+      !uri.pathSegments.any((s) => s == '..' || s == '.') &&
+      uri.host.toLowerCase() == _expectedCatalogHost;
 
   final Map<String, Future<_OperatorIconCatalog?>> _pendingCatalogLoads = {};
   final Map<String, _OperatorIconCatalog?> _catalogCache = {};
@@ -57,31 +71,98 @@ class OperatorIconSource {
   }
 
   Future<_OperatorIconCatalog?> _fetchCatalog(String mcc) async {
+    final client = http.Client();
     try {
-      final response = await http
-          .get(
-            Uri.parse('$catalogBaseUrl/$mcc.toml'),
-            headers: {'User-Agent': AppSettings().userAgent},
-          )
-          .timeout(const Duration(seconds: 12));
-      if (response.statusCode == 404) {
+      var currentUri = Uri.parse('$catalogBaseUrl/$mcc.toml');
+      var hops = 0;
+      late final http.StreamedResponse streamed;
+      while (true) {
+        if (!_isTrustedCatalogUri(currentUri)) {
+          _log.warning(
+            'Rejected untrusted operator icon catalog redirect for $mcc: $currentUri',
+          );
+          return null;
+        }
+        final request = http.Request('GET', currentUri)
+          ..followRedirects = false
+          ..headers['User-Agent'] = AppSettings().userAgent;
+        final resp = await client
+            .send(request)
+            .timeout(const Duration(seconds: 12));
+        final code = resp.statusCode;
+        if (code >= 300 && code < 400) {
+          final location = resp.headers['location']?.trim();
+          await resp.stream
+              .drain<void>()
+              .timeout(const Duration(seconds: 5))
+              .catchError((Object _) {});
+          if (location == null || location.isEmpty) {
+            _log.warning('Catalog HTTP $code without Location for $mcc');
+            return null;
+          }
+          if (++hops > _maxCatalogRedirects) {
+            _log.warning(
+              'Catalog fetch exceeded $_maxCatalogRedirects redirects for $mcc',
+            );
+            return null;
+          }
+          currentUri = currentUri.resolve(location);
+          continue;
+        }
+        streamed = resp;
+        break;
+      }
+      if (streamed.statusCode == 404) {
+        await streamed.stream
+            .drain<void>()
+            .timeout(const Duration(seconds: 5))
+            .catchError((Object _) {});
         _catalogCache[mcc] = null;
         return null;
       }
-      if (response.statusCode != 200) {
+      if (streamed.statusCode != 200) {
+        await streamed.stream
+            .drain<void>()
+            .timeout(const Duration(seconds: 5))
+            .catchError((Object _) {});
         _log.warning(
-          'Failed to fetch operator icon catalog for $mcc: ${response.statusCode}',
+          'Failed to fetch operator icon catalog for $mcc: ${streamed.statusCode}',
         );
         return null;
       }
+      final contentLength = streamed.contentLength;
+      if (contentLength != null && contentLength > maxCatalogBytes) {
+        unawaited(
+          streamed.stream.listen(null).cancel().catchError((Object _) {}),
+        );
+        _log.warning(
+          'Rejected oversized operator icon catalog for $mcc ($contentLength bytes)',
+        );
+        return null;
+      }
+      final builder = BytesBuilder(copy: false);
+      await for (final chunk in streamed.stream.timeout(
+        const Duration(seconds: 12),
+      )) {
+        if (builder.length + chunk.length > maxCatalogBytes) {
+          _log.warning(
+            'Operator icon catalog stream exceeded $maxCatalogBytes bytes for $mcc',
+          );
+          return null;
+        }
+        builder.add(chunk);
+      }
 
-      final catalog = _OperatorIconCatalog.parse(response.body);
+      final catalog = _OperatorIconCatalog.parse(
+        utf8.decode(builder.takeBytes()),
+      );
       _catalogCache[mcc] = catalog;
       return catalog;
     } catch (e) {
       _log.severe('Error fetching operator icon catalog for $mcc: $e');
       return null;
     } finally {
+      client.close();
       _pendingCatalogLoads.remove(mcc);
     }
   }

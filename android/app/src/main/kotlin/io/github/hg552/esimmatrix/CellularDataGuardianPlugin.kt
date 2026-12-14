@@ -10,7 +10,6 @@ import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.lang.reflect.InvocationTargetException
-import java.util.concurrent.TimeUnit
 
 /**
  * Roaming data safeguard.
@@ -30,6 +29,7 @@ class CellularDataGuardianPlugin : FlutterPlugin, MethodChannel.MethodCallHandle
         private const val TAG = "NexusDataGuard"
         private const val METHOD_CHANNEL = "ee.nekoko.data_guard"
         private const val SHELL_TIMEOUT_SECONDS = 5L
+        private const val MAX_SHELL_OUTPUT_BYTES = 16 * 1024
     }
 
     private var appContext: Context? = null
@@ -100,25 +100,15 @@ class CellularDataGuardianPlugin : FlutterPlugin, MethodChannel.MethodCallHandle
 
     // --- capability probing ------------------------------------------------
 
+    private fun probeHasRootCached(): Boolean =
+        VowifiPlugin.hasRootCached(timeoutSeconds = SHELL_TIMEOUT_SECONDS)
+
     private fun capabilities(): Map<String, Any?> {
         val context = appContext
         val hasModifyPhoneState = context?.checkSelfPermission(
             "android.permission.MODIFY_PHONE_STATE",
         ) == PackageManager.PERMISSION_GRANTED
-        val hasRoot = runCatching {
-            listOf("/system/bin/su", "/system/xbin/su", "/sbin/su").any { java.io.File(it).exists() } ||
-                runCatching {
-                    val proc = ProcessBuilder("su", "-c", "true")
-                        .redirectErrorStream(true)
-                        .start()
-                    if (!proc.waitFor(SHELL_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
-                        proc.destroyForcibly()
-                        false
-                    } else {
-                        proc.exitValue() == 0
-                    }
-                }.getOrDefault(false)
-        }.getOrDefault(false)
+        val hasRoot = probeHasRootCached()
         return mapOf(
             "modifyPhoneState" to hasModifyPhoneState,
             "root" to hasRoot,
@@ -304,26 +294,15 @@ class CellularDataGuardianPlugin : FlutterPlugin, MethodChannel.MethodCallHandle
 
     private fun runShell(command: String): Boolean = runCatching {
         val args = if (command.startsWith("svc ")) {
-            arrayOf("su", "-c", command)
+            listOf("su", "-c", command)
         } else {
-            arrayOf("sh", "-c", command)
+            listOf("sh", "-c", command)
         }
-        val process = ProcessBuilder(*args)
-            .redirectErrorStream(true)
-            .start()
-        runCatching { process.outputStream.close() }
-        val drainThread = Thread {
-            runCatching { process.inputStream.bufferedReader().use { it.readText() } }
-        }.apply {
-            isDaemon = true
-            start()
-        }
-        if (!process.waitFor(SHELL_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
-            process.destroyForcibly()
-            return@runCatching false
-        }
-        runCatching { drainThread.join(200L) }
-        process.exitValue() == 0
+        VowifiPlugin.runProcessWithTimeout(
+            command = args,
+            timeoutSeconds = SHELL_TIMEOUT_SECONDS,
+            maxOutputBytes = MAX_SHELL_OUTPUT_BYTES,
+        ).first == 0
     }.getOrDefault(false)
 
     private fun rootCause(error: Throwable): Throwable {

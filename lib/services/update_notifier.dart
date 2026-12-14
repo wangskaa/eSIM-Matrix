@@ -12,6 +12,7 @@ import 'update_service.dart';
 class UpdateNotifier {
   static final Logger _log = Logger('UpdateNotifier');
   static Future<UpdateInfo?>? _inFlight;
+  static Future<UpdateInfo?>? _manualInFlight;
 
   /// Reads the feed when the policy allows it and returns the newer release,
   /// or null when there is nothing to report.
@@ -33,8 +34,13 @@ class UpdateNotifier {
       return null;
     }
 
-    final existing = _inFlight;
-    if (existing != null) return existing;
+    if (manual) {
+      final existingManual = _manualInFlight;
+      if (existingManual != null) return existingManual;
+    } else {
+      final existing = _manualInFlight ?? _inFlight;
+      if (existing != null) return existing;
+    }
 
     final future = () async {
       final UpdateInfo? update;
@@ -51,11 +57,17 @@ class UpdateNotifier {
       _log.info('Update available: ${update.version} (build ${update.build})');
       return update;
     }();
-    _inFlight = future;
+    if (manual) {
+      _manualInFlight = future;
+    } else {
+      _inFlight = future;
+    }
     try {
       return await future;
     } finally {
-      if (identical(_inFlight, future)) {
+      if (manual && identical(_manualInFlight, future)) {
+        _manualInFlight = null;
+      } else if (!manual && identical(_inFlight, future)) {
         _inFlight = null;
       }
     }

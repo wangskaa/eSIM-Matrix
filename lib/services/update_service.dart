@@ -1,4 +1,7 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data' show BytesBuilder;
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:package_info_plus/package_info_plus.dart';
@@ -13,6 +16,7 @@ class UpdateInfo {
   final String url;
   final String? downloadUrl;
   final String? changelog;
+  final String? sha256;
 
   UpdateInfo({
     required this.version,
@@ -20,11 +24,19 @@ class UpdateInfo {
     required this.url,
     this.downloadUrl,
     this.changelog,
+    this.sha256,
   });
 }
 
 class UpdateService {
+  UpdateService({http.Client? httpClient}) : _httpClient = httpClient;
+
   static final Logger _log = Logger('UpdateService');
+  static const int maxFeedBytes = 512 * 1024;
+  static const Duration _feedRequestTimeout = Duration(seconds: 15);
+  static const String _defaultGithubRepoPrefix = '/hg552/esim-matrix/';
+
+  final http.Client? _httpClient;
 
   /// This fork publishes its own feed; upstream's file would advertise
   /// upstream builds under a different package name.
@@ -40,7 +52,179 @@ class UpdateService {
   static String get configUrl =>
       _configuredConfigUrl.isEmpty ? _defaultConfigUrl : _configuredConfigUrl;
 
+  static String _expectedGithubRepoPrefix() {
+    final feedUri = Uri.tryParse(configUrl);
+    if (feedUri != null) {
+      final host = feedUri.host.toLowerCase();
+      if ((host == 'github.com' || host == 'raw.githubusercontent.com') &&
+          feedUri.pathSegments.length >= 2) {
+        final owner = feedUri.pathSegments[0].toLowerCase();
+        final repo = feedUri.pathSegments[1].toLowerCase();
+        if (owner.isNotEmpty && repo.isNotEmpty) {
+          return '/$owner/$repo/';
+        }
+      }
+    }
+    return _defaultGithubRepoPrefix;
+  }
+
+  /// Validates that an update page or APK download URL uses HTTPS and points
+  /// to the expected repository's GitHub Releases path (or an explicitly
+  /// configured custom update host).
+  static bool isTrustedUpdateUrl(String? raw, {bool forAndroidApk = false}) {
+    if (raw == null) return false;
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty || trimmed.contains('\\')) return false;
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null ||
+        uri.scheme.toLowerCase() != 'https' ||
+        !uri.hasAuthority ||
+        uri.userInfo.isNotEmpty ||
+        uri.pathSegments.any((segment) => segment == '..' || segment == '.')) {
+      return false;
+    }
+    final host = uri.host.toLowerCase();
+    final path = uri.path.toLowerCase();
+    final repoPrefix = _expectedGithubRepoPrefix();
+
+    if (host == 'github.com') {
+      if (forAndroidApk) {
+        return path.startsWith('${repoPrefix}releases/download/') &&
+            path.endsWith('.apk');
+      }
+      return path.startsWith('${repoPrefix}releases/');
+    }
+
+    final configuredFeedUri = Uri.tryParse(configUrl);
+    final configuredFeedHost = configuredFeedUri?.host.toLowerCase();
+    final isCustomNonGithubFeedHost =
+        configuredFeedHost != null &&
+        configuredFeedHost.isNotEmpty &&
+        configuredFeedHost != 'github.com' &&
+        !configuredFeedHost.endsWith('.githubusercontent.com') &&
+        host == configuredFeedHost;
+    if (isCustomNonGithubFeedHost) {
+      return !forAndroidApk || path.endsWith('.apk');
+    }
+
+    if (!forAndroidApk && host == 'updates.lpa.ee') {
+      return true;
+    }
+    return false;
+  }
+
   static const _certChannel = MethodChannel('ee.nekoko.certificate_plugin');
+  static const int _maxFeedRedirects = 5;
+  static const Set<String> _githubReleaseCdnHosts = <String>{
+    'objects.githubusercontent.com',
+    'release-assets.githubusercontent.com',
+  };
+
+  /// Validates every hop (initial URL and any 3xx Location target) when
+  /// fetching `update_feed.json`.
+  @visibleForTesting
+  static bool isTrustedFeedFetchUri(Uri? uri) {
+    if (uri == null ||
+        uri.scheme.toLowerCase() != 'https' ||
+        !uri.hasAuthority ||
+        uri.userInfo.isNotEmpty ||
+        uri.toString().contains('\\') ||
+        uri.pathSegments.any((segment) => segment == '..' || segment == '.')) {
+      return false;
+    }
+    final host = uri.host.toLowerCase();
+    final path = uri.path.toLowerCase();
+    final repoPrefix = _expectedGithubRepoPrefix();
+
+    final configuredFeedUri = Uri.tryParse(configUrl);
+    final configuredFeedHost = configuredFeedUri?.host.toLowerCase();
+    final isGithubFeed =
+        configuredFeedHost == null ||
+        configuredFeedHost == 'github.com' ||
+        configuredFeedHost == 'raw.githubusercontent.com';
+
+    if (isGithubFeed) {
+      if (host == 'github.com' || host == 'raw.githubusercontent.com') {
+        return path.startsWith(repoPrefix);
+      }
+      return _githubReleaseCdnHosts.contains(host);
+    }
+
+    if (configuredFeedHost != null &&
+        configuredFeedHost.isNotEmpty &&
+        !configuredFeedHost.endsWith('.githubusercontent.com') &&
+        host == configuredFeedHost) {
+      return true;
+    }
+    return host == 'updates.lpa.ee';
+  }
+
+  Future<String?> _fetchFeedBody(Uri uri) async {
+    http.Client? tempClient;
+    try {
+      final client = _httpClient ?? (tempClient = http.Client());
+      var currentUri = uri;
+      var hops = 0;
+      while (true) {
+        if (!isTrustedFeedFetchUri(currentUri)) {
+          _log.warning('Rejected untrusted update feed hop: $currentUri');
+          return null;
+        }
+        final request = http.Request('GET', currentUri)
+          ..followRedirects = false;
+        final streamed = await client.send(request).timeout(_feedRequestTimeout);
+        final status = streamed.statusCode;
+        if (status >= 300 && status < 400) {
+          final location = streamed.headers['location']?.trim();
+          await streamed.stream
+              .drain<void>()
+              .timeout(const Duration(seconds: 5))
+              .catchError((Object _) {});
+          if (location == null || location.isEmpty) {
+            _log.warning('Update feed HTTP $status without Location header');
+            return null;
+          }
+          if (++hops > _maxFeedRedirects) {
+            _log.warning('Update feed exceeded $_maxFeedRedirects redirects');
+            return null;
+          }
+          currentUri = currentUri.resolve(location);
+          continue;
+        }
+        if (status != 200) {
+          await streamed.stream
+              .drain<void>()
+              .timeout(const Duration(seconds: 5))
+              .catchError((Object _) {});
+          _log.warning('Failed to fetch update config: $status');
+          return null;
+        }
+        final contentLength = streamed.contentLength;
+        if (contentLength != null && contentLength > maxFeedBytes) {
+          unawaited(
+            streamed.stream.listen(null).cancel().catchError((Object _) {}),
+          );
+          _log.warning(
+            'Rejected oversized update feed ($contentLength bytes > $maxFeedBytes)',
+          );
+          return null;
+        }
+        final builder = BytesBuilder(copy: false);
+        await for (final chunk in streamed.stream.timeout(_feedRequestTimeout)) {
+          if (builder.length + chunk.length > maxFeedBytes) {
+            _log.warning(
+              'Update feed stream exceeded $maxFeedBytes bytes; aborting',
+            );
+            return null;
+          }
+          builder.add(chunk);
+        }
+        return utf8.decode(builder.takeBytes());
+      }
+    } finally {
+      tempClient?.close();
+    }
+  }
 
   Future<UpdateInfo?> checkForUpdates() async {
     try {
@@ -52,13 +236,22 @@ class UpdateService {
         return null;
       }
 
-      final response = await http.get(Uri.parse(configUrl));
-      if (response.statusCode != 200) {
-        _log.warning('Failed to fetch update config: ${response.statusCode}');
+      final feedUri = Uri.tryParse(configUrl);
+      if (feedUri == null || feedUri.scheme.toLowerCase() != 'https') {
+        _log.warning('Rejected non-HTTPS update feed URL');
         return null;
       }
 
-      final config = jsonDecode(response.body);
+      final body = await _fetchFeedBody(feedUri);
+      if (body == null || body.isEmpty) {
+        return null;
+      }
+
+      final config = jsonDecode(body);
+      if (config is! Map) {
+        _log.warning('Invalid update config JSON root');
+        return null;
+      }
 
       String platformKey = os;
       if (os == 'android') {
@@ -112,7 +305,9 @@ class UpdateService {
       signatures: await _getAndroidSignatures(),
       currentBuild: await _getCurrentBuild(),
     );
-    return selected == null ? null : _mapToUpdateInfo(selected);
+    return selected == null
+        ? null
+        : _mapToUpdateInfo(selected, isAndroid: true);
   }
 
   Future<UpdateInfo?> _checkGenericUpdate(dynamic osConfig) async {
@@ -122,16 +317,59 @@ class UpdateService {
       variant: AppSettings().variant,
       currentBuild: await _getCurrentBuild(),
     );
-    return selected == null ? null : _mapToUpdateInfo(selected);
+    return selected == null
+        ? null
+        : _mapToUpdateInfo(selected, isAndroid: false);
   }
 
-  UpdateInfo _mapToUpdateInfo(dynamic data) {
+  @visibleForTesting
+  UpdateInfo? mapToUpdateInfoForTesting(
+    dynamic data, {
+    required bool isAndroid,
+  }) => _mapToUpdateInfo(data, isAndroid: isAndroid);
+
+  @visibleForTesting
+  Future<String?> fetchFeedBodyForTesting(Uri uri) => _fetchFeedBody(uri);
+
+  UpdateInfo? _mapToUpdateInfo(dynamic data, {required bool isAndroid}) {
+    if (data is! Map) return null;
+    final rawUrl = data['url'] is String ? (data['url'] as String).trim() : '';
+    final rawDownloadUrl = data['download_url'] is String
+        ? (data['download_url'] as String).trim()
+        : null;
+    final safeUrl = isTrustedUpdateUrl(rawUrl) ? rawUrl : null;
+    final safeDownloadUrl =
+        isTrustedUpdateUrl(rawDownloadUrl, forAndroidApk: isAndroid)
+            ? rawDownloadUrl
+            : null;
+    final rawSha256 = data['sha256'] is String
+        ? (data['sha256'] as String).trim()
+        : null;
+    final validSha256 =
+        (rawSha256 != null &&
+            RegExp(r'^[a-fA-F0-9]{64}$').hasMatch(rawSha256))
+        ? rawSha256.toLowerCase()
+        : null;
+    if (isAndroid) {
+      // Android updates must carry both a trusted APK download URL and a valid
+      // SHA-256 digest so clients never fall back to unverified sideloading.
+      if (safeDownloadUrl == null || validSha256 == null) {
+        _log.warning(
+          'Rejected Android update entry missing trusted download_url or valid sha256',
+        );
+        return null;
+      }
+    } else if (safeUrl == null && safeDownloadUrl == null) {
+      _log.warning('Rejected update entry with untrusted URL(s)');
+      return null;
+    }
     return UpdateInfo(
-      version: data['version'] ?? 'Unknown',
-      build: data['build'] ?? 0,
-      url: data['url'] ?? '',
-      downloadUrl: data['download_url'],
-      changelog: data['changelog'],
+      version: data['version']?.toString() ?? 'Unknown',
+      build: data['build'] is int ? data['build'] as int : 0,
+      url: safeUrl ?? safeDownloadUrl!,
+      downloadUrl: safeDownloadUrl,
+      changelog: data['changelog'] is String ? data['changelog'] as String : null,
+      sha256: validSha256,
     );
   }
 

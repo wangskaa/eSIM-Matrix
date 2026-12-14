@@ -46,6 +46,13 @@ class VowifiPlugin :
     companion object {
         private const val METHOD_CHANNEL = "ee.nekoko.vowifi"
         private const val SU_TIMEOUT_SECONDS = 10L
+        private const val ROOT_PROBE_TIMEOUT_SECONDS = 5L
+        private const val MAX_SU_OUTPUT_BYTES = 64 * 1024
+        private val POSITIVE_ROOT_CACHE_TTL_NS = TimeUnit.SECONDS.toNanos(60)
+        private val NEGATIVE_ROOT_CACHE_TTL_NS = TimeUnit.SECONDS.toNanos(15)
+
+        @Volatile private var cachedHasRoot: Boolean? = null
+        @Volatile private var cachedHasRootAtNanos: Long = 0L
 
         // ImsMmTelManager.WIFI_MODE_*
         const val WIFI_MODE_UNKNOWN = -1
@@ -61,22 +68,80 @@ class VowifiPlugin :
         )
 
         /** Runs a shell command as root. Returns (exitCode, combinedOutput). */
-        internal fun runAsRoot(script: String): Pair<Int, String> = try {
-            val process = ProcessBuilder("su", "-c", script)
+        internal fun runAsRoot(script: String): Pair<Int, String> = runProcessWithTimeout(
+            command = listOf("su", "-c", script),
+            timeoutSeconds = SU_TIMEOUT_SECONDS,
+            maxOutputBytes = MAX_SU_OUTPUT_BYTES,
+        )
+
+        internal fun runProcessWithTimeout(
+            command: List<String>,
+            timeoutSeconds: Long,
+            maxOutputBytes: Int = MAX_SU_OUTPUT_BYTES,
+        ): Pair<Int, String> = try {
+            val process = ProcessBuilder(command)
                 .redirectErrorStream(true)
                 .start()
-            val output = process.inputStream.bufferedReader().use { it.readText() }
-            if (!process.waitFor(SU_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+            runCatching { process.outputStream.close() }
+            val captured = java.io.ByteArrayOutputStream()
+            val drainThread = Thread {
+                runCatching {
+                    process.inputStream.use { input ->
+                        val buffer = ByteArray(1024)
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            val remaining = maxOutputBytes - captured.size()
+                            if (remaining > 0) {
+                                captured.write(buffer, 0, minOf(read, remaining))
+                            }
+                        }
+                    }
+                }
+            }.apply {
+                name = "vowifi-su-drain"
+                isDaemon = true
+                start()
+            }
+            if (!process.waitFor(timeoutSeconds, TimeUnit.SECONDS)) {
                 process.destroyForcibly()
+                runCatching { process.inputStream.close() }
+                runCatching { drainThread.join(200L) }
                 Pair(-1, "timeout")
             } else {
-                Pair(process.exitValue(), output.trim())
+                runCatching { drainThread.join(500L) }
+                val output = String(captured.toByteArray(), Charsets.UTF_8).trim()
+                Pair(process.exitValue(), output)
             }
         } catch (e: Throwable) {
             Pair(-1, e.message ?: e.javaClass.simpleName)
         }
 
-        internal fun hasRoot(): Boolean = runAsRoot("id -u").let { it.first == 0 }
+        internal fun hasRootCached(
+            timeoutSeconds: Long = ROOT_PROBE_TIMEOUT_SECONDS,
+        ): Boolean {
+            val now = System.nanoTime()
+            val cached = cachedHasRoot
+            if (cached != null) {
+                val ttlNs = if (cached) POSITIVE_ROOT_CACHE_TTL_NS else NEGATIVE_ROOT_CACHE_TTL_NS
+                val ageNs = now - cachedHasRootAtNanos
+                if (ageNs in 0..ttlNs) {
+                    return cached
+                }
+            }
+            val probed = runProcessWithTimeout(
+                command = listOf("su", "-c", "id -u"),
+                timeoutSeconds = timeoutSeconds,
+                maxOutputBytes = 1024,
+            ).let { (code, output) ->
+                code == 0 && output.lineSequence().any { line -> line.trim() == "0" }
+            }
+            cachedHasRoot = probed
+            cachedHasRootAtNanos = System.nanoTime()
+            return probed
+        }
+
+        internal fun hasRoot(): Boolean = hasRootCached()
 
         /**
          * Reads the WFC columns for one subscription.

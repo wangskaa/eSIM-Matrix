@@ -29,7 +29,13 @@ class MainApplication : Application() {
         engine.plugins.add(VowifiPlugin())
         FlutterEngineCache.getInstance().put(FLUTTER_ENGINE_ID, engine)
         engine.dartExecutor.executeDartEntrypoint(DartExecutor.DartEntrypoint.createDefault())
-        runCatching { RemoteGatewayForegroundService.start(this) }
+        if (GatewayBootReceiver.shouldStartBackgroundService(this)) {
+            GatewayAlarmPolicy.startRecoverySafely(
+                startForegroundRecovery = {
+                    RemoteGatewayForegroundService.start(this)
+                },
+            )
+        }
     }
 }
 

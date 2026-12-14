@@ -96,7 +96,9 @@ class ShizukuDownloadTest {
             "https://evil.example/shizuku.apk",
             "https://github.com.evil.example/shizuku.apk",
             "https://user@evil.example/shizuku.apk",
+            "https://evil.example@github.com/shizuku.apk",
         ).forEach { url ->
+            assertFalse("should reject $url", ShizukuDownload.isAllowedDownloadUrl(url))
             assertEquals(
                 "candidate list for $url",
                 listOf(ShizukuDownload.PINNED_APK_URL),
@@ -135,6 +137,152 @@ class ShizukuDownloadTest {
         assertEquals(64, ShizukuDownload.SIGNER_SHA256.length)
         assertTrue(
             ShizukuDownload.SIGNER_SHA256.all { it in '0'..'9' || it in 'a'..'f' },
+        )
+        assertTrue(ShizukuDownload.isValidSha256Hex(ShizukuDownload.SIGNER_SHA256))
+        assertTrue(ShizukuDownload.isValidSha256Hex(ShizukuDownload.SIGNER_SHA256.uppercase()))
+        assertFalse(ShizukuDownload.isValidSha256Hex(null))
+        assertFalse(ShizukuDownload.isValidSha256Hex("abc123"))
+        assertFalse(ShizukuDownload.isValidSha256Hex("g".repeat(64)))
+        assertTrue(ShizukuDownload.isPlausibleAppUpdateApk(55_000_000L))
+        assertFalse(ShizukuDownload.isPlausibleAppUpdateApk(ShizukuDownload.MAX_APP_UPDATE_APK_BYTES + 1))
+    }
+
+    @Test
+    fun restrictsAppUpdateUrlsToProjectReleasesAndValidRedirects() {
+        assertTrue(
+            ShizukuDownload.isAllowedAppUpdateUrl(
+                "https://github.com/hg552/eSIM-Matrix/releases/download/v1.4.8/eSIM-Matrix-v1.4.8.apk",
+            ),
+        )
+        listOf(
+            "https://github.com/attacker/eSIM-Matrix/releases/download/v1.4.8/evil.apk",
+            "https://github.com/hg552/eSIM-Matrix/releases/download/../../attacker/repo/evil.apk",
+            "https://github.com/hg552/eSIM-Matrix/releases/download/%2e%2e/evil.apk",
+            "https://github.com/hg552/eSIM-Matrix/releases/tag/v1.4.8",
+            "https://objects.githubusercontent.com/some/asset.apk",
+            "http://github.com/hg552/eSIM-Matrix/releases/download/v1.4.8/eSIM-Matrix-v1.4.8.apk",
+            "https://user@github.com/hg552/eSIM-Matrix/releases/download/v1.4.8/eSIM-Matrix-v1.4.8.apk",
+        ).forEach { url ->
+            assertFalse("should reject initial app update URL $url", ShizukuDownload.isAllowedAppUpdateUrl(url))
+        }
+
+        assertTrue(
+            ShizukuDownload.isAllowedAppUpdateRedirectUrl(
+                "https://objects.githubusercontent.com/github-production-release-asset-123/file.apk",
+            ),
+        )
+        assertTrue(
+            ShizukuDownload.isAllowedAppUpdateRedirectUrl(
+                "https://release-assets.githubusercontent.com/github-production-release-asset-123/file.apk",
+            ),
+        )
+        assertFalse(
+            ShizukuDownload.isAllowedAppUpdateRedirectUrl(
+                "https://github.com/attacker/repo/releases/download/v1/bad.apk",
+            ),
+        )
+    }
+
+    @Test
+    fun honorsConfiguredForkOrCustomHttpsFeedHostWithoutWeakeningForeignRepoRejection() {
+        val forkFeed =
+            "https://github.com/myfork/eSIM-Matrix/releases/download/update-feed/update_feed.json"
+        assertTrue(
+            ShizukuDownload.isAllowedAppUpdateUrl(
+                "https://github.com/myfork/eSIM-Matrix/releases/download/v1.4.9/eSIM-Matrix-v1.4.9.apk",
+                configuredFeedUrl = forkFeed,
+            ),
+        )
+        assertFalse(
+            ShizukuDownload.isAllowedAppUpdateUrl(
+                "https://github.com/hg552/eSIM-Matrix/releases/download/v1.4.9/eSIM-Matrix-v1.4.9.apk",
+                configuredFeedUrl = forkFeed,
+            ),
+        )
+        assertTrue(
+            ShizukuDownload.isAllowedAppUpdateRedirectUrl(
+                "https://objects.githubusercontent.com/github-production-release-asset-999/app.apk",
+                configuredFeedUrl = forkFeed,
+            ),
+        )
+
+        val customFeed = "https://updates.example.org/esim/update_feed.json"
+        assertTrue(
+            ShizukuDownload.isAllowedAppUpdateUrl(
+                "https://updates.example.org/releases/v1.4.9/eSIM-Matrix.apk",
+                configuredFeedUrl = customFeed,
+            ),
+        )
+        assertFalse(
+            ShizukuDownload.isAllowedAppUpdateUrl(
+                "http://updates.example.org/releases/v1.4.9/eSIM-Matrix.apk",
+                configuredFeedUrl = customFeed,
+            ),
+        )
+        assertFalse(
+            ShizukuDownload.isAllowedAppUpdateRedirectUrl(
+                "https://evil.example/releases/v1.4.9/eSIM-Matrix.apk",
+                configuredFeedUrl = customFeed,
+            ),
+        )
+    }
+
+    @Test
+    fun verifyAppUpdateArchiveIdentityFailsClosedOnMismatchOrDowngrade() {
+        val signers = setOf("a".repeat(64), "b".repeat(64), "c".repeat(64))
+        assertNull(
+            ShizukuDownload.verifyAppUpdateArchiveIdentity(
+                expectedPackageName = "io.github.hg552.esimmatrix.multi",
+                installedVersionCode = 147L,
+                installedSigners = signers,
+                archivePackageName = "io.github.hg552.esimmatrix.multi",
+                archiveVersionCode = 148L,
+                archiveSigners = signers,
+            ),
+        )
+        assertEquals(
+            "PACKAGE_MISMATCH",
+            ShizukuDownload.verifyAppUpdateArchiveIdentity(
+                expectedPackageName = "io.github.hg552.esimmatrix.multi",
+                installedVersionCode = 147L,
+                installedSigners = signers,
+                archivePackageName = "com.imposter.app",
+                archiveVersionCode = 999L,
+                archiveSigners = signers,
+            ),
+        )
+        assertEquals(
+            "DOWNGRADE_NOT_ALLOWED",
+            ShizukuDownload.verifyAppUpdateArchiveIdentity(
+                expectedPackageName = "io.github.hg552.esimmatrix.multi",
+                installedVersionCode = 147L,
+                installedSigners = signers,
+                archivePackageName = "io.github.hg552.esimmatrix.multi",
+                archiveVersionCode = 147L,
+                archiveSigners = signers,
+            ),
+        )
+        assertEquals(
+            "SIGNER_CHECK_UNAVAILABLE",
+            ShizukuDownload.verifyAppUpdateArchiveIdentity(
+                expectedPackageName = "io.github.hg552.esimmatrix.multi",
+                installedVersionCode = 147L,
+                installedSigners = emptySet(),
+                archivePackageName = "io.github.hg552.esimmatrix.multi",
+                archiveVersionCode = 148L,
+                archiveSigners = signers,
+            ),
+        )
+        assertEquals(
+            "SIGNER_MISMATCH",
+            ShizukuDownload.verifyAppUpdateArchiveIdentity(
+                expectedPackageName = "io.github.hg552.esimmatrix.multi",
+                installedVersionCode = 147L,
+                installedSigners = signers,
+                archivePackageName = "io.github.hg552.esimmatrix.multi",
+                archiveVersionCode = 148L,
+                archiveSigners = setOf("d".repeat(64)),
+            ),
         )
     }
 }

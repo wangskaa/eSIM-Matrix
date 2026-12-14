@@ -151,10 +151,19 @@ class _ProxyConsolePageState extends State<ProxyConsolePage> {
   }
 
   Future<void> _testConnectionOnly() async {
+    final url = _urlController.text.trim().isEmpty
+        ? 'http://127.0.0.1:9090'
+        : _urlController.text.trim();
+    if (!ProxyLinkageService.isLoopbackControllerUrl(url)) {
+      setState(() {
+        _connectionSuccess = false;
+        _connectionStatus = '❌ 仅允许连接本机回环代理控制器（127.0.0.1 / ::1 / localhost）';
+        _controllerUnreachable = true;
+      });
+      return;
+    }
     _service.updateConfig(
-      controllerUrl: _urlController.text.trim().isEmpty
-          ? 'http://127.0.0.1:9090'
-          : _urlController.text.trim(),
+      controllerUrl: ProxyLinkageService.normalizeControllerUrl(url),
       secret: _secretController.text.trim().isEmpty
           ? null
           : _secretController.text.trim(),
@@ -168,9 +177,18 @@ class _ProxyConsolePageState extends State<ProxyConsolePage> {
     });
 
     try {
-      final url = _urlController.text.trim().isEmpty
+      final rawUrl = _urlController.text.trim().isEmpty
           ? 'http://127.0.0.1:9090'
           : _urlController.text.trim();
+      if (!ProxyLinkageService.isLoopbackControllerUrl(rawUrl)) {
+        setState(() {
+          _connectionSuccess = false;
+          _connectionStatus = '❌ 仅允许保存本机回环代理控制器（127.0.0.1 / ::1 / localhost）';
+          _controllerUnreachable = true;
+        });
+        return;
+      }
+      final url = ProxyLinkageService.normalizeControllerUrl(rawUrl);
       final secret = _secretController.text.trim().isEmpty
           ? null
           : _secretController.text.trim();

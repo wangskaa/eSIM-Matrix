@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:async';
+import 'dart:typed_data' show BytesBuilder;
 import 'package:http/http.dart' as http;
 import 'package:logging/logging.dart';
 import 'package:flutter/foundation.dart';
@@ -193,6 +194,9 @@ class OperatorIconService {
     }
   }
 
+  static const int maxIconBytes = 256 * 1024;
+  static const int _maxUrlCacheEntries = 64;
+
   final Map<String, Future<_DownloadedIcon?>> _pendingDownloads = {};
   final Map<String, _DownloadedIcon> _downloadedIconsByUrl = {};
   final Map<String, Future<void>> _pendingCacheTasks = {};
@@ -260,31 +264,164 @@ class OperatorIconService {
     return download;
   }
 
+  static const int _maxIconRedirects = 3;
+
+  static bool _hasPngSignature(Uint8List bytes) =>
+      bytes.length >= 4 &&
+      bytes[0] == 0x89 &&
+      bytes[1] == 0x50 &&
+      bytes[2] == 0x4E &&
+      bytes[3] == 0x47;
+
+  static bool _isPrivateOrLocalHost(String rawHost) {
+    final host = rawHost
+        .trim()
+        .toLowerCase()
+        .replaceFirst(RegExp(r'^\[|\]$'), '');
+    if (host.isEmpty ||
+        host == 'localhost' ||
+        host.endsWith('.localhost') ||
+        host.endsWith('.local') ||
+        host == '::1' ||
+        host == '0:0:0:0:0:0:0:1' ||
+        host.startsWith('fe80:') ||
+        host.startsWith('fc') ||
+        host.startsWith('fd')) {
+      return true;
+    }
+    final parts = host.split('.');
+    if (parts.length == 4) {
+      final octets = parts.map(int.tryParse).toList(growable: false);
+      if (octets.every((o) => o != null && o >= 0 && o <= 255)) {
+        final a = octets[0]!;
+        final b = octets[1]!;
+        if (a == 0 ||
+            a == 10 ||
+            a == 127 ||
+            (a == 100 && b >= 64 && b <= 127) ||
+            (a == 169 && b == 254) ||
+            (a == 172 && b >= 16 && b <= 31) ||
+            (a == 192 && b == 168)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  static bool _isAllowedIconHopUri(Uri? uri, {String? expectedHost}) {
+    if (uri == null ||
+        uri.scheme.toLowerCase() != 'https' ||
+        !uri.hasAuthority ||
+        uri.userInfo.isNotEmpty ||
+        uri.toString().contains('\\') ||
+        uri.pathSegments.any((s) => s == '..' || s == '.')) {
+      return false;
+    }
+    final host = uri.host.toLowerCase();
+    if (_isPrivateOrLocalHost(host)) return false;
+    if (expectedHost != null && host != expectedHost) return false;
+    return true;
+  }
+
   Future<_DownloadedIcon?> _performIconDownload(String imageUrl) async {
+    final uri = Uri.tryParse(imageUrl);
+    if (!_isAllowedIconHopUri(uri)) {
+      _log.warning('Rejected non-HTTPS or invalid operator icon URL: $imageUrl');
+      _pendingDownloads.remove(imageUrl);
+      return null;
+    }
+    final initialHost = uri!.host.toLowerCase();
+    http.Client? tempClient;
     try {
       _log.info("Downloading icon from: $imageUrl");
-      final client = _httpClient;
-      final imageResponse =
-          await (client != null
-                  ? client.get(Uri.parse(imageUrl))
-                  : http.get(Uri.parse(imageUrl)))
-              .timeout(const Duration(seconds: 12));
+      final client = _httpClient ?? (tempClient = http.Client());
+      var currentUri = uri;
+      var hops = 0;
+      late final http.StreamedResponse streamed;
+      while (true) {
+        if (!_isAllowedIconHopUri(currentUri, expectedHost: initialHost)) {
+          _log.warning(
+            'Rejected untrusted operator icon redirect target: $currentUri',
+          );
+          return null;
+        }
+        final req = http.Request('GET', currentUri)..followRedirects = false;
+        final resp = await client
+            .send(req)
+            .timeout(const Duration(seconds: 12));
+        final code = resp.statusCode;
+        if (code >= 300 && code < 400) {
+          final location = resp.headers['location']?.trim();
+          await resp.stream
+              .drain<void>()
+              .timeout(const Duration(seconds: 5))
+              .catchError((Object _) {});
+          if (location == null || location.isEmpty) {
+            _log.warning('Operator icon HTTP $code without Location: $currentUri');
+            return null;
+          }
+          if (++hops > _maxIconRedirects) {
+            _log.warning('Operator icon exceeded $_maxIconRedirects redirects: $imageUrl');
+            return null;
+          }
+          currentUri = currentUri.resolve(location);
+          continue;
+        }
+        streamed = resp;
+        break;
+      }
 
-      if (imageResponse.statusCode == 200) {
-        final bytes = imageResponse.bodyBytes;
+      if (streamed.statusCode == 200) {
+        final contentLength = streamed.contentLength;
+        if (contentLength != null && contentLength > maxIconBytes) {
+          unawaited(
+            streamed.stream.listen(null).cancel().catchError((Object _) {}),
+          );
+          _log.warning(
+            'Rejected oversized operator icon ($contentLength bytes): $imageUrl',
+          );
+          return null;
+        }
+        final builder = BytesBuilder(copy: false);
+        await for (final chunk in streamed.stream.timeout(
+          const Duration(seconds: 12),
+        )) {
+          if (builder.length + chunk.length > maxIconBytes) {
+            _log.warning(
+              'Operator icon stream exceeded $maxIconBytes bytes: $imageUrl',
+            );
+            return null;
+          }
+          builder.add(chunk);
+        }
+        final bytes = builder.takeBytes();
+        if (!_hasPngSignature(bytes)) {
+          _log.warning('Rejected non-PNG operator icon payload: $imageUrl');
+          return null;
+        }
         final base64Image = base64Encode(bytes);
         final downloaded = (base64: base64Image, bytes: bytes);
+        if (_downloadedIconsByUrl.length >= _maxUrlCacheEntries &&
+            !_downloadedIconsByUrl.containsKey(imageUrl)) {
+          _downloadedIconsByUrl.remove(_downloadedIconsByUrl.keys.first);
+        }
         _downloadedIconsByUrl[imageUrl] = downloaded;
         return downloaded;
       }
+      await streamed.stream
+          .drain<void>()
+          .timeout(const Duration(seconds: 5))
+          .catchError((Object _) {});
       _log.warning(
-        "Failed to download icon from $imageUrl: ${imageResponse.statusCode}",
+        "Failed to download icon from $imageUrl: ${streamed.statusCode}",
       );
       return null;
     } catch (e) {
       _log.severe("Error downloading icon from $imageUrl: $e");
       return null;
     } finally {
+      tempClient?.close();
       _pendingDownloads.remove(imageUrl);
     }
   }

@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart' show ValueNotifier, visibleForTesting;
 import 'package:logging/logging.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -377,12 +378,7 @@ class RemoteGatewayService {
     final sms = await _smsRelay.loadConfiguration();
     final config = await _smsRelay.loadGatewayConfiguration();
     final session = await _loadSession();
-    final hasTelegram = (config.telegramToken != null || sms.telegramTokenConfigured) &&
-        (config.telegramChatId != null || sms.telegramChatId != null);
-    final hasWebhook = (config.webhookToken != null || sms.webhookTokenConfigured) &&
-        ((config.webhookEndpoint?.isNotEmpty ?? false) ||
-            (sms.webhookEndpoint?.isNotEmpty ?? false));
-    if (!config.enabled && !sms.enabled && session == null && !hasTelegram && !hasWebhook) return;
+    if (!config.enabled && !sms.enabled && session == null) return;
     try {
       await start();
     } catch (error) {
@@ -847,6 +843,7 @@ class RemoteGatewayService {
                 .where(
                   (r) =>
                       r.iccid.toLowerCase() == normalized ||
+                      _opaqueProfileId(r.iccid).toLowerCase() == normalized ||
                       r.alias.trim().toLowerCase() == normalized,
                 )
                 .firstOrNull;
@@ -1070,6 +1067,7 @@ class RemoteGatewayService {
     }
     final candidates = profiles.where((profile) {
       return profile.iccid.toLowerCase() == normalizedSelector ||
+          _opaqueProfileId(profile.iccid).toLowerCase() == normalizedSelector ||
           profile.alias.trim().toLowerCase() == normalizedSelector;
     }).toList();
     if (candidates.isEmpty) {
@@ -2530,6 +2528,13 @@ class RemoteGatewayService {
           ..headers.contentType = ContentType.html
           ..headers.set(HttpHeaders.serverHeader, 'eSIM-Matrix Gateway')
           ..headers.set(HttpHeaders.cacheControlHeader, 'no-store')
+          ..headers.set('X-Content-Type-Options', 'nosniff')
+          ..headers.set('X-Frame-Options', 'DENY')
+          ..headers.set('Referrer-Policy', 'no-referrer')
+          ..headers.set(
+            'Content-Security-Policy',
+            "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+          )
           ..write(_dashboardHtml);
         await request.response.close();
         return;
@@ -2542,7 +2547,10 @@ class RemoteGatewayService {
       if (request.method == 'GET' && path == '/api/v1/status') {
         await _writeJson(request.response, HttpStatus.ok, await status());
       } else if (request.method == 'GET' && path == '/api/v1/profiles') {
-        await _writeJson(request.response, HttpStatus.ok, {'profiles': await listProfiles()});
+        final profiles = (await listProfiles())
+            .map(_redactHttpProfileMap)
+            .toList(growable: false);
+        await _writeJson(request.response, HttpStatus.ok, {'profiles': profiles});
       } else if (request.method == 'POST' && path == '/api/v1/default') {
         await _writeJson(request.response, HttpStatus.ok, await setDefaultProfile());
       } else if (request.method == 'POST' && path == '/api/v1/switch') {
@@ -2607,7 +2615,7 @@ class RemoteGatewayService {
         await _writeJson(
           request.response,
           HttpStatus.ok,
-          await renameProfile(profile, alias),
+          _redactHttpActionMap(await renameProfile(profile, alias)),
         );
       } else if (request.method == 'GET' && path == '/api/v1/readers') {
         await _writeJson(
@@ -2625,27 +2633,41 @@ class RemoteGatewayService {
           await selectReader(reader),
         );
       } else if (request.method == 'GET' && path == '/api/v1/keepalive') {
+        final rules = (await listKeepAliveRules())
+            .map(_redactHttpKeepAliveMap)
+            .toList(growable: false);
         await _writeJson(
           request.response,
           HttpStatus.ok,
-          {'rules': await listKeepAliveRules()},
+          {'rules': rules},
         );
       } else if (request.method == 'POST' && path == '/api/v1/keepalive') {
         final body = await _readJsonBody(request);
         final profile = body['profile'];
         if (profile is! String) throw const RemoteGatewayException('profile_required');
-        if (body['runNow'] == true) {
+        final runNow = _optionalBoolField(
+          body,
+          'runNow',
+          errorCode: 'invalid_run_now',
+        );
+        if (runNow == true) {
           await _writeJson(
             request.response,
             HttpStatus.ok,
-            await runKeepAliveNow(profile),
+            _redactHttpActionMap(await runKeepAliveNow(profile)),
           );
         } else {
-          final days = (body['intervalDays'] as num?)?.toInt() ?? 90;
+          final rawDays = body['intervalDays'];
+          if (rawDays != null && rawDays is! num) {
+            throw const RemoteGatewayException('invalid_interval_days');
+          }
+          final days = (rawDays as num?)?.toInt() ?? 90;
           await _writeJson(
             request.response,
             HttpStatus.ok,
-            await setKeepAliveRule(profile, intervalDays: days),
+            _redactHttpActionMap(
+              await setKeepAliveRule(profile, intervalDays: days),
+            ),
           );
         }
       } else if (request.method == 'POST' && path == '/api/v1/sms/retry') {
@@ -2659,22 +2681,40 @@ class RemoteGatewayService {
         final body = await _readJsonBody(request);
         final code = body['activationCode'];
         if (code is! String) throw const RemoteGatewayException('activation_code_required');
-        final cc = body['confirmationCode'] as String?;
-        await _writeJson(request.response, HttpStatus.ok, await downloadProfile(code, confirmationCode: cc));
+        final cc = _optionalStringField(
+          body,
+          'confirmationCode',
+          errorCode: 'invalid_confirmation_code',
+        );
+        await _writeJson(
+          request.response,
+          HttpStatus.ok,
+          _redactHttpActionMap(await downloadProfile(code, confirmationCode: cc)),
+        );
       } else if (request.method == 'POST' && path == '/api/v1/delete/request') {
         final body = await _readJsonBody(request);
         final profile = body['profile'];
         if (profile is! String) throw const RemoteGatewayException('profile_required');
-        await _writeJson(request.response, HttpStatus.ok, await requestDeleteProfile(profile));
+        await _writeJson(
+          request.response,
+          HttpStatus.ok,
+          _redactHttpActionMap(await requestDeleteProfile(profile)),
+        );
       } else if (request.method == 'POST' && path == '/api/v1/delete/confirm') {
         final body = await _readJsonBody(request);
         final token = body['token'];
         if (token is! String) throw const RemoteGatewayException('token_required');
-        final expectedProfile = body['profile'] as String?;
+        final expectedProfile = _optionalStringField(
+          body,
+          'profile',
+          errorCode: 'invalid_profile',
+        );
         await _writeJson(
           request.response,
           HttpStatus.ok,
-          await confirmDeleteProfile(token, expectedProfile: expectedProfile),
+          _redactHttpActionMap(
+            await confirmDeleteProfile(token, expectedProfile: expectedProfile),
+          ),
         );
       } else if (request.method == 'POST' && path == '/api/v1/back') {
         await _writeJson(request.response, HttpStatus.ok, await revertProfile());
@@ -2695,12 +2735,34 @@ class RemoteGatewayService {
           'lastLinkedNode': _lastLinkedProxyNode,
           'snapshotNode': _proxySnapshot?.node,
           'selectorGroups': groups.map((g) => g.name).toList(),
-          'customRules': settings.proxyCustomRules,
+          'customRules': _redactHttpProxyRules(settings.proxyCustomRules),
         });
       } else if (request.method == 'POST' && path == '/api/v1/proxy/test') {
         final body = await _readJsonBody(request).catchError((_) => <String, Object?>{});
-        final testUrl = body['controllerUrl'] as String? ?? AppSettings().proxyControllerUrl;
-        final testSecret = body['secret'] as String? ?? AppSettings().proxySecret;
+        final settings = AppSettings();
+        final rawControllerUrl = body['controllerUrl'];
+        if (rawControllerUrl != null && rawControllerUrl is! String) {
+          throw const RemoteGatewayException('invalid_controller_url');
+        }
+        final savedUrl = ProxyLinkageService.normalizeControllerUrl(
+          settings.proxyControllerUrl,
+        );
+        final testUrl = rawControllerUrl is String && rawControllerUrl.trim().isNotEmpty
+            ? ProxyLinkageService.normalizeControllerUrl(rawControllerUrl)
+            : savedUrl;
+        if (!ProxyLinkageService.isLoopbackControllerUrl(testUrl)) {
+          throw const RemoteGatewayException('invalid_controller_url');
+        }
+        final rawSecret = _optionalStringField(
+          body,
+          'secret',
+          errorCode: 'invalid_secret',
+        );
+        final explicitSecret = rawSecret != null && rawSecret.trim().isNotEmpty
+            ? rawSecret.trim()
+            : null;
+        final testSecret = explicitSecret ??
+            (testUrl == savedUrl ? settings.proxySecret : null);
         final testService = ProxyLinkageService(controllerUrl: testUrl, secret: testSecret);
         try {
           final conn = await testService.testConnection();
@@ -2708,7 +2770,7 @@ class RemoteGatewayService {
           await _writeJson(request.response, HttpStatus.ok, {
             'alive': conn.alive,
             'version': conn.version,
-            'error': conn.error,
+            'error': conn.error == null ? null : _redactSensitiveText(conn.error!),
             'groups': groups.map((g) => {'name': g.name, 'now': g.now, 'all': g.all}).toList(),
           });
         } finally {
@@ -2717,24 +2779,118 @@ class RemoteGatewayService {
       } else if (request.method == 'POST' && path == '/api/v1/proxy/config') {
         final body = await _readJsonBody(request);
         final settings = AppSettings();
-        if (body.containsKey('enabled')) {
-          await settings.setProxyLinkageEnabled(body['enabled'] == true);
+        if (body.containsKey('controllerUrl')) {
+          if (body['controllerUrl'] is! String ||
+              !ProxyLinkageService.isLoopbackControllerUrl(
+                body['controllerUrl'] as String,
+              )) {
+            throw const RemoteGatewayException('invalid_controller_url');
+          }
+        }
+        final secretVal = _optionalStringField(
+          body,
+          'secret',
+          errorCode: 'invalid_secret',
+        );
+        final targetGroupVal = _optionalStringField(
+          body,
+          'targetGroup',
+          errorCode: 'invalid_target_group',
+        );
+        final enabledVal = _optionalBoolField(
+          body,
+          'enabled',
+          errorCode: 'invalid_enabled',
+        );
+        if (body.containsKey('enabled') && enabledVal == null) {
+          throw const RemoteGatewayException('invalid_enabled');
+        }
+        final autoRestoreVal = _optionalBoolField(
+          body,
+          'autoRestore',
+          errorCode: 'invalid_auto_restore',
+        );
+        if (body.containsKey('autoRestore') && autoRestoreVal == null) {
+          throw const RemoteGatewayException('invalid_auto_restore');
+        }
+        Map<String, String>? validatedCustomRules;
+        if (body.containsKey('customRules')) {
+          final rawRules = body['customRules'];
+          if (rawRules is! Map) {
+            throw const RemoteGatewayException('invalid_custom_rules');
+          }
+          if (rawRules.length > _maxProxyCustomRules) {
+            throw const RemoteGatewayException('custom_rules_too_large');
+          }
+          final opaqueToIccid = <String, String>{};
+          final hasOpaqueKey = rawRules.keys.any(
+            (k) => k is String && _opaqueIdPattern.hasMatch(k.trim()),
+          );
+          if (hasOpaqueKey) {
+            for (final existingKey in settings.proxyCustomRules.keys) {
+              final trimmedExisting = existingKey.trim();
+              if (_rawIccidPattern.hasMatch(trimmedExisting)) {
+                opaqueToIccid[_opaqueProfileId(trimmedExisting)] =
+                    trimmedExisting;
+              }
+            }
+            final knownProfiles = await _profiles.listProfiles().catchError(
+              (Object _) => const <RemoteProfileEntry>[],
+            );
+            for (final profile in knownProfiles) {
+              opaqueToIccid[_opaqueProfileId(profile.iccid)] = profile.iccid;
+            }
+          }
+          final map = <String, String>{};
+          for (final entry in rawRules.entries) {
+            final k = entry.key;
+            final v = entry.value;
+            if (k is! String || v is! String) {
+              throw const RemoteGatewayException('invalid_custom_rules');
+            }
+            final cleanKey = k.trim();
+            final cleanVal = v.trim();
+            if (cleanKey.isEmpty ||
+                cleanVal.isEmpty ||
+                cleanKey.length > _maxProxyRuleFieldLength ||
+                cleanVal.length > _maxProxyRuleFieldLength) {
+              throw const RemoteGatewayException('invalid_custom_rules');
+            }
+            final String resolvedKey;
+            if (_opaqueIdPattern.hasMatch(cleanKey)) {
+              final matchedIccid = opaqueToIccid[cleanKey.toLowerCase()];
+              if (matchedIccid == null) {
+                throw const RemoteGatewayException('profile_not_found');
+              }
+              resolvedKey = matchedIccid;
+            } else {
+              resolvedKey = cleanKey;
+            }
+            map[resolvedKey] = cleanVal;
+          }
+          validatedCustomRules = map;
+        }
+        if (enabledVal != null) {
+          await settings.setProxyLinkageEnabled(enabledVal);
         }
         if (body['controllerUrl'] is String) {
-          await settings.setProxyControllerUrl(body['controllerUrl'] as String);
+          await settings.setProxyControllerUrl(
+            ProxyLinkageService.normalizeControllerUrl(
+              body['controllerUrl'] as String,
+            ),
+          );
         }
         if (body.containsKey('secret')) {
-          await settings.setProxySecret(body['secret'] as String?);
+          await settings.setProxySecret(secretVal);
         }
-        if (body['targetGroup'] is String) {
-          await settings.setProxyTargetGroup(body['targetGroup'] as String);
+        if (targetGroupVal != null) {
+          await settings.setProxyTargetGroup(targetGroupVal);
         }
-        if (body.containsKey('autoRestore')) {
-          await settings.setProxyAutoRestore(body['autoRestore'] == true);
+        if (autoRestoreVal != null) {
+          await settings.setProxyAutoRestore(autoRestoreVal);
         }
-        if (body['customRules'] is Map) {
-          final map = (body['customRules'] as Map).map((k, v) => MapEntry(k.toString(), v.toString()));
-          await settings.setProxyCustomRules(map);
+        if (validatedCustomRules != null) {
+          await settings.setProxyCustomRules(validatedCustomRules);
         }
         _proxyLinkage.updateConfig(
           controllerUrl: settings.proxyControllerUrl,
@@ -2743,7 +2899,12 @@ class RemoteGatewayService {
         await _writeJson(request.response, HttpStatus.ok, {'status': 'saved'});
       } else if (request.method == 'POST' && path == '/api/v1/proxy/switch') {
         final body = await _readJsonBody(request);
-        final group = (body['group'] as String?) ?? AppSettings().proxyTargetGroup;
+        final group = _optionalStringField(
+              body,
+              'group',
+              errorCode: 'invalid_target_group',
+            ) ??
+            AppSettings().proxyTargetGroup;
         final node = body['node'];
         if (node is! String) throw const RemoteGatewayException('node_required');
         final res = await _proxyLinkage.selectNode(group, node);
@@ -2766,8 +2927,16 @@ class RemoteGatewayService {
         if (longitude < -180 || longitude > 180) {
           throw const RemoteGatewayException('longitude_out_of_range');
         }
-        final label = (body['label'] as String?)?.trim();
-        final mode = body['mode'] as String?;
+        final label = _optionalStringField(
+          body,
+          'label',
+          errorCode: 'invalid_label',
+        )?.trim();
+        final mode = _optionalStringField(
+          body,
+          'mode',
+          errorCode: 'invalid_mode',
+        );
         final ok = await applyManualLocation(
           latitude: latitude,
           longitude: longitude,
@@ -2815,11 +2984,27 @@ class RemoteGatewayService {
       } else if (request.method == 'POST' && path == '/api/v1/dataguard') {
         final body = await _readJsonBody(request);
         final settings = AppSettings();
-        if (body.containsKey('enabled')) {
-          await settings.setDataGuardEnabled(body['enabled'] == true);
+        final enabledVal = _optionalBoolField(
+          body,
+          'enabled',
+          errorCode: 'invalid_enabled',
+        );
+        if (body.containsKey('enabled') && enabledVal == null) {
+          throw const RemoteGatewayException('invalid_enabled');
         }
-        if (body.containsKey('restoreOnRevert')) {
-          await settings.setDataGuardRestoreOnRevert(body['restoreOnRevert'] == true);
+        final restoreOnRevertVal = _optionalBoolField(
+          body,
+          'restoreOnRevert',
+          errorCode: 'invalid_restore_on_revert',
+        );
+        if (body.containsKey('restoreOnRevert') && restoreOnRevertVal == null) {
+          throw const RemoteGatewayException('invalid_restore_on_revert');
+        }
+        if (enabledVal != null) {
+          await settings.setDataGuardEnabled(enabledVal);
+        }
+        if (restoreOnRevertVal != null) {
+          await settings.setDataGuardRestoreOnRevert(restoreOnRevertVal);
         }
         final capabilities = await _dataGuard.capabilities();
         await _writeJson(request.response, HttpStatus.ok, {
@@ -2843,20 +3028,49 @@ class RemoteGatewayService {
       } else if (request.method == 'POST' && path == '/api/v1/bot') {
         final body = await _readJsonBody(request);
         final payload = await _executeLocalBotCommand(
-          text: body['text'] as String?,
-          callbackData: body['callbackData'] as String?,
+          text: _optionalStringField(body, 'text', errorCode: 'invalid_text'),
+          callbackData: _optionalStringField(
+            body,
+            'callbackData',
+            errorCode: 'invalid_callback_data',
+          ),
         );
         await _writeJson(request.response, HttpStatus.ok, payload);
       } else if (request.method == 'POST' && path == '/api/v1/webhook/configure') {
+        final bearerAuthenticated = _hasValidBearerToken(request);
         final body = await _readJsonBody(request);
-        final endpoint = (body['endpoint'] as String?)?.trim();
-        final token = (body['token'] as String?)?.trim();
-        final enabled = body['enabled'] as bool? ?? true;
+        final endpoint = _optionalStringField(
+          body,
+          'endpoint',
+          errorCode: 'invalid_endpoint',
+        )?.trim();
+        final token = _optionalStringField(
+          body,
+          'token',
+          errorCode: 'token_required',
+        )?.trim();
+        final enabled = _optionalBoolField(
+              body,
+              'enabled',
+              errorCode: 'invalid_enabled',
+            ) ??
+            true;
         if (endpoint == null || !SmsRelayService.isSecureEndpoint(endpoint)) {
           throw const RemoteGatewayException('invalid_endpoint');
         }
+        if (!bearerAuthenticated && !_isLoopbackWebhookEndpoint(endpoint)) {
+          await _writeJson(
+            request.response,
+            HttpStatus.unauthorized,
+            {'error': 'unauthorized'},
+          );
+          return;
+        }
         if (token == null || token.isEmpty) {
           throw const RemoteGatewayException('token_required');
+        }
+        if (!_webhookTokenPattern.hasMatch(token)) {
+          throw const RemoteGatewayException('invalid_token');
         }
         await _smsRelay.saveConfiguration(
           mode: SmsRelayMode.webhook,
@@ -2888,7 +3102,7 @@ class RemoteGatewayService {
       try {
         await _writeJson(request.response, statusCode, {
           'error': code,
-          'detail': error.toString(),
+          'detail': _redactSensitiveText(error.toString()),
         });
       } catch (_) {
         await request.response.close();
@@ -2902,25 +3116,49 @@ class RemoteGatewayService {
   final List<Map<String, Object?>> _recentFailures = <Map<String, Object?>>[];
 
   void _recordFailure(String path, Object error, String code) {
+    final redactedDetail = _redactSensitiveText(error.toString());
     _recentFailures.add({
       'at': DateTime.now().toIso8601String(),
       'path': path,
       'code': code,
       'type': error.runtimeType.toString(),
-      'detail': error.toString(),
+      'detail': redactedDetail,
     });
     if (_recentFailures.length > 50) {
       _recentFailures.removeRange(0, _recentFailures.length - 50);
     }
-    _log.warning('Gateway $path failed ($code): $error');
+    _log.warning('Gateway $path failed ($code): $redactedDetail');
   }
 
-  bool _authorized(HttpRequest request) {
-    if (request.uri.path == '/api/v1/webhook/configure' &&
-        request.headers.value('X-Adb-Bootstrap') == '1' &&
-        request.connectionInfo?.remoteAddress.isLoopback == true) {
+  static final RegExp _webhookTokenPattern = RegExp(r'^[\x21-\x7E]{16,256}$');
+
+  static bool _isLoopbackWebhookEndpoint(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty ||
+        trimmed.contains('\\') ||
+        trimmed.contains('\r') ||
+        trimmed.contains('\n')) {
+      return false;
+    }
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null || !uri.hasAuthority || uri.userInfo.isNotEmpty) {
+      return false;
+    }
+    final scheme = uri.scheme.toLowerCase();
+    if (scheme != 'http' && scheme != 'https') return false;
+    var host = uri.host.toLowerCase();
+    if (host.startsWith('[') && host.endsWith(']')) {
+      host = host.substring(1, host.length - 1);
+    }
+    if (host == 'localhost' || host == '::1' || host == '0:0:0:0:0:0:0:1') {
       return true;
     }
+    return RegExp(
+      r'^127(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$',
+    ).hasMatch(host);
+  }
+
+  bool _hasValidBearerToken(HttpRequest request) {
     final config = _configuration;
     if (config == null) return false;
     final authorization = request.headers.value(HttpHeaders.authorizationHeader);
@@ -2928,7 +3166,9 @@ class RemoteGatewayService {
       return false;
     }
     final supplied = authorization.substring(7);
-    if (config.apiToken != null && _constantTimeEquals(supplied, config.apiToken!)) {
+    if (config.apiToken != null &&
+        config.apiToken!.isNotEmpty &&
+        _constantTimeEquals(supplied, config.apiToken!)) {
       return true;
     }
     if (config.webhookToken != null &&
@@ -2938,6 +3178,26 @@ class RemoteGatewayService {
     }
     return false;
   }
+
+  bool _isUnauthenticatedAdbBootstrapAllowed(HttpRequest request) {
+    final config = _configuration;
+    if (config == null) return false;
+    final hasExistingWebhookToken =
+        config.webhookToken != null && config.webhookToken!.isNotEmpty;
+    if (hasExistingWebhookToken) return false;
+    if (request.headers.value('origin') != null ||
+        request.headers.value('sec-fetch-site') != null) {
+      return false;
+    }
+    return request.method == 'POST' &&
+        request.uri.path == '/api/v1/webhook/configure' &&
+        request.headers.value('X-Adb-Bootstrap') == '1' &&
+        request.connectionInfo?.remoteAddress.isLoopback == true;
+  }
+
+  bool _authorized(HttpRequest request) =>
+      _hasValidBearerToken(request) ||
+      _isUnauthenticatedAdbBootstrapAllowed(request);
 
   bool _constantTimeEquals(String left, String right) {
     if (left.length != right.length) return false;
@@ -3005,9 +3265,12 @@ class RemoteGatewayService {
           try {
             reply = await _dispatchTelegramUpdate(update, allowedChat, token: token);
           } catch (e) {
-            _log.warning('Error handling telegram update: $e');
+            final safeCode = _errorCode(e);
+            _log.warning(
+              'Error handling telegram update ($safeCode): ${_redactSensitiveText(e.toString())}',
+            );
             reply = _TelegramReply(
-              '❌ 操作失败：$e',
+              '❌ 操作失败：$safeCode',
               keyboard: _mainMenuKeyboard(),
             );
           }
@@ -3031,6 +3294,7 @@ class RemoteGatewayService {
   Future<void> _registerTelegramBotCommands(String token) async {
     final uri = Uri.https('api.telegram.org', '/bot$token/setMyCommands');
     final request = await _telegramHttpClient.postUrl(uri).timeout(const Duration(seconds: 10));
+    request.followRedirects = false;
     request.headers.contentType = ContentType.json;
     request.write(
       jsonEncode({
@@ -3067,6 +3331,7 @@ class RemoteGatewayService {
   }) async {
     final uri = Uri.https('api.telegram.org', '/bot$token/answerCallbackQuery');
     final request = await _telegramHttpClient.postUrl(uri).timeout(const Duration(seconds: 8));
+    request.followRedirects = false;
     request.headers.contentType = ContentType.json;
     request.write(
       jsonEncode({
@@ -3077,6 +3342,8 @@ class RemoteGatewayService {
     final response = await request.close().timeout(const Duration(seconds: 8));
     await response.drain<void>().timeout(const Duration(seconds: 8));
   }
+
+  static const int _maxTelegramUpdatesBytes = 524288;
 
   Future<List<Map<String, Object?>>> _telegramGetUpdates(
     String token,
@@ -3090,17 +3357,58 @@ class RemoteGatewayService {
       'allowed_updates': '["message","callback_query"]',
     });
     final request = await _telegramHttpClient.getUrl(uri).timeout(const Duration(seconds: 10));
+    request.followRedirects = false;
     final response = await request.close().timeout(const Duration(seconds: 35));
-    final body = await response.transform(utf8.decoder).join().timeout(const Duration(seconds: 35));
-    if (body.length > 524288) {
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      await response
+          .drain<void>()
+          .timeout(const Duration(seconds: 5))
+          .catchError((Object _) {});
+      throw const RemoteGatewayException('telegram_api_error');
+    }
+    final builder = BytesBuilder(copy: false);
+    var overflowed = false;
+    await for (final chunk in response.timeout(const Duration(seconds: 35))) {
+      final remaining = _maxTelegramUpdatesBytes - builder.length;
+      if (chunk.length > remaining) {
+        if (remaining > 0) {
+          builder.add(chunk.sublist(0, remaining));
+        }
+        overflowed = true;
+        break;
+      }
+      builder.add(chunk);
+    }
+    if (overflowed) {
+      try {
+        final socket = await response.detachSocket();
+        socket.destroy();
+      } catch (_) {}
       if (limit > 1) {
         return _telegramGetUpdates(token, offset, limit: 1);
       }
+      final prefixText = utf8.decode(builder.takeBytes(), allowMalformed: true);
+      final idMatch = RegExp(r'"update_id"\s*:\s*(\d+)').firstMatch(prefixText);
+      final oversizedId =
+          idMatch != null ? int.tryParse(idMatch.group(1)!) : null;
+      if (oversizedId != null) {
+        _log.warning(
+          'Skipping oversized Telegram update $oversizedId (> $_maxTelegramUpdatesBytes bytes)',
+        );
+        return <Map<String, Object?>>[
+          <String, Object?>{'update_id': oversizedId, '_oversized': true},
+        ];
+      }
       throw const RemoteGatewayException('telegram_response_too_large');
     }
-    final decoded = jsonDecode(body);
-    if (response.statusCode < 200 || response.statusCode >= 300 ||
-        decoded is! Map || decoded['ok'] != true || decoded['result'] is! List) {
+    final body = utf8.decode(builder.takeBytes());
+    final Object? decoded;
+    try {
+      decoded = jsonDecode(body);
+    } on FormatException {
+      throw const RemoteGatewayException('telegram_api_error');
+    }
+    if (decoded is! Map || decoded['ok'] != true || decoded['result'] is! List) {
       throw const RemoteGatewayException('telegram_api_error');
     }
     return (decoded['result'] as List)
@@ -3123,6 +3431,7 @@ class RemoteGatewayService {
     String allowedChat, {
     String? token,
   }) async {
+    if (update['_oversized'] == true) return null;
     final callbackQuery = update['callback_query'];
     if (callbackQuery is Map) {
       return _handleTelegramCallbackQuery(callbackQuery, allowedChat, token: token);
@@ -3349,21 +3658,30 @@ class RemoteGatewayService {
       ).firstMatch(clean);
       final ac = lpaMatch?.group(1) ?? (clean.toUpperCase().startsWith('LPA:') ? clean : null);
       if (ac == null) {
+        final preview = _redactSensitiveText(clean);
+        final clipped = preview.length <= 48
+            ? preview
+            : '${preview.substring(0, 48)}…';
         return _TelegramReply(
-          '⚠️ 二维码识别结果不是有效的 eSIM 激活码（内容：$clean）。',
+          '⚠️ 二维码识别结果不是有效的 eSIM 激活码（内容：$clipped）。',
           keyboard: const [
             [_TelegramButton('📋 查看卡内列表', 'cmd:list')],
           ],
         );
       }
       unawaited(
-        _sendTelegramText('🎯 二维码识别成功：$ac\n正在连接 SM-DP+ 服务器写入芯片...')
-            .catchError((Object _) {}),
+        _sendTelegramText(
+          '🎯 二维码识别成功（${_maskActivationCode(ac)}）\n正在连接 SM-DP+ 服务器写入芯片...',
+        ).catchError((Object _) {}),
       );
       return await _runTelegramDownload(ac, isSpeedtest: ac == speedtestActivationCode);
     } catch (e) {
+      final safeCode = _errorCode(e);
+      _log.warning(
+        'Telegram QR image error ($safeCode): ${_redactSensitiveText(e.toString())}',
+      );
       return _TelegramReply(
-        '❌ 解析二维码图片失败：$e',
+        '❌ 解析二维码图片失败：$safeCode',
         keyboard: const [
           [_TelegramButton('📋 查看卡内列表', 'cmd:list')],
         ],
@@ -3371,27 +3689,57 @@ class RemoteGatewayService {
     }
   }
 
+  static const int _maxTelegramGetFileBytes = 65536;
+
   Future<Uint8List> _downloadTelegramFileBytes(String token, String fileId) async {
     final getFileUri = Uri.https('api.telegram.org', '/bot$token/getFile', {
       'file_id': fileId,
     });
     final req = await _telegramHttpClient.getUrl(getFileUri).timeout(const Duration(seconds: 10));
+    req.followRedirects = false;
     final resp = await req.close().timeout(const Duration(seconds: 15));
-    final body = await resp.transform(utf8.decoder).join().timeout(const Duration(seconds: 15));
-    final decoded = jsonDecode(body);
-    if (resp.statusCode < 200 ||
-        resp.statusCode >= 300 ||
-        decoded is! Map ||
+    if (resp.statusCode < 200 || resp.statusCode >= 300) {
+      await resp
+          .drain<void>()
+          .timeout(const Duration(seconds: 5))
+          .catchError((Object _) {});
+      throw const RemoteGatewayException('telegram_get_file_failed');
+    }
+    final metaBuilder = BytesBuilder(copy: false);
+    await for (final chunk in resp.timeout(const Duration(seconds: 15))) {
+      if (metaBuilder.length + chunk.length > _maxTelegramGetFileBytes) {
+        try {
+          final socket = await resp.detachSocket();
+          socket.destroy();
+        } catch (_) {}
+        throw const RemoteGatewayException('telegram_get_file_failed');
+      }
+      metaBuilder.add(chunk);
+    }
+    final Object? decoded;
+    try {
+      decoded = jsonDecode(utf8.decode(metaBuilder.takeBytes()));
+    } on FormatException {
+      throw const RemoteGatewayException('telegram_get_file_failed');
+    }
+    if (decoded is! Map ||
         decoded['ok'] != true ||
         decoded['result'] is! Map) {
       throw const RemoteGatewayException('telegram_get_file_failed');
     }
     final filePath = (decoded['result'] as Map)['file_path'];
-    if (filePath is! String || filePath.isEmpty) {
+    if (filePath is! String ||
+        filePath.isEmpty ||
+        filePath.startsWith('/') ||
+        filePath.contains('..') ||
+        filePath.contains('\\') ||
+        filePath.contains('\r') ||
+        filePath.contains('\n')) {
       throw const RemoteGatewayException('telegram_file_path_missing');
     }
     final fileUri = Uri.https('api.telegram.org', '/file/bot$token/$filePath');
     final fileReq = await _telegramHttpClient.getUrl(fileUri).timeout(const Duration(seconds: 10));
+    fileReq.followRedirects = false;
     final fileResp = await fileReq.close().timeout(const Duration(seconds: 25));
     if (fileResp.statusCode < 200 || fileResp.statusCode >= 300) {
       await fileResp.drain<void>().timeout(const Duration(seconds: 10)).catchError((Object _) {});
@@ -3400,6 +3748,10 @@ class RemoteGatewayService {
     final builder = BytesBuilder(copy: false);
     await for (final chunk in fileResp.timeout(const Duration(seconds: 30))) {
       if (builder.length + chunk.length > 10 * 1024 * 1024) {
+        try {
+          final socket = await fileResp.detachSocket();
+          socket.destroy();
+        } catch (_) {}
         throw const RemoteGatewayException('image_too_large');
       }
       builder.add(chunk);
@@ -4238,14 +4590,22 @@ class RemoteGatewayService {
               );
             }
             if (e.code == 'profile_switch_cooldown') {
+              final retrySelector = slotIndex != null ? '$slotIndex' : argument;
+              final retryCallback = '${isTemp ? "use_temp" : "use"}:$retrySelector';
+              final canUseRetryCallback =
+                  utf8.encode(retryCallback).length <=
+                  _TelegramReply.maxCallbackDataBytes;
               return _TelegramReply(
                 '⏳ 芯片正在完成硬件复位，请稍候约 5 秒再点击切换...',
                 keyboard: [
                   [
-                    _TelegramButton(
-                      '🔄 重试切换 ($argument)',
-                      '${isTemp ? "use_temp" : "use"}:$argument',
-                    ),
+                    if (canUseRetryCallback)
+                      _TelegramButton(
+                        '🔄 重试切换 (${_shortAlias(retrySelector, maxLen: 16)})',
+                        retryCallback,
+                      )
+                    else
+                      const _TelegramButton('📋 查看卡内列表', 'cmd:list'),
                   ],
                 ],
               );
@@ -4537,7 +4897,7 @@ class RemoteGatewayService {
               '⚠️【高危操作警告：永久删除 eSIM 卡片】⚠️\n\n'
               '即将从物理 eUICC 芯片中彻底抹除以下卡片：\n'
               '• 卡片名称：【$targetName】\n'
-              '• ICCID：${result['iccid']}\n'
+              '• ICCID：${_maskIccid('${result['iccid'] ?? ''}')}\n'
               '• 安全确认码：$token（2 分钟内有效）\n\n'
               '🚨 删除后该 Profile 将从芯片中擦除并自动向服务器发送释放通知。\n'
               '请点击下方按钮确认或取消（也可发送 /delete_confirm $token）：',
@@ -4583,7 +4943,7 @@ class RemoteGatewayService {
             );
             final result = await confirmDeleteProfile(argument);
             return _TelegramReply(
-              '🗑️ 卡片【${result['target']}】(ICCID: ${result['iccid']}) 已成功从物理 eUICC 芯片中彻底删除！',
+              '🗑️ 卡片【${result['target']}】(ICCID: ${_maskIccid('${result['iccid'] ?? ''}')}) 已成功从物理 eUICC 芯片中彻底删除！',
               keyboard: const [
                 [
                   _TelegramButton('📋 查看最新卡列表', 'cmd:list'),
@@ -4620,9 +4980,12 @@ class RemoteGatewayService {
           );
       }
     } catch (error) {
-      _log.warning('Telegram command error: $error');
+      final safeCode = _errorCode(error);
+      _log.warning(
+        'Telegram command error ($safeCode): ${_redactSensitiveText(error.toString())}',
+      );
       return _TelegramReply(
-        '❌ 操作失败：$error',
+        '❌ 操作失败：$safeCode',
         keyboard: _mainMenuKeyboard(),
       );
     }
@@ -4658,7 +5021,7 @@ class RemoteGatewayService {
           : '✅ eSIM Profile 下载并安装成功！';
       final slotLine = newSlot != null ? '\n• 卡位序号：#$newSlot' : '';
       return _TelegramReply(
-        '$title\n• ICCID：$installedIccid$slotLine\n\n👇 可直接点击下方按钮测试启用或测试删除该卡片：',
+        '$title\n• ICCID：${_maskIccid(installedIccid)}$slotLine\n\n👇 可直接点击下方按钮测试启用或测试删除该卡片：',
         keyboard: [
           if (newSlot != null)
             [
@@ -4671,8 +5034,12 @@ class RemoteGatewayService {
         ],
       );
     } catch (e) {
+      final safeCode = _errorCode(e);
+      _log.warning(
+        'Telegram download error ($safeCode): ${_redactSensitiveText(e.toString())}',
+      );
       return _TelegramReply(
-        '❌ ${isSpeedtest ? "Speedtest 测试卡" : "eSIM"}下载失败：$e',
+        '❌ ${isSpeedtest ? "Speedtest 测试卡" : "eSIM"}下载失败：$safeCode',
         keyboard: const [
           [
             _TelegramButton('🔄 重试下载 Speedtest 测试卡', 'cmd:download_test'),
@@ -4795,6 +5162,29 @@ class RemoteGatewayService {
   ///
   /// Returns false when Telegram rejected the message, so a broadcast can
   /// count what actually got through.
+  static const int _maxWebhookResponseBytes = 256 * 1024;
+  static const int _maxTelegramReplyResponseBytes = 65536;
+  static const int _maxPendingWebhookCommandsPerBatch = 10;
+
+  static Future<String> _readBoundedHttpResponseUtf8(
+    HttpClientResponse response, {
+    required int maxBytes,
+    required Duration timeout,
+  }) async {
+    final builder = BytesBuilder(copy: false);
+    await for (final chunk in response.timeout(timeout)) {
+      if (builder.length + chunk.length > maxBytes) {
+        try {
+          final socket = await response.detachSocket();
+          socket.destroy();
+        } catch (_) {}
+        throw const RemoteGatewayException('response_too_large');
+      }
+      builder.add(chunk);
+    }
+    return utf8.decode(builder.takeBytes(), allowMalformed: true);
+  }
+
   Future<bool> _sendTelegramTextTo(
     String token,
     String chatId,
@@ -4804,10 +5194,15 @@ class RemoteGatewayService {
     final request = await _telegramHttpClient
         .postUrl(uri)
         .timeout(const Duration(seconds: 10));
+    request.followRedirects = false;
     request.headers.contentType = ContentType.json;
     request.write(jsonEncode({'chat_id': chatId, 'text': text}));
     final response = await request.close().timeout(const Duration(seconds: 10));
-    final body = await response.transform(utf8.decoder).join().timeout(const Duration(seconds: 10));
+    final body = await _readBoundedHttpResponseUtf8(
+      response,
+      maxBytes: _maxTelegramReplyResponseBytes,
+      timeout: const Duration(seconds: 10),
+    );
     if (response.statusCode < 200 || response.statusCode >= 300) return false;
     final decoded = jsonDecode(body);
     return decoded is Map && decoded['ok'] == true;
@@ -4817,9 +5212,18 @@ class RemoteGatewayService {
   /// and by the `/announce` command.
   static String _formatReleaseNotice(UpdateInfo update) {
     final changelog = update.changelog ?? '';
+    final candidateUrl = update.downloadUrl ?? update.url;
+    final safeUrl = UpdateService.isTrustedUpdateUrl(candidateUrl)
+        ? candidateUrl
+        : (UpdateService.isTrustedUpdateUrl(update.url) ? update.url : '');
+    final shaLine = (update.sha256 != null && update.sha256!.isNotEmpty)
+        ? 'SHA-256：${update.sha256}\n'
+        : '';
+    final urlLine = safeUrl.isEmpty ? '' : '下载地址：$safeUrl';
     return '🆕 eSIM-Matrix 有新版本：${update.version} (build ${update.build})\n'
         '${changelog.isEmpty ? '' : '$changelog\n'}'
-        '下载地址：${update.downloadUrl ?? update.url}';
+        '$shaLine'
+        '$urlLine'.trimRight();
   }
 
   /// Announces a message to every chat the bot knows about.
@@ -4927,11 +5331,19 @@ class RemoteGatewayService {
     return reply.toPayload(localChatId);
   }
 
-  Future<void> _postWebhookEventPayload(Map<String, Object?> eventPayload) async {
+  Future<void> _postWebhookEventPayload(
+    Map<String, Object?> eventPayload, {
+    bool allowPendingCommands = true,
+  }) async {
     final config = _configuration;
-    final endpoint = config?.webhookEndpoint;
-    final whToken = config?.webhookToken;
-    if (endpoint == null || endpoint.isEmpty || whToken == null || whToken.isEmpty) {
+    final endpoint = config?.webhookEndpoint?.trim();
+    final whToken = config?.webhookToken?.trim();
+    if (endpoint == null ||
+        endpoint.isEmpty ||
+        whToken == null ||
+        whToken.isEmpty ||
+        !SmsRelayService.isSecureEndpoint(endpoint) ||
+        !_webhookTokenPattern.hasMatch(whToken)) {
       return;
     }
     final uri = Uri.tryParse(endpoint);
@@ -4947,36 +5359,47 @@ class RemoteGatewayService {
     final request = await _telegramHttpClient
         .postUrl(uri)
         .timeout(const Duration(seconds: 6));
+    request.followRedirects = false;
     request.headers
       ..contentType = ContentType.json
       ..set(HttpHeaders.authorizationHeader, 'Bearer $whToken');
     request.write(jsonEncode(fullPayload));
     final response = await request.close().timeout(const Duration(seconds: 6));
-    final body = await response
-        .transform(utf8.decoder)
-        .join()
-        .timeout(const Duration(seconds: 6));
-    if (response.statusCode >= 200 && response.statusCode < 300 && body.isNotEmpty) {
+    final body = await _readBoundedHttpResponseUtf8(
+      response,
+      maxBytes: _maxWebhookResponseBytes,
+      timeout: const Duration(seconds: 6),
+    );
+    if (allowPendingCommands &&
+        response.statusCode >= 200 &&
+        response.statusCode < 300 &&
+        body.isNotEmpty) {
       try {
         final decoded = jsonDecode(body);
         if (decoded is Map && decoded['pendingCommands'] is List) {
           final cmds = decoded['pendingCommands'] as List;
-          for (final item in cmds.whereType<Map>()) {
+          for (final item
+              in cmds.whereType<Map>().take(_maxPendingWebhookCommandsPerBatch)) {
             final cmdId = item['id']?.toString();
-            final cmdText = item['text'] as String?;
-            final cbData = item['callbackData'] as String?;
+            final rawText = item['text'];
+            final rawCbData = item['callbackData'];
+            final cmdText = rawText is String ? rawText : null;
+            final cbData = rawCbData is String ? rawCbData : null;
             final replyPayload = await _executeLocalBotCommand(
               text: cmdText,
               callbackData: cbData,
             );
             unawaited(
-              _postWebhookEventPayload({
-                'event': 'gateway.command_result',
-                'commandId': ?cmdId,
-                'text': replyPayload['text'],
-                if (replyPayload['reply_markup'] != null)
-                  'reply_markup': replyPayload['reply_markup'],
-              }).catchError((Object _) {}),
+              _postWebhookEventPayload(
+                {
+                  'event': 'gateway.command_result',
+                  'commandId': ?cmdId,
+                  'text': replyPayload['text'],
+                  if (replyPayload['reply_markup'] != null)
+                    'reply_markup': replyPayload['reply_markup'],
+                },
+                allowPendingCommands: false,
+              ).catchError((Object _) {}),
             );
           }
         }
@@ -4999,10 +5422,11 @@ class RemoteGatewayService {
     final config = _configuration;
     if (config?.webhookEndpoint == null || config?.webhookToken == null) return;
     final rawPayload = reply.toPayload('webhook');
+    final safeText = _redactSensitiveText('${rawPayload['text'] ?? ''}');
     unawaited(
       _postWebhookEventPayload({
         'event': 'gateway.notification',
-        'text': rawPayload['text'],
+        'text': safeText,
         if (rawPayload['reply_markup'] != null)
           'reply_markup': rawPayload['reply_markup'],
       }).catchError((Object _) {}),
@@ -5030,14 +5454,19 @@ class RemoteGatewayService {
         await sendTelegram(reply);
         return;
       } catch (sendError) {
-        if (attempt < delays.length && _running) {
+        final isPermanentRejection =
+            sendError is RemoteGatewayException &&
+            sendError.code == 'telegram_send_rejected';
+        if (!isPermanentRejection && attempt < delays.length && _running) {
           _log.warning(
             'Failed to send telegram reply (attempt ${attempt + 1}), '
-            'retrying in ${delays[attempt].inSeconds}s: $sendError',
+            'retrying in ${delays[attempt].inSeconds}s: ${_errorCode(sendError)}',
           );
           await Future<void>.delayed(delays[attempt]);
         } else {
-          _log.warning('Telegram reply failed after retries: $sendError');
+          _log.warning(
+            'Telegram reply failed${isPermanentRejection ? " (permanent rejection)" : " after retries"}: ${_errorCode(sendError)}',
+          );
           return;
         }
       }
@@ -5070,28 +5499,157 @@ class RemoteGatewayService {
     if (token == null || chatId == null) return;
     final uri = Uri.https('api.telegram.org', '/bot$token/sendMessage');
     final request = await _telegramHttpClient.postUrl(uri).timeout(const Duration(seconds: 10));
+    request.followRedirects = false;
     request.headers.contentType = ContentType.json;
     request.write(jsonEncode(reply.toPayload(chatId)));
     final response = await request.close().timeout(const Duration(seconds: 10));
-    final body = await response.transform(utf8.decoder).join().timeout(const Duration(seconds: 10));
+    final body = await _readBoundedHttpResponseUtf8(
+      response,
+      maxBytes: _maxTelegramReplyResponseBytes,
+      timeout: const Duration(seconds: 10),
+    );
     Object? decoded;
     try {
       decoded = jsonDecode(body);
     } catch (_) {}
     final description = decoded is Map ? decoded['description']?.toString() : null;
+    final rawDiag = _redactSensitiveText(description ?? body);
+    final safeDiag = rawDiag.length <= 200 ? rawDiag : '${rawDiag.substring(0, 200)}…';
     if (response.statusCode < 200 || response.statusCode >= 300) {
       _log.warning(
-        'Telegram sendMessage HTTP ${response.statusCode}: ${description ?? body}',
+        'Telegram sendMessage HTTP ${response.statusCode}: $safeDiag',
       );
+      if (response.statusCode >= 400 &&
+          response.statusCode < 500 &&
+          response.statusCode != 429) {
+        throw const RemoteGatewayException('telegram_send_rejected');
+      }
       throw const RemoteGatewayException('telegram_send_failed');
     }
     if (decoded is! Map || decoded['ok'] != true) {
-      _log.warning('Telegram sendMessage rejected: ${description ?? body}');
-      throw const RemoteGatewayException('telegram_send_failed');
+      _log.warning('Telegram sendMessage rejected: $safeDiag');
+      throw const RemoteGatewayException('telegram_send_rejected');
     }
   }
 
+  static final String _fallbackOpaqueIdSecret = generateApiToken();
+  static const int _maxProxyCustomRules = 128;
+  static const int _maxProxyRuleFieldLength = 256;
+  static final RegExp _opaqueIdPattern = RegExp(
+    r'^pid_[0-9a-f]{16}$',
+    caseSensitive: false,
+  );
+  static final RegExp _rawIccidPattern = RegExp(r'^\d{17,21}[0-9Ff]$');
+
+  static String? _optionalStringField(
+    Map<String, Object?> body,
+    String key, {
+    required String errorCode,
+  }) {
+    final value = body[key];
+    if (value == null) return null;
+    if (value is! String) throw RemoteGatewayException(errorCode);
+    return value;
+  }
+
+  static bool? _optionalBoolField(
+    Map<String, Object?> body,
+    String key, {
+    required String errorCode,
+  }) {
+    final value = body[key];
+    if (value == null) return null;
+    if (value is! bool) throw RemoteGatewayException(errorCode);
+    return value;
+  }
+
+  String _opaqueProfileId(String iccid) {
+    final configured = _configuration?.apiToken;
+    final secret = (configured != null && configured.isNotEmpty)
+        ? configured
+        : _fallbackOpaqueIdSecret;
+    final digest = Hmac(sha256, utf8.encode(secret))
+        .convert(utf8.encode(iccid))
+        .toString();
+    return 'pid_${digest.substring(0, 16)}';
+  }
+
+  static String _maskIccid(String raw) {
+    final clean = raw.trim();
+    if (clean.length <= 6) return clean;
+    return '${clean.substring(0, 2)}****${clean.substring(clean.length - 4)}';
+  }
+
+  Map<String, String> _redactHttpProxyRules(Map<String, String> rules) {
+    final out = <String, String>{};
+    rules.forEach((key, value) {
+      final trimmedKey = key.trim();
+      final safeKey = _rawIccidPattern.hasMatch(trimmedKey)
+          ? _opaqueProfileId(trimmedKey)
+          : key;
+      out[safeKey] = value;
+    });
+    return out;
+  }
+
+  static String _maskActivationCode(String raw) {
+    final parts = raw.trim().split('\$');
+    if (parts.length >= 2 && parts[1].trim().isNotEmpty) {
+      return 'SM-DP+: ${parts[1].trim()}';
+    }
+    return 'LPA:1\$***';
+  }
+
+  Map<String, Object?> _redactHttpProfileMap(Map<String, Object?> raw) {
+    final copy = Map<String, Object?>.from(raw);
+    final iccid = copy.remove('iccid');
+    if (iccid is String && iccid.isNotEmpty) {
+      copy.putIfAbsent('id', () => _opaqueProfileId(iccid));
+      copy.putIfAbsent('iccidSuffix', () => _suffix(iccid));
+      copy.putIfAbsent(
+        'iccidPrefix',
+        () => iccid.length >= 6 ? iccid.substring(0, 6) : iccid,
+      );
+    }
+    return copy;
+  }
+
+  Map<String, Object?> _redactHttpKeepAliveMap(Map<String, Object?> raw) {
+    final copy = Map<String, Object?>.from(raw);
+    final iccid = copy.remove('iccid');
+    if (iccid is String && iccid.isNotEmpty) {
+      copy['profileId'] = _opaqueProfileId(iccid);
+      copy['iccidSuffix'] = _suffix(iccid);
+    }
+    return copy;
+  }
+
+  Map<String, Object?> _redactHttpActionMap(Map<String, Object?> raw) {
+    final copy = Map<String, Object?>.from(raw);
+    final iccid = copy.remove('iccid');
+    if (iccid is String && iccid.isNotEmpty) {
+      copy['profileId'] = _opaqueProfileId(iccid);
+      copy['iccidSuffix'] = _suffix(iccid);
+    }
+    return copy;
+  }
+
+  static String _redactSensitiveText(String raw) {
+    return raw
+        .replaceAll(RegExp(r'bot\d+:[A-Za-z0-9_-]+'), 'bot[REDACTED]')
+        .replaceAll(RegExp(r'LPA:1\$[^\s\x27"]+'), 'LPA:1\$[REDACTED]')
+        .replaceAll(
+          RegExp(r'Bearer\s+[A-Za-z0-9._~+/=-]+', caseSensitive: false),
+          'Bearer [REDACTED]',
+        )
+        .replaceAllMapped(
+          RegExp(r'\b89(?:\d{30}|\d{13,20}[Ff]?)\b'),
+          (m) => _maskIccid(m.group(0)!),
+        );
+  }
+
   Map<String, Object?> _profileJson(RemoteProfileEntry profile) => {
+    'id': _opaqueProfileId(profile.iccid),
     'iccid': profile.iccid,
     'alias': profile.alias,
     'enabled': profile.enabled,
@@ -5123,9 +5681,11 @@ class RemoteGatewayService {
     final guardStates = await _dataGuard.status();
     return {
       'status': statusMap,
-      'profiles': profiles,
+      'profiles': profiles.map(_redactHttpProfileMap).toList(growable: false),
       'readers': readers,
-      'keepAliveRules': keepAliveRules,
+      'keepAliveRules': keepAliveRules
+          .map(_redactHttpKeepAliveMap)
+          .toList(growable: false),
       'messages': sortedHistory.take(20).map((entry) => {
             'sender': entry.sender,
             'body': entry.body,
@@ -5289,7 +5849,7 @@ function flagOf(alias,prefix){const c=countryOf(alias,prefix);return c?(FLAG[c]|
 function signalBars(dbm){const n=dbm==null?0:dbm>=-70?4:dbm>=-85?3:dbm>=-100?2:dbm>=-110?1:0;return '<span class="signal">'+[3,6,9,12].map((h,i)=>'<i class="'+(i<n?'on':'')+'" style="height:'+h+'px"></i>').join('')+'</span>'}
 function fmtEpoch(ms){if(!ms)return '—';const d=new Date(ms);const p=n=>String(n).padStart(2,'0');return p(d.getMonth()+1)+'-'+p(d.getDate())+' '+p(d.getHours())+':'+p(d.getMinutes())}
 function fmtRemain(sec){if(sec==null)return null;const s=Math.max(0,sec|0);const m=Math.floor(s/60);return m+'分'+String(s%60).padStart(2,'0')+'秒'}
-function profileIdOf(p,i){return (p&&p.iccid)?String(p.iccid):String(i+1)}
+function profileIdOf(p,i){return (p&&(p.id||p.iccid))?String(p.id||p.iccid):String(i+1)}
 function clearPendingDeleteUi(){
   S.pendingDeleteToken='';
   S.pendingDeleteProfileId='';
@@ -5522,14 +6082,14 @@ document.addEventListener('click',async ev=>{
     btn.disabled=true;
     try{
       const r=await api('/api/v1/delete/request','POST',{profile:pid});
-      const boundId=(r&&r.iccid)?String(r.iccid):String(pid);
+      const boundId=(r&&(r.profileId||r.id||r.iccid))?String(r.profileId||r.id||r.iccid):String(pid);
       const curSel=$('#aProfile');
       const curPid=curSel?curSel.value:'';
       if(reqSeq!==S.deleteReqSeq||reqReaderKey!==S.activeReaderKey||curPid!==boundId){
         toast('目标 Profile 已切换，已丢弃原卡的删除令牌',true);
         return;
       }
-      const suffix=boundId.length>=4?boundId.slice(-4):boundId;
+      const suffix=(r&&r.iccidSuffix)?String(r.iccidSuffix):(boundId.length>=4?boundId.slice(-4):boundId);
       const boundLabel=(r.target||'目标卡')+(suffix?(' (尾号 '+suffix+')'):'');
       S.pendingDeleteToken=r.token||'';
       S.pendingDeleteProfileId=boundId;
@@ -5823,6 +6383,7 @@ class _TelegramReply {
 
   static const int _maxTelegramTextLength = 4000;
   static const int _maxTelegramButtons = 96;
+  static const int maxCallbackDataBytes = 64;
 
   final String text;
   final List<List<_TelegramButton>> keyboard;
@@ -5835,9 +6396,17 @@ class _TelegramReply {
     var buttonCount = 0;
     for (final row in keyboard) {
       if (row.isEmpty) continue;
-      if (buttonCount + row.length > _maxTelegramButtons) break;
-      safeKeyboard.add(row.map((btn) => btn.toJson()).toList());
-      buttonCount += row.length;
+      final validRow = <Map<String, Object?>>[];
+      for (final btn in row) {
+        if (buttonCount + validRow.length >= _maxTelegramButtons) break;
+        final cbBytes = utf8.encode(btn.callbackData).length;
+        if (cbBytes < 1 || cbBytes > maxCallbackDataBytes) continue;
+        validRow.add(btn.toJson());
+      }
+      if (validRow.isEmpty) continue;
+      safeKeyboard.add(validRow);
+      buttonCount += validRow.length;
+      if (buttonCount >= _maxTelegramButtons) break;
     }
     return {
       'chat_id': chatId,

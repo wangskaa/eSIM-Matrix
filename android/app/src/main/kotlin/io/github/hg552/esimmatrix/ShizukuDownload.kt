@@ -42,20 +42,171 @@ internal object ShizukuDownload {
     /** Nothing legitimate is this large; stop rather than fill the data partition. */
     const val MAX_APK_BYTES = 40_000_000L
 
-    /** Whether [url] is HTTPS on a host this download is allowed to use. */
-    fun isAllowedDownloadUrl(url: String?): Boolean {
-        if (url.isNullOrBlank()) return false
-        if (!url.startsWith("https://")) return false
-        val host =
-            url.removePrefix("https://")
+    /** Upper bound for full eSIM-Matrix update APKs (Flutter + Rust + assets). */
+    const val MAX_APP_UPDATE_APK_BYTES = 160_000_000L
+
+    private const val DEFAULT_APP_UPDATE_REPO_PREFIX = "/hg552/esim-matrix/"
+
+    private val CDN_REDIRECT_HOSTS: Set<String> =
+        setOf(
+            "objects.githubusercontent.com",
+            "release-assets.githubusercontent.com",
+        )
+
+    private data class TrustedUpdateSource(
+        val githubRepoPrefix: String?,
+        val customHost: String?,
+    )
+
+    private fun resolveTrustedUpdateSource(configuredFeedUrl: String?): TrustedUpdateSource {
+        val (feedHost, feedPath) = extractHostAndPath(configuredFeedUrl)
+            ?: return TrustedUpdateSource(
+                githubRepoPrefix = DEFAULT_APP_UPDATE_REPO_PREFIX,
+                customHost = null,
+            )
+        if (hasTraversalSegment(feedPath)) {
+            return TrustedUpdateSource(
+                githubRepoPrefix = DEFAULT_APP_UPDATE_REPO_PREFIX,
+                customHost = null,
+            )
+        }
+        if (feedHost == "github.com" || feedHost == "raw.githubusercontent.com") {
+            val segments = feedPath.split('/').filter { it.isNotEmpty() }
+            if (segments.size >= 2) {
+                return TrustedUpdateSource(
+                    githubRepoPrefix = "/${segments[0].lowercase()}/${segments[1].lowercase()}/",
+                    customHost = null,
+                )
+            }
+            return TrustedUpdateSource(
+                githubRepoPrefix = DEFAULT_APP_UPDATE_REPO_PREFIX,
+                customHost = null,
+            )
+        }
+        if (!feedHost.endsWith(".githubusercontent.com")) {
+            return TrustedUpdateSource(
+                githubRepoPrefix = null,
+                customHost = feedHost,
+            )
+        }
+        return TrustedUpdateSource(
+            githubRepoPrefix = DEFAULT_APP_UPDATE_REPO_PREFIX,
+            customHost = null,
+        )
+    }
+
+    private fun extractHostAndPath(url: String?): Pair<String, String>? {
+        if (url.isNullOrBlank()) return null
+        if (!url.startsWith("https://") || url.contains('\\')) return null
+        val remainder = url.removePrefix("https://")
+        val authority =
+            remainder
                 .substringBefore('/')
                 .substringBefore('?')
                 .substringBefore('#')
-                .substringAfter('@') // drop any userinfo the URL tried to carry
-                .substringBefore(':') // drop a port
-                .lowercase()
+        if (authority.isEmpty() || authority.contains('@')) return null
+        val host = authority.substringBefore(':').lowercase()
+        val afterAuthority = remainder.substring(authority.length)
+        val rawPath = afterAuthority.substringBefore('?').substringBefore('#')
+        val path = if (rawPath.isEmpty()) "/" else rawPath
+        return host to path
+    }
+
+    private fun hasTraversalSegment(path: String): Boolean {
+        val lower = path.lowercase()
+        if (lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c")) {
+            return true
+        }
+        return path.split('/').any { it == ".." || it == "." }
+    }
+
+    /** Whether [url] is HTTPS on a host this download is allowed to use. */
+    fun isAllowedDownloadUrl(url: String?): Boolean {
+        val (host, _) = extractHostAndPath(url) ?: return false
         return ALLOWED_HOSTS.contains(host)
     }
+
+    /**
+     * Whether [url] is a direct eSIM-Matrix release APK asset hosted under the
+     * build's configured GitHub repository Releases path (or custom HTTPS update host).
+     */
+    fun isAllowedAppUpdateUrl(
+        url: String?,
+        configuredFeedUrl: String? = null,
+    ): Boolean {
+        val (host, path) = extractHostAndPath(url) ?: return false
+        if (hasTraversalSegment(path)) return false
+        val lowerPath = path.lowercase()
+        if (!lowerPath.endsWith(".apk")) return false
+        val source = resolveTrustedUpdateSource(configuredFeedUrl)
+        if (source.customHost != null) {
+            return host == source.customHost
+        }
+        val repoPrefix = source.githubRepoPrefix ?: DEFAULT_APP_UPDATE_REPO_PREFIX
+        return host == "github.com" &&
+            lowerPath.startsWith("${repoPrefix}releases/download/")
+    }
+
+    /**
+     * Redirect hop validation for [isAllowedAppUpdateUrl]: stays on the trusted
+     * repository's GitHub Releases path, GitHub's release asset CDN hosts, or
+     * the build's custom HTTPS update host.
+     */
+    fun isAllowedAppUpdateRedirectUrl(
+        url: String?,
+        configuredFeedUrl: String? = null,
+    ): Boolean {
+        val (host, path) = extractHostAndPath(url) ?: return false
+        if (hasTraversalSegment(path)) return false
+        val source = resolveTrustedUpdateSource(configuredFeedUrl)
+        if (source.customHost != null) {
+            return host == source.customHost
+        }
+        val repoPrefix = source.githubRepoPrefix ?: DEFAULT_APP_UPDATE_REPO_PREFIX
+        if (host == "github.com") {
+            return path.lowercase().startsWith("${repoPrefix}releases/")
+        }
+        return CDN_REDIRECT_HOSTS.contains(host)
+    }
+
+    /**
+     * Fail-closed identity verification for a downloaded self-update APK before
+     * handing it to the system package installer.
+     *
+     * Returns `null` when valid, or a machine-readable error code otherwise.
+     */
+    fun verifyAppUpdateArchiveIdentity(
+        expectedPackageName: String,
+        installedVersionCode: Long,
+        installedSigners: Set<String>,
+        archivePackageName: String?,
+        archiveVersionCode: Long?,
+        archiveSigners: Set<String>,
+    ): String? {
+        if (archivePackageName.isNullOrBlank() || archivePackageName != expectedPackageName) {
+            return "PACKAGE_MISMATCH"
+        }
+        if (archiveVersionCode == null || archiveVersionCode <= installedVersionCode) {
+            return "DOWNGRADE_NOT_ALLOWED"
+        }
+        if (installedSigners.isEmpty() || archiveSigners.isEmpty()) {
+            return "SIGNER_CHECK_UNAVAILABLE"
+        }
+        if (archiveSigners != installedSigners) {
+            return "SIGNER_MISMATCH"
+        }
+        return null
+    }
+
+    /** Whether [value] is a 64-character hexadecimal SHA-256 digest. */
+    fun isValidSha256Hex(value: String?): Boolean =
+        value != null &&
+            value.length == 64 &&
+            value.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+
+    /** Whether a body of [bytes] is a plausible size for an app update APK. */
+    fun isPlausibleAppUpdateApk(bytes: Long): Boolean =
+        bytes in MIN_APK_BYTES..MAX_APP_UPDATE_APK_BYTES
 
     /** The first downloadable `.apk` asset in a release body, or null. */
     fun apkUrlFromReleaseJson(body: String): String? {

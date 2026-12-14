@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nlpa2/services/network_status_service.dart';
+import 'package:nlpa2/services/proxy_linkage_service.dart';
 import 'package:nlpa2/services/remote_gateway_service.dart';
 import 'package:nlpa2/services/remote_profile_controller.dart';
 import 'package:nlpa2/services/sms_relay_service.dart';
@@ -86,6 +87,12 @@ void main() {
       final body = await response.transform(utf8.decoder).join();
       expect(response.statusCode, HttpStatus.ok);
       expect(response.headers.contentType?.mimeType, 'text/html');
+      expect(response.headers.value('x-frame-options'), 'DENY');
+      expect(response.headers.value('x-content-type-options'), 'nosniff');
+      expect(
+        response.headers.value('content-security-policy'),
+        contains("frame-ancestors 'none'"),
+      );
       // The console is useless if the token gate or the data-guard panel is
       // missing, so both are asserted as part of the served document.
       expect(body, contains('id="login"'));
@@ -123,8 +130,10 @@ void main() {
 
       final profiles = (body['profiles'] as List).cast<Map>();
       expect(profiles.length, 2);
-      expect(profiles.first['iccid'], '8901000000000000001');
+      expect(profiles.first.containsKey('iccid'), isFalse);
+      expect(profiles.first['id'], startsWith('pid_'));
       expect(profiles.first['iccidPrefix'], '890100');
+      expect(profiles.first['iccidSuffix'], '0001');
 
       final messages = (body['messages'] as List).cast<Map>();
       expect(messages.length, 2);
@@ -175,7 +184,47 @@ void main() {
         payload: {'token': deleteToken, 'profile': '8901000000000000002'},
       );
       expect(matchedConfirm.status, HttpStatus.ok);
+      expect((matchedConfirm.body! as Map).containsKey('iccid'), isFalse);
+      expect((matchedConfirm.body! as Map)['profileId'], startsWith('pid_'));
       expect(profiles.deletedIccids, ['8901000000000000002']);
+    });
+
+    test('proxy test rejects non-loopback SSRF URLs and never leaks saved secret to another port', () async {
+      await AppSettings().setProxyControllerUrl('http://127.0.0.1:9090');
+      await AppSettings().setProxySecret('super_secret_clash_token');
+
+      final ssrfAttempt = await post(
+        '/api/v1/proxy/test',
+        payload: {'controllerUrl': 'http://198.51.100.10:9090'},
+      );
+      expect(ssrfAttempt.status, HttpStatus.conflict);
+      expect((ssrfAttempt.body! as Map)['error'], 'invalid_controller_url');
+
+      final configAttempt = await post(
+        '/api/v1/proxy/config',
+        payload: {'controllerUrl': 'https://evil.example.com:9090'},
+      );
+      expect(configAttempt.status, HttpStatus.conflict);
+      expect((configAttempt.body! as Map)['error'], 'invalid_controller_url');
+
+      String? capturedAuthHeader;
+      final probeServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => probeServer.close(force: true));
+      probeServer.listen((HttpRequest req) async {
+        capturedAuthHeader = req.headers.value(HttpHeaders.authorizationHeader);
+        req.response
+          ..statusCode = HttpStatus.ok
+          ..headers.contentType = ContentType.json
+          ..write(jsonEncode({'version': 'mihomo-test', 'proxies': <String, Object?>{}}));
+        await req.response.close();
+      });
+
+      final differentLoopbackPort = await post(
+        '/api/v1/proxy/test',
+        payload: {'controllerUrl': 'http://127.0.0.1:${probeServer.port}'},
+      );
+      expect(differentLoopbackPort.status, HttpStatus.ok);
+      expect(capturedAuthHeader, isNull);
     });
 
     test('sms history endpoint honours the limit and keeps otp', () async {
@@ -436,24 +485,330 @@ void main() {
       expect(text, isNot(contains('ch_7a4c947e0aa1')));
       expect(text, contains('ch_7a4…0aa1'));
     });
+
+    test('telegram download failure reply never echoes raw activation code or secret tokens', () async {
+      final payload = await service.handleTelegramUpdateForTesting(
+        textCommand('download', 'LPA:1\$smdp.evil.example\$SECRET-MATCHING-ID-9988'),
+        '10000001',
+      );
+      final text = '${payload!['text']}';
+      expect(text, contains('下载失败：control_error'));
+      expect(text, isNot(contains('SECRET-MATCHING-ID-9988')));
+      expect(text, isNot(contains('LPA:1\$smdp.evil.example')));
+      expect(text, isNot(contains('bot123456:ABCDEF_TOKEN')));
+    });
+
+    test('proxy endpoint redacts raw ICCID customRules keys and rejects invalid JSON field types with 409', () async {
+      addTearDown(() => AppSettings().setProxyCustomRules(const {}));
+      await AppSettings().setProxyCustomRules({
+        '8901000000000000001': 'HK-Node-1',
+        'US': 'US-Node-1',
+      });
+
+      final proxyRes = await get('/api/v1/proxy');
+      expect(proxyRes.statusCode, HttpStatus.ok);
+      final proxyBody =
+          jsonDecode(await proxyRes.transform(utf8.decoder).join()) as Map;
+      final rules = Map<String, Object?>.from(proxyBody['customRules'] as Map);
+      expect(rules.containsKey('8901000000000000001'), isFalse);
+      expect(rules['US'], 'US-Node-1');
+      final opaqueKey = rules.keys.firstWhere((k) => k.startsWith('pid_'));
+      expect(rules[opaqueKey], 'HK-Node-1');
+
+      // Writing back using the opaque pid_<16hex> handle maps to the real ICCID.
+      final saveOpaque = await post(
+        '/api/v1/proxy/config',
+        payload: {
+          'customRules': {opaqueKey: 'HK-Node-2'},
+        },
+      );
+      expect(saveOpaque.status, HttpStatus.ok);
+      expect(AppSettings().proxyCustomRules['8901000000000000001'], 'HK-Node-2');
+
+      // Non-string optional fields must return controlled 409 errors, not 500.
+      final badSecret = await post(
+        '/api/v1/proxy/config',
+        payload: {'secret': 12345},
+      );
+      expect(badSecret.status, HttpStatus.conflict);
+      expect((badSecret.body! as Map)['error'], 'invalid_secret');
+
+      final badCc = await post(
+        '/api/v1/download',
+        payload: {
+          'activationCode': 'LPA:1\$rsp.example.com\$CODE',
+          'confirmationCode': 9999,
+        },
+      );
+      expect(badCc.status, HttpStatus.conflict);
+      expect((badCc.body! as Map)['error'], 'invalid_confirmation_code');
+
+      // Unknown or stale pid_<16hex> keys must fail closed with 409 profile_not_found.
+      final unknownOpaque = await post(
+        '/api/v1/proxy/config',
+        payload: {
+          'customRules': {'pid_deadbeefcafebabe': 'JP-Node-1'},
+        },
+      );
+      expect(unknownOpaque.status, HttpStatus.conflict);
+      expect((unknownOpaque.body! as Map)['error'], 'profile_not_found');
+      expect(
+        AppSettings().proxyCustomRules.containsKey('pid_deadbeefcafebabe'),
+        isFalse,
+      );
+
+      // BCD F-padded ICCIDs are also redacted to pid_* on GET and restored on POST.
+      await AppSettings().setProxyCustomRules({
+        '8985200000000000001F': 'SG-Node-1',
+      });
+      final bcdRes = await get('/api/v1/proxy');
+      final bcdBody =
+          jsonDecode(await bcdRes.transform(utf8.decoder).join()) as Map;
+      final bcdRules = Map<String, Object?>.from(bcdBody['customRules'] as Map);
+      expect(bcdRules.containsKey('8985200000000000001F'), isFalse);
+      final bcdOpaque = bcdRules.keys.single;
+      expect(bcdOpaque, startsWith('pid_'));
+      final saveBcdOpaque = await post(
+        '/api/v1/proxy/config',
+        payload: {
+          'customRules': {bcdOpaque: 'SG-Node-2'},
+        },
+      );
+      expect(saveBcdOpaque.status, HttpStatus.ok);
+      expect(
+        AppSettings().proxyCustomRules['8985200000000000001F'],
+        'SG-Node-2',
+      );
+
+      // Non-boolean string values on boolean endpoints must return 409 instead of silently coercing to false.
+      await AppSettings().setDataGuardEnabled(true);
+      final badGuardBool = await post(
+        '/api/v1/dataguard',
+        payload: {'enabled': 'true'},
+      );
+      expect(badGuardBool.status, HttpStatus.conflict);
+      expect((badGuardBool.body! as Map)['error'], 'invalid_enabled');
+      expect(AppSettings().dataGuardEnabled, isTrue);
+
+      final badKeepAliveBool = await post(
+        '/api/v1/keepalive',
+        payload: {'profile': '8901000000000000001', 'runNow': 'false'},
+      );
+      expect(badKeepAliveBool.status, HttpStatus.conflict);
+      expect((badKeepAliveBool.body! as Map)['error'], 'invalid_run_now');
+    });
+
+    test('error redaction masks BCD F-padded ICCIDs and 32-digit EIDs', () async {
+      final res = await post(
+        '/api/v1/download',
+        payload: {
+          'activationCode':
+              'LPA:1\$smdp.evil.example\$SECRET-MATCHING-ID-BCD-EID',
+        },
+      );
+      expect(res.status, HttpStatus.internalServerError);
+      final detail = '${(res.body! as Map)['detail']}';
+      expect(detail, isNot(contains('8985200000000000001F')));
+      expect(detail, isNot(contains('89049032005008882600033148712345')));
+      expect(detail, contains('89****001F'));
+      expect(detail, contains('89****2345'));
+    });
+
+    test('cooldown retry button drops oversized callback_data exceeding 64 UTF-8 bytes', () async {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setInt(
+        'remote_gateway.last_switch.v1',
+        DateTime.now().millisecondsSinceEpoch,
+      );
+      // Long Chinese alias (> 20 CJK chars => > 60 UTF-8 bytes) would exceed Telegram's 64-byte limit.
+      final longAlias = '非常长的中文运营商测试卡片名称用于触发冷却按钮超限校验';
+      profiles.addExtraProfile(
+        RemoteProfileEntry(
+          iccid: '8901000000000000009',
+          rawIccid: '8901000000000000009',
+          alias: longAlias,
+          enabled: false,
+        ),
+      );
+      final payload = await service.handleTelegramUpdateForTesting(
+        textCommand('use_temp', longAlias),
+        '10000001',
+      );
+      expect(payload, isNotNull);
+      final markup = payload!['reply_markup'] as Map?;
+      final rows = (markup?['inline_keyboard'] as List?) ?? const [];
+      expect(rows, isNotEmpty);
+      final callbacks = <String>[];
+      for (final row in rows.cast<List>()) {
+        for (final btn in row.cast<Map>()) {
+          final cb = '${btn['callback_data'] ?? ''}';
+          callbacks.add(cb);
+          expect(utf8.encode(cb).length, lessThanOrEqualTo(64));
+        }
+      }
+      expect(callbacks, contains('cmd:list'));
+    });
+
+    test('resumeIfEnabled does not restart gateway when both gateway and sms relay are disabled', () async {
+      final disabledService = RemoteGatewayService(
+        smsRelay: _DisabledWithCredentialsRelay(),
+        profiles: profiles,
+        bindAddress: InternetAddress.loopbackIPv4,
+      );
+      await disabledService.resumeIfEnabled();
+      expect(disabledService.isRunning, isFalse);
+    });
+
+    test('webhook configure restricts unauthenticated ADB bootstrap to initial loopback setup and rejects CRLF tokens', () async {
+      Future<({int status, Object? body})> postWebhookConfig(
+        Map<String, Object?> payload, {
+        String? bearer,
+        bool adbBootstrap = false,
+        String? origin,
+      }) async {
+        final req = await client.postUrl(
+          Uri.parse(
+            'http://127.0.0.1:${RemoteGatewayService.port}/api/v1/webhook/configure',
+          ),
+        );
+        req.headers.contentType = ContentType.json;
+        if (bearer != null) {
+          req.headers.set(HttpHeaders.authorizationHeader, 'Bearer $bearer');
+        }
+        if (adbBootstrap) {
+          req.headers.set('X-Adb-Bootstrap', '1');
+        }
+        if (origin != null) {
+          req.headers.set('Origin', origin);
+        }
+        req.write(jsonEncode(payload));
+        final resp = await req.close();
+        final text = await resp.transform(utf8.decoder).join();
+        return (
+          status: resp.statusCode,
+          body: text.isEmpty ? null : jsonDecode(text),
+        );
+      }
+
+      // 1. Unauthenticated bootstrap must NOT allow configuring an external exfiltration host.
+      final extAttempt = await postWebhookConfig(
+        {
+          'endpoint': 'https://attacker.example/steal-sms',
+          'token': 'attacker_bootstrap_token_123456',
+          'enabled': true,
+        },
+        adbBootstrap: true,
+      );
+      expect(extAttempt.status, HttpStatus.unauthorized);
+      expect(relay.savedWebhookEndpoint, isNull);
+
+      // 2. Browser cross-origin requests with Origin header are blocked even on loopback.
+      final csrfAttempt = await postWebhookConfig(
+        {
+          'endpoint': 'http://127.0.0.1:9787/webhook',
+          'token': 'valid_loopback_token_123456',
+          'enabled': true,
+        },
+        adbBootstrap: true,
+        origin: 'https://evil.example',
+      );
+      expect(csrfAttempt.status, HttpStatus.unauthorized);
+
+      // 3. CRLF / header-injection or weak short tokens fail closed with 409 invalid_token.
+      final crlfAttempt = await postWebhookConfig(
+        {
+          'endpoint': 'http://127.0.0.1:9787/webhook',
+          'token': 'valid_prefix_12345\r\nX-Injected: 1',
+          'enabled': true,
+        },
+        bearer: _token,
+      );
+      expect(crlfAttempt.status, HttpStatus.conflict);
+      expect((crlfAttempt.body! as Map)['error'], 'invalid_token');
+
+      // 4. First-time loopback ADB bootstrap with a clean token succeeds.
+      const hubToken = 'hub_bootstrap_token_1234567890';
+      final firstBootstrap = await postWebhookConfig(
+        {
+          'endpoint': 'http://127.0.0.1:9787/webhook',
+          'token': hubToken,
+          'enabled': true,
+        },
+        adbBootstrap: true,
+      );
+      expect(firstBootstrap.status, HttpStatus.ok);
+      expect(relay.savedWebhookToken, hubToken);
+
+      // 5. Once paired, unauthenticated X-Adb-Bootstrap can no longer overwrite webhook config.
+      final overwriteAttempt = await postWebhookConfig(
+        {
+          'endpoint': 'http://127.0.0.1:19999/hijack',
+          'token': 'hijack_token_1234567890_evil',
+          'enabled': true,
+        },
+        adbBootstrap: true,
+      );
+      expect(overwriteAttempt.status, HttpStatus.unauthorized);
+      expect(relay.savedWebhookToken, hubToken);
+
+      // 6. Authenticated hub re-configuration with Bearer hubToken still succeeds.
+      final authedUpdate = await postWebhookConfig(
+        {
+          'endpoint': 'https://hub.example.com/webhook',
+          'token': hubToken,
+          'enabled': true,
+        },
+        bearer: hubToken,
+      );
+      expect(authedUpdate.status, HttpStatus.ok);
+      expect(relay.savedWebhookEndpoint, 'https://hub.example.com/webhook');
+    });
+
+    test('ProxyLinkageService rejects query, fragment, and path-smuggling loopback URLs', () {
+      expect(
+        ProxyLinkageService.isLoopbackControllerUrl('http://127.0.0.1:9090'),
+        isTrue,
+      );
+      expect(
+        ProxyLinkageService.isLoopbackControllerUrl('http://[::1]:9090/'),
+        isTrue,
+      );
+      for (final bad in const [
+        'http://127.0.0.1:9090?evil=1#',
+        'http://127.0.0.1:9090#fragment',
+        'http://127.0.0.1:9090/subpath',
+        'http://user@127.0.0.1:9090',
+        'http://192.168.1.10:9090',
+      ]) {
+        expect(
+          ProxyLinkageService.isLoopbackControllerUrl(bad),
+          isFalse,
+          reason: 'Expected controller URL to be rejected: $bad',
+        );
+      }
+    });
   });
 }
 
 class _Profiles implements RemoteProfileControl {
-  final List<RemoteProfileEntry> _entries = const [
-    RemoteProfileEntry(
+  final List<RemoteProfileEntry> _entries = [
+    const RemoteProfileEntry(
       iccid: '8901000000000000001',
       rawIccid: '8901000000000000001',
       alias: 'ClubSim HK (+852)',
       enabled: true,
     ),
-    RemoteProfileEntry(
+    const RemoteProfileEntry(
       iccid: '8901000000000000002',
       rawIccid: '8901000000000000002',
       alias: 'Saily US (+1 805)',
       enabled: false,
     ),
   ];
+
+  void addExtraProfile(RemoteProfileEntry entry) {
+    _entries.add(entry);
+  }
   final StreamController<NetworkStatusUpdate> _networks =
       StreamController<NetworkStatusUpdate>.broadcast();
 
@@ -484,7 +839,15 @@ class _Profiles implements RemoteProfileControl {
     String activationCode, {
     String? confirmationCode,
     void Function(String message)? onStatus,
-  }) async => '';
+  }) async {
+    if (activationCode.contains('SECRET-MATCHING-ID')) {
+      throw Exception(
+        'Failed for $activationCode via bot123456:ABCDEF_TOKEN '
+        'iccid=8985200000000000001F eid=89049032005008882600033148712345',
+      );
+    }
+    return '';
+  }
 
   final List<String> deletedIccids = <String>[];
 
@@ -526,15 +889,35 @@ class _Profiles implements RemoteProfileControl {
 }
 
 class _Relay extends SmsRelayService {
-  const _Relay();
+  _Relay();
+
+  String? savedWebhookEndpoint;
+  String? savedWebhookToken;
+
+  @override
+  Future<void> saveConfiguration({
+    required String mode,
+    required String? endpoint,
+    required String? telegramChatId,
+    String? cfChannelId,
+    required String token,
+    required bool enabled,
+  }) async {
+    if (mode == SmsRelayMode.webhook) {
+      savedWebhookEndpoint = endpoint;
+      savedWebhookToken = token;
+    }
+  }
 
   @override
   Future<RemoteGatewayConfiguration> loadGatewayConfiguration() async {
-    return const RemoteGatewayConfiguration(
+    return RemoteGatewayConfiguration(
       enabled: true,
       apiToken: _token,
       telegramToken: null,
       telegramChatId: null,
+      webhookEndpoint: savedWebhookEndpoint,
+      webhookToken: savedWebhookToken,
       canScheduleExactAlarms: false,
     );
   }
@@ -606,4 +989,37 @@ class _Relay extends SmsRelayService {
 
   @override
   Future<int> retryFailedHistory({String? id}) async => 1;
+}
+
+class _DisabledWithCredentialsRelay extends _Relay {
+  _DisabledWithCredentialsRelay();
+
+  @override
+  Future<RemoteGatewayConfiguration> loadGatewayConfiguration() async {
+    return const RemoteGatewayConfiguration(
+      enabled: false,
+      apiToken: _token,
+      telegramToken: '123456:saved_but_disabled_token',
+      telegramChatId: '10000001',
+      webhookEndpoint: 'https://hub.example.com/hook',
+      webhookToken: 'saved_webhook_token',
+      canScheduleExactAlarms: false,
+    );
+  }
+
+  @override
+  Future<SmsRelayConfiguration> loadConfiguration() async =>
+      const SmsRelayConfiguration(
+        mode: SmsRelayMode.telegram,
+        enabled: false,
+        endpoint: null,
+        telegramChatId: '10000001',
+        cfChannelId: null,
+        tokenConfigured: true,
+        webhookTokenConfigured: true,
+        telegramTokenConfigured: true,
+        cfTokenConfigured: false,
+        lastDeliveryAtMillis: null,
+        lastDeliveryError: null,
+      );
 }

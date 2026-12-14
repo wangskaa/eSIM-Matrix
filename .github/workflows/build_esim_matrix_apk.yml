@@ -34,7 +34,7 @@ on:
         type: boolean
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: build-esim-matrix-multi-${{ inputs.branch || github.ref }}
@@ -48,21 +48,35 @@ env:
 
 jobs:
   build-apk:
-    name: Build & 3-Cert Sign eSIM-Matrix APK
+    name: Build & Test Unsigned eSIM-Matrix APK
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    outputs:
+      version_name: ${{ steps.version.outputs.version_name }}
+      build_number: ${{ steps.version.outputs.build_number }}
+      commit_sha: ${{ steps.version.outputs.commit_sha }}
+      short_sha: ${{ steps.version.outputs.short_sha }}
+      target_ref: ${{ steps.version.outputs.target_ref }}
+      release_tag: ${{ steps.version.outputs.release_tag }}
+      release_title: ${{ steps.version.outputs.release_title }}
+      is_prerelease: ${{ steps.version.outputs.is_prerelease }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           ref: ${{ inputs.branch }}
+          persist-credentials: false
 
-      - name: Resolve build version
+      - name: Resolve & validate build version and release policy
         id: version
         env:
           INPUT_BRANCH: ${{ inputs.branch }}
           INPUT_VERSION_NAME: ${{ inputs.version_name }}
           INPUT_BUILD_NUMBER: ${{ inputs.build_number }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
         run: |
           set -euo pipefail
           PUBSPEC_VERSION="$(awk '/^version:/ { print $2; exit }' pubspec.yaml)"
@@ -84,6 +98,58 @@ jobs:
             TARGET_REF="${INPUT_BRANCH:-$GITHUB_REF_NAME}"
           fi
 
+          if [[ ! "$VERSION_NAME" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z._-]+)?$ ]]; then
+            echo "::error::Invalid version_name format: ${VERSION_NAME}" >&2
+            exit 1
+          fi
+          if [[ ! "$TARGET_REF" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]]; then
+            echo "::error::Invalid target branch/ref format: ${TARGET_REF}" >&2
+            exit 1
+          fi
+          if [ -n "$INPUT_RELEASE_TAG" ] && [[ ! "$INPUT_RELEASE_TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+            echo "::error::Invalid release_tag format: ${INPUT_RELEASE_TAG}" >&2
+            exit 1
+          fi
+
+          if [ "${GITHUB_EVENT_NAME}" = "push" ] && [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME}"
+            TITLE="eSIM-Matrix ${TAG}"
+            if [[ "$TAG" == build-* || "$TAG" == *-* ]]; then
+              IS_PRERELEASE="true"
+            else
+              IS_PRERELEASE="false"
+            fi
+          elif [ -n "$INPUT_RELEASE_TAG" ]; then
+            TAG="$INPUT_RELEASE_TAG"
+            TITLE="eSIM-Matrix ${TAG}"
+            IS_PRERELEASE="${INPUT_PRERELEASE:-true}"
+          else
+            BRANCH_SLUG="$(echo "$TARGET_REF" | tr '/ ' '--')"
+            TAG="build-${BRANCH_SLUG}"
+            TITLE="eSIM-Matrix v${VERSION_NAME} (${TARGET_REF})"
+            IS_PRERELEASE="${INPUT_PRERELEASE:-true}"
+          fi
+
+          if [ "$TAG" = "$UPDATE_FEED_TAG" ]; then
+            echo "::error::Reserved tag '${UPDATE_FEED_TAG}' cannot be used as an APK release tag" >&2
+            exit 1
+          fi
+          if [ "${GITHUB_EVENT_NAME}" != "push" ] && [ "$TARGET_REF" != "main" ]; then
+            if [[ "$TAG" == v* ]]; then
+              echo "::error::Stable v* release tags cannot be dispatched from non-main ref '${TARGET_REF}'" >&2
+              exit 1
+            fi
+            if [ "$IS_PRERELEASE" != "true" ]; then
+              echo "::error::Non-prerelease builds cannot be dispatched from non-main ref '${TARGET_REF}'" >&2
+              exit 1
+            fi
+          fi
+
+          if [[ "$TAG" == v* ]] && [ "${TAG#v}" != "$VERSION_NAME" ]; then
+            echo "::error::Stable tag '${TAG}' must match resolved version_name 'v${VERSION_NAME}'" >&2
+            exit 1
+          fi
+
           BASE_SEMVER="${VERSION_NAME%%-*}"
           DERIVED_BUILD="$PUBSPEC_BUILD"
           if [[ "$BASE_SEMVER" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
@@ -98,37 +164,52 @@ jobs:
             fi
           fi
           BUILD_NUMBER="${INPUT_BUILD_NUMBER:-$DERIVED_BUILD}"
+          if [[ ! "$BUILD_NUMBER" =~ ^[1-9][0-9]{0,7}$ ]]; then
+            echo "::error::Invalid numeric build_number: ${BUILD_NUMBER}" >&2
+            exit 1
+          fi
+          MAX_ALLOWED_BUILD=$((DERIVED_BUILD + 1000))
+          if [ -n "$INPUT_BUILD_NUMBER" ] && [ "$BUILD_NUMBER" -gt "$MAX_ALLOWED_BUILD" ]; then
+            echo "::error::build_number (${BUILD_NUMBER}) exceeds maximum allowed jump above derived build (${DERIVED_BUILD}; max ${MAX_ALLOWED_BUILD})" >&2
+            exit 1
+          fi
           COMMIT_SHA="$(git rev-parse HEAD)"
           SHORT_SHA="$(git rev-parse --short=7 HEAD)"
 
-          cat > lib/version.dart <<EOF
-          // This file is generated by CI or updated manually
-          const String kAppVersion = '${VERSION_NAME}';
-          const String kAppBuildNumber = '${BUILD_NUMBER}';
-          const String kCommitHash = '${SHORT_SHA}';
-          EOF
+          printf '%s\n' \
+            "// This file is generated by CI or updated manually" \
+            "const String kAppVersion = '${VERSION_NAME}';" \
+            "const String kAppBuildNumber = '${BUILD_NUMBER}';" \
+            "const String kCommitHash = '${SHORT_SHA}';" \
+            > lib/version.dart
 
-          echo "Resolved version: ${VERSION_NAME}+${BUILD_NUMBER} (ref=${TARGET_REF}, sha=${SHORT_SHA})"
-          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
-          echo "build_number=${BUILD_NUMBER}" >> "$GITHUB_OUTPUT"
-          echo "commit_sha=${COMMIT_SHA}" >> "$GITHUB_OUTPUT"
-          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
-          echo "target_ref=${TARGET_REF}" >> "$GITHUB_OUTPUT"
+          echo "Resolved version: ${VERSION_NAME}+${BUILD_NUMBER} (ref=${TARGET_REF}, tag=${TAG}, sha=${SHORT_SHA})"
+          {
+            echo "version_name=${VERSION_NAME}"
+            echo "build_number=${BUILD_NUMBER}"
+            echo "commit_sha=${COMMIT_SHA}"
+            echo "short_sha=${SHORT_SHA}"
+            echo "target_ref=${TARGET_REF}"
+            echo "release_tag=${TAG}"
+            echo "release_title=${TITLE}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.1
         with:
           distribution: zulu
           java-version: '17'
           cache: gradle
 
       - name: Set up Rust toolchain for Android arm64
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android
+        run: |
+          set -euo pipefail
+          rustup default stable
+          rustup target add aarch64-linux-android
 
       - name: Cache Rust Cargo & Cargokit build artifacts
-        uses: actions/cache@v4
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: |
             ~/.cargo/registry/index/
@@ -141,14 +222,14 @@ jobs:
             rust-android-arm64-
 
       - name: Set up Flutter ${{ env.FLUTTER_VERSION }}
-        uses: subosito/flutter-action@v2
+        uses: subosito/flutter-action@e938fdf56512cc96ef2f93601a5a40bde3801046 # v2.18.0
         with:
           channel: stable
           flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
 
       - name: Cache Dart pub dependencies
-        uses: actions/cache@v4
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: ~/.pub-cache
           key: pub-cache-${{ env.FLUTTER_VERSION }}-${{ hashFiles('pubspec.lock') }}
@@ -174,28 +255,13 @@ jobs:
             test/widgets/profiles_screen/remote_card_state_sync_test.dart \
             test/services/profile_proxy_binding_test.dart \
             test/services/update_feed_selection_test.dart \
-            test/services/update_feed_test.dart; do
+            test/services/update_feed_test.dart \
+            test/services/update_service_test.dart; do
             if [ -f "$extra_test" ]; then
               TEST_TARGETS="$extra_test $TEST_TARGETS"
             fi
           done
           flutter test $TEST_TARGETS
-
-      - name: Fetch public community ARA-M keystores (9eSIM & SakuraSIM)
-        run: |
-          set -euo pipefail
-          curl -fsSL "https://raw.githubusercontent.com/9esim/9eSIMCommunityKey/main/9eSIMCommunityKey.jks" \
-            -o android/app/9eSIMCommunityKey.jks
-          curl -fsSL "https://raw.githubusercontent.com/alvislin/sakurasim_key/main/sakurasim.jks" \
-            -o android/app/sakurasim.jks
-
-          # Verify all 3 certificates match official v1.4.x multi-signer digests
-          keytool -list -v -keystore android/app/community.jks -storepass CommunityKey \
-            | grep -i "C4:73:50:C7:BA:68:2B:34:A3:E5:84:A0:D5:84:63:EA:42:B1:AD:73"
-          keytool -list -v -keystore android/app/9eSIMCommunityKey.jks -storepass 147258369 \
-            | grep -i "D1:C0:F4:8B:37:0E:74:D4:EA:47:70:ED:4C:3C:D7:0A:31:98:D3:1F"
-          keytool -list -v -keystore android/app/sakurasim.jks -storepass sakurasim \
-            | grep -i "65:D0:57:18:54:AF:EC:51:9A:90:F9:2D:7C:5D:8C:F8:14:8D:A3:73"
 
       - name: Build eSIM-Matrix release APK (flavor m, arm64-v8a)
         env:
@@ -214,6 +280,9 @@ jobs:
           UNSIGNED="build/app/outputs/flutter-apk/app-m-release.apk"
           test -f "$UNSIGNED"
           unzip -Z1 "$UNSIGNED" | grep -Fx "lib/arm64-v8a/librust_lib_nlpa2.so"
+          mkdir -p build/unsigned_bundle
+          cp "$UNSIGNED" build/unsigned_bundle/app-m-release.apk
+          (cd build/unsigned_bundle && sha256sum app-m-release.apk > app-m-release.apk.sha256)
 
       - name: Run Android Kotlin unit tests
         run: |
@@ -222,21 +291,146 @@ jobs:
           chmod +x gradlew
           ./gradlew :app:testMReleaseUnitTest \
             --tests "io.github.hg552.esimmatrix.GatewayAlarmPolicyTest" \
-            --tests "io.github.hg552.esimmatrix.SmsRelayDeliveryPolicyTest"
+            --tests "io.github.hg552.esimmatrix.SmsRelayDeliveryPolicyTest" \
+            --tests "io.github.hg552.esimmatrix.ShizukuDownloadTest"
+
+      - name: Upload unsigned APK artifact for isolated signing job
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: unsigned-esim-matrix-apk
+          path: build/unsigned_bundle/*
+          retention-days: 1
+          if-no-files-found: error
+
+  sign-and-publish:
+    name: 3-Cert Sign & Publish eSIM-Matrix Release
+    needs: build-apk
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: sign-and-publish-esim-matrix-release
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - name: Sparse checkout signing metadata only
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.build-apk.outputs.commit_sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            android/app/community.jks
+            update_feed.json
+          sparse-checkout-cone-mode: false
+
+      - name: Download unsigned APK artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: unsigned-esim-matrix-apk
+          path: unsigned_bundle
+
+      - name: Verify unsigned artifact checksum
+        run: |
+          set -euo pipefail
+          (cd unsigned_bundle && sha256sum -c app-m-release.apk.sha256)
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.1
+        with:
+          distribution: zulu
+          java-version: '17'
+
+      - name: Fetch & validate ARA-M keystores (ESTK + 9eSIM + SakuraSIM)
+        env:
+          EXPECTED_9ESIM_JKS_SHA256: ${{ vars.EXPECTED_9ESIM_JKS_SHA256 }}
+          EXPECTED_SAKURASIM_JKS_SHA256: ${{ vars.EXPECTED_SAKURASIM_JKS_SHA256 }}
+          EXPECTED_SAKURASIM_CERT_SHA256: ${{ vars.EXPECTED_SAKURASIM_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          echo "1b18997c23ab5e0929d89381527be656ff761ce0367c28173bb01f0b6dc86f94  android/app/community.jks" \
+            | sha256sum -c -
+          curl --proto '=https' --tlsv1.2 --max-filesize 65536 -fsSL \
+            "https://raw.githubusercontent.com/9esim/9eSIMCommunityKey/main/9eSIMCommunityKey.jks" \
+            -o android/app/9eSIMCommunityKey.jks
+          curl --proto '=https' --tlsv1.2 --max-filesize 65536 -fsSL \
+            "https://raw.githubusercontent.com/alvislin/sakurasim_key/main/sakurasim.jks" \
+            -o android/app/sakurasim.jks
+
+          # Pre-validate binary keystore headers & optional repo-pinned file SHA-256 before keytool parses bytes
+          python3 - <<'PY'
+          import hashlib, os, re, sys
+
+          hex64 = re.compile(r"^[0-9a-f]{64}$")
+          checks = [
+              ("android/app/9eSIMCommunityKey.jks", "EXPECTED_9ESIM_JKS_SHA256"),
+              ("android/app/sakurasim.jks", "EXPECTED_SAKURASIM_JKS_SHA256"),
+          ]
+          for path, env_name in checks:
+              expected_sha256 = os.environ.get(env_name, "").strip().lower()
+              if expected_sha256 and not hex64.match(expected_sha256):
+                  sys.exit(f"Invalid 64-hex digest in {env_name}: {expected_sha256!r}")
+              data = open(path, "rb").read()
+              if not (32 <= len(data) <= 65536):
+                  sys.exit(f"Invalid keystore file size for {path}: {len(data)}")
+              is_jks = data[:4] == b"\xfe\xed\xfe\xed"
+              is_pkcs12 = data[0] == 0x30
+              if not (is_jks or is_pkcs12):
+                  sys.exit(f"Unexpected keystore magic header in {path}")
+              actual = hashlib.sha256(data).hexdigest()
+              print(f"{path} sha256={actual}")
+              if expected_sha256 and actual != expected_sha256:
+                  sys.exit(f"Keystore SHA-256 mismatch for {path}: expected {expected_sha256}, got {actual}")
+          PY
+
+          # Enforce single-entry keystores and inspect each exact signing alias
+          keytool -list -keystore android/app/9eSIMCommunityKey.jks -storepass 147258369 \
+            | grep -Fx "Your keystore contains 1 entry"
+          keytool -list -keystore android/app/sakurasim.jks -storepass sakurasim \
+            | grep -Fx "Your keystore contains 1 entry"
+
+          COMMUNITY_INFO="$(keytool -list -v -keystore android/app/community.jks -storepass CommunityKey -alias communitykey)"
+          echo "$COMMUNITY_INFO" | grep -i "41:39:27:8A:AC:CE:83:38:C0:3D:C9:A6:B0:17:2C:18:80:E0:A4:94:9F:F3:E0:52:92:C2:E7:81:76:50:26:FA"
+          echo "$COMMUNITY_INFO" | grep -i "C4:73:50:C7:BA:68:2B:34:A3:E5:84:A0:D5:84:63:EA:42:B1:AD:73"
+
+          NINE_ESIM_INFO="$(keytool -list -v -keystore android/app/9eSIMCommunityKey.jks -storepass 147258369 -alias key0)"
+          echo "$NINE_ESIM_INFO" | grep -i "69:66:00:4A:D0:16:11:65:33:5F:92:04:F8:F5:A5:2D:F4:9F:E0:68:C9:54:5C:0C:58:9C:23:22:1A:F8:D3:A4"
+          echo "$NINE_ESIM_INFO" | grep -i "D1:C0:F4:8B:37:0E:74:D4:EA:47:70:ED:4C:3C:D7:0A:31:98:D3:1F"
+
+          SAKURA_INFO="$(keytool -list -v -keystore android/app/sakurasim.jks -storepass sakurasim -alias sakurasim)"
+          echo "$SAKURA_INFO" | grep -i "65:D0:57:18:54:AF:EC:51:9A:90:F9:2D:7C:5D:8C:F8:14:8D:A3:73"
+          SAKURA_SHA256_NORM="$(echo "$SAKURA_INFO" | grep -Ei 'SHA256:[[:space:]]+([0-9A-F]{2}:){31}[0-9A-F]{2}' | head -n1 | sed -E 's/.*SHA256:[[:space:]]+//I' | tr -d ':' | tr 'A-F' 'a-f')"
+          echo "sakurasim cert sha256=${SAKURA_SHA256_NORM}"
+          # Pin both SHA-1 and the documented SHA-256 boundary (dd0dddb...eab13) from design.md,
+          # plus exact 64-hex verification when repo variable EXPECTED_SAKURASIM_CERT_SHA256 is set.
+          if [[ ! "$SAKURA_SHA256_NORM" =~ ^dd0dddb[0-9a-f]{52}eab13$ ]]; then
+            echo "::error::SakuraSIM certificate SHA-256 '${SAKURA_SHA256_NORM}' does not match pinned digest pattern" >&2
+            exit 1
+          fi
+          if [ -n "$EXPECTED_SAKURASIM_CERT_SHA256" ]; then
+            EXPECTED_SAKURA_NORM="$(echo "$EXPECTED_SAKURASIM_CERT_SHA256" | tr -d ':' | tr 'A-F' 'a-f')"
+            if [[ ! "$EXPECTED_SAKURA_NORM" =~ ^[0-9a-f]{64}$ ]] || [ "$SAKURA_SHA256_NORM" != "$EXPECTED_SAKURA_NORM" ]; then
+              echo "::error::SakuraSIM certificate SHA-256 mismatch (expected ${EXPECTED_SAKURA_NORM}, got ${SAKURA_SHA256_NORM})" >&2
+              exit 1
+            fi
+          fi
 
       - name: Sign APK with all 3 release certificates (ESTK + 9eSIM + SakuraSIM)
         id: sign
         env:
-          VERSION: ${{ steps.version.outputs.version_name }}
+          VERSION: ${{ needs.build-apk.outputs.version_name }}
+          EXPECTED_SAKURASIM_CERT_SHA256: ${{ vars.EXPECTED_SAKURASIM_CERT_SHA256 }}
         run: |
           set -euo pipefail
-          UNSIGNED="build/app/outputs/flutter-apk/app-m-release.apk"
+          UNSIGNED="unsigned_bundle/app-m-release.apk"
           mkdir -p dist
           OUT="dist/eSIM-Matrix-v${VERSION}.apk"
 
-          APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner"
-          if [ ! -x "$APKSIGNER" ]; then
-            APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n1)"
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n1 || true)"
+          if [ -z "$APKSIGNER" ] || [ ! -x "$APKSIGNER" ]; then
+            SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+            yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+            "$SDKMANAGER" 'build-tools;36.0.0'
+            APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner"
           fi
 
           "$APKSIGNER" sign \
@@ -250,48 +444,81 @@ jobs:
 
           CERTS="$("$APKSIGNER" verify --print-certs "$OUT")"
           echo "$CERTS"
+          echo "$CERTS" | grep -qi "4139278aacce8338c03dc9a6b0172c1880e0a4949ff3e05292c2e781765026fa"
+          echo "$CERTS" | grep -qi "6966004ad0161165335f9204f8f5a52df49fe068c9545c0c589c23221af8d3a4"
           echo "$CERTS" | grep -qi "c47350c7ba682b34a3e584a0d58463ea42b1ad73"
           echo "$CERTS" | grep -qi "d1c0f48b370e74d4ea4770ed4c3cd70a3198d31f"
           echo "$CERTS" | grep -qi "65d0571854afec519a90f92d7c5d8cf8148da373"
+          echo "$CERTS" | grep -Eqi "certificate SHA-256 digest:[[:space:]]+dd0dddb[0-9a-f]{52}eab13"
+          if [ -n "$EXPECTED_SAKURASIM_CERT_SHA256" ]; then
+            EXPECTED_SAKURA_NORM="$(echo "$EXPECTED_SAKURASIM_CERT_SHA256" | tr -d ':' | tr 'A-F' 'a-f')"
+            echo "$CERTS" | grep -qi "$EXPECTED_SAKURA_NORM"
+          fi
+          SHA256_COUNT="$(echo "$CERTS" | grep -ci "certificate SHA-256 digest:")"
+          if [ "$SHA256_COUNT" -ne 3 ]; then
+            echo "::error::Expected exactly 3 APK signers, found ${SHA256_COUNT}" >&2
+            exit 1
+          fi
 
           sha256sum "$OUT" | tee "dist/eSIM-Matrix-v${VERSION}.apk.sha256"
-          echo "apk_path=$OUT" >> "$GITHUB_OUTPUT"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          APK_SHA256="$(awk '{print $1}' "dist/eSIM-Matrix-v${VERSION}.apk.sha256")"
+          {
+            echo "apk_path=$OUT"
+            echo "apk_sha256=$APK_SHA256"
+            echo "version=$VERSION"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Publish direct APK to GitHub Releases
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.version.outputs.version_name }}
-          BUILD_NUMBER: ${{ steps.version.outputs.build_number }}
-          COMMIT_SHA: ${{ steps.version.outputs.commit_sha }}
-          SHORT_SHA: ${{ steps.version.outputs.short_sha }}
-          TARGET_REF: ${{ steps.version.outputs.target_ref }}
+          VERSION: ${{ needs.build-apk.outputs.version_name }}
+          BUILD_NUMBER: ${{ needs.build-apk.outputs.build_number }}
+          COMMIT_SHA: ${{ needs.build-apk.outputs.commit_sha }}
+          SHORT_SHA: ${{ needs.build-apk.outputs.short_sha }}
+          TARGET_REF: ${{ needs.build-apk.outputs.target_ref }}
+          TAG: ${{ needs.build-apk.outputs.release_tag }}
+          TITLE: ${{ needs.build-apk.outputs.release_title }}
+          IS_PRERELEASE: ${{ needs.build-apk.outputs.is_prerelease }}
           APK_PATH: ${{ steps.sign.outputs.apk_path }}
-          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
-          IS_PRERELEASE: ${{ inputs.prerelease }}
+          APK_SHA256: ${{ steps.sign.outputs.apk_sha256 }}
         run: |
           set -euo pipefail
-          if [ "${GITHUB_EVENT_NAME}" = "push" ] && [ "${GITHUB_REF_TYPE}" = "tag" ]; then
-            TAG="${GITHUB_REF_NAME}"
-            TITLE="eSIM-Matrix ${TAG}"
-            if [[ "$TAG" == build-* || "$TAG" == *-* ]]; then
-              IS_PRERELEASE="true"
-            else
-              IS_PRERELEASE="false"
-            fi
-          elif [ -n "$INPUT_RELEASE_TAG" ]; then
-            TAG="$INPUT_RELEASE_TAG"
-            TITLE="eSIM-Matrix ${TAG}"
-          else
-            BRANCH_SLUG="$(echo "$TARGET_REF" | tr '/ ' '--')"
-            TAG="build-${BRANCH_SLUG}"
-            TITLE="eSIM-Matrix v${VERSION} (${TARGET_REF})"
+          if [ "$TAG" = "$UPDATE_FEED_TAG" ]; then
+            echo "::error::Refusing to publish APK assets into reserved feed tag '${UPDATE_FEED_TAG}'" >&2
+            exit 1
           fi
-          NOTES="Version: \`${VERSION}+${BUILD_NUMBER}\` · Ref: \`${TARGET_REF}\` · Commit: \`${SHORT_SHA}\`"
+          NOTES="Version: \`${VERSION}+${BUILD_NUMBER}\` · Ref: \`${TARGET_REF}\` · Commit: \`${SHORT_SHA}\` · SHA-256: \`${APK_SHA256}\`"
 
           PRERELEASE_FLAG="--prerelease=false"
           if [ "$IS_PRERELEASE" = "true" ]; then
             PRERELEASE_FLAG="--prerelease"
+          fi
+
+          if [[ "$TAG" == v* ]]; then
+            # Always verify refs/tags/$TAG before either uploading to an existing
+            # release or calling `gh release create "$TAG"` (which would silently
+            # reuse a pre-existing git tag pointing at another commit).
+            if TAG_LOOKUP="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" -q '"\(.object.type):\(.object.sha)"' 2>&1)"; then
+              TAG_OBJ_TYPE="${TAG_LOOKUP%%:*}"
+              TAG_OBJ_SHA="${TAG_LOOKUP#*:}"
+              if [ "$TAG_OBJ_TYPE" = "tag" ] && [ -n "$TAG_OBJ_SHA" ]; then
+                RESOLVED_TAG_COMMIT="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${TAG_OBJ_SHA}" -q .object.sha 2>/dev/null || true)"
+              elif [ "$TAG_OBJ_TYPE" = "commit" ] && [ -n "$TAG_OBJ_SHA" ]; then
+                RESOLVED_TAG_COMMIT="$TAG_OBJ_SHA"
+              else
+                RESOLVED_TAG_COMMIT=""
+              fi
+              if [ -z "$RESOLVED_TAG_COMMIT" ] || [ "$RESOLVED_TAG_COMMIT" != "$COMMIT_SHA" ]; then
+                echo "::error::Refusing to publish stable tag '${TAG}': existing git tag points to '${RESOLVED_TAG_COMMIT:-unknown}', current build is '${COMMIT_SHA}'" >&2
+                exit 1
+              fi
+            elif ! echo "$TAG_LOOKUP" | grep -q "HTTP 404"; then
+              echo "::error::Failed to query git tag '${TAG}' via GitHub API: ${TAG_LOOKUP}" >&2
+              exit 1
+            elif gh release view "$TAG" >/dev/null 2>&1; then
+              echo "::error::Release '${TAG}' exists without a verifiable git tag ref" >&2
+              exit 1
+            fi
           fi
 
           if gh release view "$TAG" >/dev/null 2>&1; then
@@ -309,37 +536,77 @@ jobs:
           RELEASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
           DIRECT_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${APK_FILE}"
 
-          if [ "$IS_PRERELEASE" != "true" ]; then
-            python3 - "$VERSION" "$BUILD_NUMBER" "$RELEASE_URL" "$DIRECT_URL" "$NOTES" <<'PY' > dist/update_feed.json
-          import json, sys
-          version, build_num, release_url, download_url, notes = sys.argv[1:6]
-          payload = {
-              "android": {
-                  "multi": [
-                      {
-                          "version": version,
-                          "build": int(build_num),
-                          "url": release_url,
-                          "download_url": download_url,
-                          "changelog": f"eSIM-Matrix v{version} (build {build_num})\n\n{notes}",
-                          "signatures": [
-                              "C47350C7BA682B34A3E584A0D58463EA42B1AD73",
-                              "D1C0F48B370E74D4EA4770ED4C3CD70A3198D31F",
-                              "65D0571854AFEC519A90F92D7C5D8CF8148DA373",
-                          ],
-                      }
-                  ]
-              }
-          }
-          print(json.dumps(payload, ensure_ascii=False, indent=2))
-          PY
-
-            FEED_TAG="${UPDATE_FEED_TAG}"
-            if gh release view "$FEED_TAG" >/dev/null 2>&1; then
-              gh release upload "$FEED_TAG" dist/update_feed.json --clobber
-              gh release edit "$FEED_TAG" --target "$COMMIT_SHA" --notes "Latest: v${VERSION}+${BUILD_NUMBER} (${TAG})" --prerelease
+          ELIGIBLE_FOR_FEED="false"
+          if [ "$IS_PRERELEASE" != "true" ] && [[ "$TAG" == v* ]]; then
+            # Enforce main-branch ancestry for ALL stable feed publications
+            # (both push: tags: v* and workflow_dispatch) using GitHub Compare API.
+            ON_MAIN="$(gh api "repos/${GITHUB_REPOSITORY}/compare/main...${COMMIT_SHA}" -q 'if (.status == "identical" or .status == "behind") and (.ahead_by == 0) then "true" else "false" end' 2>/dev/null || echo "false")"
+            if [ "$ON_MAIN" = "true" ]; then
+              ELIGIBLE_FOR_FEED="true"
             else
-              gh release create "$FEED_TAG" dist/update_feed.json --target "$COMMIT_SHA" --title "App Update Feed" --notes "Latest: v${VERSION}+${BUILD_NUMBER} (${TAG})" --prerelease
+              echo "::warning::Skipping update_feed.json publish because commit ${COMMIT_SHA} is not an ancestor of main (ref=${TARGET_REF}, tag=${TAG})"
+            fi
+          elif [ "$IS_PRERELEASE" != "true" ]; then
+            echo "::warning::Skipping update_feed.json publish for non-v* tag build (ref=${TARGET_REF}, tag=${TAG})"
+          fi
+
+          if [ "$ELIGIBLE_FOR_FEED" = "true" ]; then
+            FEED_TAG="${UPDATE_FEED_TAG}"
+            EXISTING_FEED_PATH="update_feed.json"
+            mkdir -p dist/existing_feed
+            if gh release download "$FEED_TAG" --pattern "update_feed.json" --dir dist/existing_feed >/dev/null 2>&1; then
+              EXISTING_FEED_PATH="dist/existing_feed/update_feed.json"
+            fi
+
+            SHOULD_UPLOAD_FEED="$(python3 - "$EXISTING_FEED_PATH" "dist/update_feed.json" "$VERSION" "$BUILD_NUMBER" "$RELEASE_URL" "$DIRECT_URL" "$NOTES" "$APK_SHA256" <<'PY'
+          import json, os, sys
+          existing_path, out_path, version, build_num_raw, release_url, download_url, notes, apk_sha256 = sys.argv[1:9]
+          build_num = int(build_num_raw)
+          existing_entries = []
+          if os.path.isfile(existing_path):
+              try:
+                  with open(existing_path, "r", encoding="utf-8") as fh:
+                      doc = json.load(fh)
+                  raw_list = doc.get("android", {}).get("multi", [])
+                  if isinstance(raw_list, list):
+                      existing_entries = [item for item in raw_list if isinstance(item, dict)]
+              except Exception:
+                  existing_entries = []
+          existing_max = max((int(item.get("build", 0)) for item in existing_entries if isinstance(item.get("build"), int)), default=0)
+          if build_num <= existing_max:
+              sys.stderr.write(f"Skipping update_feed.json rollback: new build {build_num} <= existing build {existing_max}\n")
+              print("false")
+              sys.exit(0)
+          new_entry = {
+              "version": version,
+              "build": build_num,
+              "url": release_url,
+              "download_url": download_url,
+              "sha256": apk_sha256.lower(),
+              "changelog": f"eSIM-Matrix v{version} (build {build_num})\n\n{notes}",
+              "signatures": [
+                  "C47350C7BA682B34A3E584A0D58463EA42B1AD73",
+                  "D1C0F48B370E74D4EA4770ED4C3CD70A3198D31F",
+                  "65D0571854AFEC519A90F92D7C5D8CF8148DA373",
+              ],
+          }
+          merged = [new_entry] + [item for item in existing_entries if item.get("build") != build_num]
+          merged = merged[:20]
+          payload = {"android": {"multi": merged}}
+          with open(out_path, "w", encoding="utf-8") as fh:
+              json.dump(payload, fh, ensure_ascii=False, indent=2)
+              fh.write("\n")
+          print("true")
+          PY
+            )"
+
+            if [ "$SHOULD_UPLOAD_FEED" = "true" ]; then
+              if gh release view "$FEED_TAG" >/dev/null 2>&1; then
+                gh release upload "$FEED_TAG" dist/update_feed.json --clobber
+                gh release edit "$FEED_TAG" --target "$COMMIT_SHA" --notes "Latest: v${VERSION}+${BUILD_NUMBER} (${TAG})" --prerelease
+              else
+                gh release create "$FEED_TAG" dist/update_feed.json --target "$COMMIT_SHA" --title "App Update Feed" --notes "Latest: v${VERSION}+${BUILD_NUMBER} (${TAG})" --prerelease
+              fi
             fi
           fi
 
@@ -347,5 +614,6 @@ jobs:
             echo "### 直接下载 APK（无需解压）"
             echo "- [${APK_FILE}](${DIRECT_URL})"
             echo "- Version: \`${VERSION}+${BUILD_NUMBER}\` · Ref: \`${TARGET_REF}\` · Commit: \`${SHORT_SHA}\`"
+            echo "- SHA-256: \`${APK_SHA256}\`"
             echo "- Update Feed: \`${UPDATE_FEED_URL}\`"
           } >> "$GITHUB_STEP_SUMMARY"

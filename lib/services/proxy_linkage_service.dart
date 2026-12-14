@@ -144,6 +144,7 @@ class ProxyLinkageService {
         _clientFactory = clientFactory ?? HttpClient.new;
 
   static final Logger _log = Logger('ProxyLinkageService');
+  static const int maxControllerResponseBytes = 2 * 1024 * 1024;
 
   String _controllerUrl;
   String? _secret;
@@ -169,6 +170,47 @@ class ProxyLinkageService {
     }
   }
 
+  static String normalizeControllerUrl(String raw) => _normalizeUrl(raw);
+
+  /// Whether [raw] points strictly to a local loopback Clash/Mihomo/sing-box
+  /// External Controller (`127.0.0.0/8`, `::1`, or `localhost`) with no path,
+  /// query, fragment, or userInfo components.
+  static bool isLoopbackControllerUrl(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty ||
+        trimmed.contains('\\') ||
+        trimmed.contains('?') ||
+        trimmed.contains('#') ||
+        trimmed.contains('\r') ||
+        trimmed.contains('\n')) {
+      return false;
+    }
+    final uri = Uri.tryParse(_normalizeUrl(trimmed));
+    if (uri == null ||
+        !uri.hasAuthority ||
+        uri.userInfo.isNotEmpty ||
+        uri.hasQuery ||
+        uri.hasFragment ||
+        (uri.path.isNotEmpty && uri.path != '/')) {
+      return false;
+    }
+    if (uri.hasPort && (uri.port < 1 || uri.port > 65535)) {
+      return false;
+    }
+    final scheme = uri.scheme.toLowerCase();
+    if (scheme != 'http' && scheme != 'https') return false;
+    var host = uri.host.toLowerCase();
+    if (host.startsWith('[') && host.endsWith(']')) {
+      host = host.substring(1, host.length - 1);
+    }
+    if (host == 'localhost' || host == '::1' || host == '0:0:0:0:0:0:0:1') {
+      return true;
+    }
+    return RegExp(
+      r'^127(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$',
+    ).hasMatch(host);
+  }
+
   static String _normalizeUrl(String raw) {
     var url = raw.trim();
     if (!url.startsWith('http://') && !url.startsWith('https://')) {
@@ -190,9 +232,17 @@ class ProxyLinkageService {
     String path, {
     String? body,
   }) async {
+    if (!isLoopbackControllerUrl(_controllerUrl)) {
+      throw const SocketException('non_loopback_controller_blocked');
+    }
+    if (_secret != null &&
+        (_secret!.contains('\r') || _secret!.contains('\n'))) {
+      throw const FormatException('invalid_controller_secret');
+    }
     final client = _client ??= (_clientFactory()..connectionTimeout = _timeout);
     final uri = _endpoint(path);
     final request = await client.openUrl(method, uri).timeout(_timeout);
+    request.followRedirects = false;
     request.headers.set(HttpHeaders.acceptHeader, 'application/json');
     if (_secret != null && _secret!.isNotEmpty) {
       request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $_secret');
@@ -206,12 +256,30 @@ class ProxyLinkageService {
     return request;
   }
 
+  Future<String> _readBoundedUtf8(
+    HttpClientResponse response,
+    Duration timeout,
+  ) async {
+    final builder = BytesBuilder(copy: false);
+    await for (final chunk in response.timeout(timeout)) {
+      if (builder.length + chunk.length > maxControllerResponseBytes) {
+        try {
+          final socket = await response.detachSocket();
+          socket.destroy();
+        } catch (_) {}
+        throw const HttpException('controller_response_too_large');
+      }
+      builder.add(chunk);
+    }
+    return utf8.decode(builder.takeBytes());
+  }
+
   /// Tests connectivity with the external controller.
   Future<({bool alive, String? version, String? error})> testConnection() async {
     try {
       final req = await _prepareRequest('GET', '/version');
       final res = await req.close().timeout(_timeout);
-      final bodyStr = await utf8.decodeStream(res).timeout(_timeout);
+      final bodyStr = await _readBoundedUtf8(res, _timeout);
       if (res.statusCode == HttpStatus.ok) {
         try {
           final json = jsonDecode(bodyStr) as Map<String, dynamic>;
@@ -241,7 +309,7 @@ class ProxyLinkageService {
         _log.warning('GET /proxies returned ${res.statusCode}');
         return null;
       }
-      final bodyStr = await utf8.decodeStream(res).timeout(_timeout);
+      final bodyStr = await _readBoundedUtf8(res, _timeout);
       final json = jsonDecode(bodyStr);
       if (json is Map<String, dynamic> && json['proxies'] is Map) {
         return json['proxies'] as Map<String, dynamic>;
@@ -279,7 +347,7 @@ class ProxyLinkageService {
         await res.drain<void>().timeout(_timeout);
         return null;
       }
-      final bodyStr = await utf8.decodeStream(res).timeout(_timeout);
+      final bodyStr = await _readBoundedUtf8(res, _timeout);
       final json = jsonDecode(bodyStr);
       if (json is Map<String, dynamic>) {
         return ProxyGroupInfo.fromJson(groupName, json);
@@ -336,7 +404,7 @@ class ProxyLinkageService {
           '&timeout=${timeout.inMilliseconds}';
       final req = await _prepareRequest('GET', path);
       final res = await req.close().timeout(timeout + const Duration(seconds: 2));
-      final bodyStr = await utf8.decodeStream(res).timeout(timeout);
+      final bodyStr = await _readBoundedUtf8(res, timeout);
       final json = jsonDecode(bodyStr);
       if (json is Map<String, dynamic> && json['delay'] is num) {
         return (json['delay'] as num).toInt();
@@ -396,7 +464,7 @@ class ProxyLinkageService {
           currentNode: nodeName,
         );
       } else {
-        final errBody = await utf8.decodeStream(res).timeout(_timeout).catchError((_) => '');
+        final errBody = await _readBoundedUtf8(res, _timeout).catchError((_) => '');
         _log.warning('Failed to select node $nodeName in $groupName: ${res.statusCode} $errBody');
         return ProxySwitchResult(
           success: false,

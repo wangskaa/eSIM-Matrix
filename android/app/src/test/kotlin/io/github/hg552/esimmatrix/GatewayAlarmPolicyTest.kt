@@ -124,4 +124,26 @@ class GatewayAlarmPolicyTest {
             blocked,
         )
     }
+
+    @Test
+    fun isServiceConfiguredToRunRequiresExplicitlyEnabledFeature() {
+        assertFalse(
+            GatewayBootReceiver.isServiceConfiguredToRun(
+                gatewayEnabled = false,
+                smsEnabled = false,
+            ),
+        )
+        assertTrue(
+            GatewayBootReceiver.isServiceConfiguredToRun(
+                gatewayEnabled = true,
+                smsEnabled = false,
+            ),
+        )
+        assertTrue(
+            GatewayBootReceiver.isServiceConfiguredToRun(
+                gatewayEnabled = false,
+                smsEnabled = true,
+            ),
+        )
+    }
 }

@@ -10,6 +10,20 @@ internal class GatewayBootReceiver : BroadcastReceiver() {
         private const val TAG = "GatewayBootReceiver"
         private const val ACTION_QUICKBOOT_POWERON = "android.intent.action.QUICKBOOT_POWERON"
         private const val ACTION_HTC_QUICKBOOT_POWERON = "com.htc.intent.action.QUICKBOOT_POWERON"
+
+        internal fun isServiceConfiguredToRun(
+            gatewayEnabled: Boolean,
+            smsEnabled: Boolean,
+        ): Boolean = gatewayEnabled || smsEnabled
+
+        fun shouldStartBackgroundService(context: Context): Boolean = runCatching {
+            val gateway = SmsRelayStore.loadGateway(context)
+            val sms = SmsRelayStore.load(context)
+            isServiceConfiguredToRun(
+                gatewayEnabled = gateway.enabled,
+                smsEnabled = sms.enabled,
+            )
+        }.getOrDefault(false)
     }
 
     override fun onReceive(context: Context, intent: Intent?) {
@@ -23,16 +37,32 @@ internal class GatewayBootReceiver : BroadcastReceiver() {
         if (!isBoot) return
 
         Log.i(TAG, "Boot/restart broadcast received: $action")
-        val shouldStart = runCatching {
-            val gateway = SmsRelayStore.loadGateway(context)
-            val sms = SmsRelayStore.load(context)
-            gateway.enabled || sms.enabled ||
-                (!sms.telegramToken.isNullOrBlank() && !sms.telegramChatId.isNullOrBlank())
-        }.getOrDefault(true)
-
-        if (shouldStart) {
+        if (action == Intent.ACTION_MY_PACKAGE_REPLACED) {
+            runCatching {
+                val updateCacheDir = java.io.File(context.cacheDir, "app_updates")
+                updateCacheDir.listFiles()?.forEach { file ->
+                    file.setWritable(true)
+                    file.delete()
+                }
+            }
+        }
+        if (shouldStartBackgroundService(context)) {
             Log.i(TAG, "Initiating RemoteGatewayForegroundService recovery")
-            RemoteGatewayForegroundService.start(context, RemoteGatewayForegroundService.ACTION_RECOVER)
+            GatewayAlarmPolicy.startRecoverySafely(
+                startForegroundRecovery = {
+                    RemoteGatewayForegroundService.start(
+                        context,
+                        RemoteGatewayForegroundService.ACTION_RECOVER,
+                    )
+                },
+                onBlocked = { error ->
+                    Log.w(
+                        TAG,
+                        "Boot/replace foreground service start not allowed",
+                        error,
+                    )
+                },
+            )
         }
     }
 }
