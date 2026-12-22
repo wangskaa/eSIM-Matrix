@@ -41,13 +41,13 @@ class UpdateService {
   static final Logger _log = Logger('UpdateService');
   static const int maxFeedBytes = 512 * 1024;
   static const Duration _feedRequestTimeout = Duration(seconds: 15);
-  static const String _defaultGithubRepoPrefix = '/hg552/esim-matrix/';
+  static const String _defaultGithubRepoPrefix = '/wangskaa/esim-matrix/';
 
   final http.Client? _httpClient;
 
   /// Direct GitHub Releases fallback feed (canonical source published by CI).
   static const String fallbackGithubFeedUrl =
-      'https://github.com/hg552/eSIM-Matrix/releases/download/update-feed/update_feed.json';
+      'https://github.com/wangskaa/eSIM-Matrix/releases/download/update-feed/update_feed.json';
 
   /// Set with `--dart-define=APP_UPDATE_FEED_URL=...` at build time.
   static const String _configuredConfigUrl = String.fromEnvironment(
@@ -463,7 +463,7 @@ class UpdateService {
         if ((downloadHost == cdnHost || downloadHost == defaultCdnHost) &&
             downloadUri.path.startsWith('/releases/download/')) {
           final derived =
-              'https://github.com/hg552/eSIM-Matrix${downloadUri.path}';
+              'https://github.com/wangskaa/eSIM-Matrix${downloadUri.path}';
           if (isTrustedUpdateUrl(derived, forAndroidApk: true)) {
             fallbackDownloadUrl = derived;
             fallbackFeedUrl = fallbackGithubFeedUrl;

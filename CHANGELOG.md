@@ -2,6 +2,37 @@
 
 All notable changes to **eSIM-Matrix** (formerly eUICC-Nexus, based on upstream NekokoLPA2) are documented in this file.
 
+## [v2.0.0] - 2026-12-22 (`2.0.0+200`)
+
+> **架构与可靠性大版本升级**：自建边缘加速 CDN 与去外部强依赖、Cloudflare SMS 隧道零限流重构、Android 12–16（API 36）全链路兼容性与安全加固，以及三轮全仓深度审计零回归优化。
+
+### 🌐 自建边缘加速 CDN & 去第三方强依赖
+- **新增自建 Cloudflare Edge CDN Worker（`esim-cdn.758777.xyz`）**：零 KV 零存储，依托 Cloudflare 全球边缘缓存加速运营商图标、国家国旗、`update_feed.json` 与 Release APK 下载；严格路由白名单与路径穿越拦截，支持 `Range` / `206` 断点续传、`ETag` / `304` 协商缓存、查询参数缓存键归一化、含 `+` 号标签与小写国旗 Hex 自动兼容。
+- **应用内更新与图标双源自动兜底**：运营商图标、国旗、更新源与 Android APK 下载均优先走自建边缘 CDN，异常时自动无缝回退至 GitHub Releases / 上游源，同时保持每条候选下载链路的 HTTPS 信任校验、64 位 SHA-256 与三证书签名校验不降级。
+- **离线本地字体与本地 Web SDK**：内置 `Noto Sans SC` 与 `JetBrains Mono` 字体并移除未使用的 `google_fonts` 依赖，彻底消除首屏外网拉字体卡顿；Web 端本地化托管 `webusb-apdu.js`，并支持通过 `--dart-define=WEB_RSP_PROXY_URL` / `WEB_TS43_PROXY_URL` 自定义代理。
+
+### 📡 Cloudflare SMS 端到端加密隧道架构升级（`sms-kv.758777.xyz`）
+- **全面升级至 ES Modules 架构**：支持自建域名与独立 KV 绑定，并默认切换至 `https://sms-kv.758777.xyz`。
+- **彻底解决突发短信写入冲突与 KV 限流**：改用逐条不可变消息键 `m2:<channel>:<reverseTs>_<id>`（附带 metadata 一次 `list()` 拉取全部消息并向下兼容旧 `msgs:` 数据），同秒多条验证码并发推送不再触发 KV 1 次/秒限流或覆盖丢消息；`auth:` 通道所有权 TTL 刷新节流至 24 小时一次，大幅节省免费额度。
+- **修复 Web 面板多项体验问题**：修复模板字符串中 `\b` 转义导致中文短信验证码无法提取的缺陷；修复错误 JSON 未返回 `400`、未配置 KV 时未 fail-closed 返回 `503` 及跨请求 SSE 流异常；补齐轮询到账提醒与设备离线心跳状态更新。
+- **短信转发页与通话转发修复**：独立持久化 `cfEndpoint` 避免切换投递目标 Tab 覆盖端点；修复来电隐藏号码场景下误跳过转发的竞争条件；限制 Webhook / Worker 响应读取上限防止异常响应耗尽内存。
+
+### 🛡️ Android 12–16（API 36）深度兼容与底层稳定性修复
+- **修复 Android 导出 SQLite 数据库报 `Permission denied`**：`DatabaseTransferService` 的原子快照临时目录由 `Directory.systemTemp` 改为应用私有数据库目录，彻底解决 Android 16 下备份导出失败问题。
+- **修复 Android 11–16 短信收件箱种子查询与前台服务限制**：`RemoteGatewayForegroundService` 适配 `ContentResolver.QUERY_ARG_LIMIT`，避免高版本 Android 抛出 `Invalid token LIMIT`；后台恢复服务统一受 `ForegroundServiceStartNotAllowedException` 安全保护。
+- **修复 Android 13–16 广播与 USB CCID 兼容性**：`NetworkStatusPlugin` 补齐 `RECEIVER_NOT_EXPORTED` 标志；USB CCID 读卡器补齐 Android 12+ `PendingIntent` 包名与 `FLAG_MUTABLE` 标志、将阻塞式 USB `bulkTransfer` 移出主线程避免 ANR、修复热插拔缓存与下电响应消费，并同步加固 macOS Swift CCID 插件。
+- **OMAPI / Shizuku / QRTR / BLE / OTBridge 全链路加固**：修复 OMAPI `RebootRequired` 异常被吞、Shizuku 虚拟定位会话代际竞争、QRTR 解绑同步等待、VoWiFi 流资源释放与低版本 `waitFor` 兼容、OTBridge 失效通道复用与策略泄漏、以及 Android/iOS BLE 断开清理与 `NSTimer` 循环引用。
+
+### ⚙️ 远程网关、Flutter UI、工具链与 CI/CD 改进
+- **远程网关 & Telegram 远控加固**：`RemoteGatewayService` 新增启停生命周期串行队列防并发竞态，统一为 Telegram / Webhook HTTP 请求补齐超时中止释放套接字，主卡判断严格按 ICCID 匹配，`TelegramRegistry` 增设订阅数量与显示名上限；Web 面板 `401` 时自动停止后台轮询。
+- **Flutter UI 生命周期与性能**：修复批量下载切页状态丢失、TS.43 页面卸载后崩溃、VoWiFi 后台每秒整页重绘（改为独立倒计时组件并受 `TickerMode` 节流）及 9 处异步 `mounted` 保护；`ConnectivityService` 仅探测 HTTPS 端点；`OperatorIconService` 增加失败缓存与并发请求去重。
+- **`esim-hub` / `update-service` / CI 升级**：加固 Go 控制中心与更新服务稳定性；GitHub Actions 发布流程升级为自动从 `CHANGELOG.md`（及 Annotated Tag）生成完整 Release 说明并同步写入 `update_feed.json`。
+
+### ✅ 实测验证
+- **自动化回归**：`dart analyze` 零告警、Flutter 全量 `1,069` 项单元测试、Android Gradle `:app:testMReleaseUnitTest`、OTBridge Gradle 单测、Node & Python 脚本测试全数通过。
+- **线上基础设施**：`esim-cdn.758777.xyz`（Edge CDN）与 `sms-kv.758777.xyz`（E2EE SMS 隧道）均已通过 Wrangler 正式部署并完成端到端实测。
+- **真机全流程验收**：小米 14（Android 16 / API 36）从旧版无缝覆盖升级至 `2.0.0 (build 200)`，冷启动 `308ms`，实体 ESTKme eUICC 读卡、APDU 日志脱敏、自建 CDN 图标/国旗、本地字体、SQLite 数据库导出、网络状态、远程网关鉴权、Telegram 实测推送与前后台切换均一次通过，全程 Logcat 零异常。
+
 ## [v1.4.1] - 2026-11-07 (`1.4.1+141`)
 
 ### 🔍 读卡器诊断不再静默失败 (Reader discovery now explains itself)

@@ -22,13 +22,13 @@ void main() {
     test('pins trusted GitHub URLs to the project releases path', () {
       expect(
         UpdateService.isTrustedUpdateUrl(
-          'https://github.com/hg552/eSIM-Matrix/releases/tag/v1.4.8',
+          'https://github.com/wangskaa/eSIM-Matrix/releases/tag/v1.4.8',
         ),
         isTrue,
       );
       expect(
         UpdateService.isTrustedUpdateUrl(
-          'https://github.com/hg552/eSIM-Matrix/releases/download/v1.4.8/eSIM-Matrix-v1.4.8.apk',
+          'https://github.com/wangskaa/eSIM-Matrix/releases/download/v1.4.8/eSIM-Matrix-v1.4.8.apk',
           forAndroidApk: true,
         ),
         isTrue,
@@ -36,8 +36,8 @@ void main() {
       for (final bad in const [
         'https://github.com/attacker/eSIM-Matrix/releases/download/v1.4.8/evil.apk',
         'https://raw.githubusercontent.com/attacker/repo/main/evil.apk',
-        'https://github.com/hg552/eSIM-Matrix/releases/download/../other/evil.apk',
-        'https://github.com/hg552/eSIM-Matrix/releases/tag/v1.4.8',
+        'https://github.com/wangskaa/eSIM-Matrix/releases/download/../other/evil.apk',
+        'https://github.com/wangskaa/eSIM-Matrix/releases/tag/v1.4.8',
         'http://github.com/hg552/eSIM-Matrix/releases/download/v1.4.8/app.apk',
         'https://user@github.com/hg552/eSIM-Matrix/releases/download/v1.4.8/app.apk',
       ]) {
@@ -54,9 +54,9 @@ void main() {
       final missingSha = service.mapToUpdateInfoForTesting({
         'version': '1.4.8',
         'build': 148,
-        'url': 'https://github.com/hg552/eSIM-Matrix/releases/tag/v1.4.8',
+        'url': 'https://github.com/wangskaa/eSIM-Matrix/releases/tag/v1.4.8',
         'download_url':
-            'https://github.com/hg552/eSIM-Matrix/releases/download/v1.4.8/eSIM-Matrix-v1.4.8.apk',
+            'https://github.com/wangskaa/eSIM-Matrix/releases/download/v1.4.8/eSIM-Matrix-v1.4.8.apk',
       }, isAndroid: true);
       expect(missingSha, isNull);
 
@@ -73,9 +73,9 @@ void main() {
       final valid = service.mapToUpdateInfoForTesting({
         'version': '1.4.8',
         'build': 148,
-        'url': 'https://github.com/hg552/eSIM-Matrix/releases/tag/v1.4.8',
+        'url': 'https://github.com/wangskaa/eSIM-Matrix/releases/tag/v1.4.8',
         'download_url':
-            'https://github.com/hg552/eSIM-Matrix/releases/download/v1.4.8/eSIM-Matrix-v1.4.8.apk',
+            'https://github.com/wangskaa/eSIM-Matrix/releases/download/v1.4.8/eSIM-Matrix-v1.4.8.apk',
         'sha256': validSha256.toUpperCase(),
       }, isAndroid: true);
       expect(valid, isNotNull);
@@ -85,7 +85,7 @@ void main() {
       final desktop = service.mapToUpdateInfoForTesting({
         'version': '1.4.8',
         'build': 148,
-        'url': 'https://github.com/hg552/eSIM-Matrix/releases/tag/v1.4.8',
+        'url': 'https://github.com/wangskaa/eSIM-Matrix/releases/tag/v1.4.8',
       }, isAndroid: false);
       expect(desktop, isNotNull);
       expect(desktop!.sha256, isNull);
@@ -103,7 +103,7 @@ void main() {
       });
       final service = UpdateService(httpClient: oversizedClient);
       final body = await service.fetchFeedBodyForTesting(
-        Uri.parse('https://github.com/hg552/eSIM-Matrix/releases/download/update-feed/update_feed.json'),
+        Uri.parse('https://github.com/wangskaa/eSIM-Matrix/releases/download/update-feed/update_feed.json'),
       );
       expect(body, isNull);
 
@@ -115,14 +115,14 @@ void main() {
       });
       final okService = UpdateService(httpClient: validClient);
       final okBody = await okService.fetchFeedBodyForTesting(
-        Uri.parse('https://github.com/hg552/eSIM-Matrix/releases/download/update-feed/update_feed.json'),
+        Uri.parse('https://github.com/wangskaa/eSIM-Matrix/releases/download/update-feed/update_feed.json'),
       );
       expect(okBody, '{"android":{}}');
     });
 
     test('follows trusted GitHub CDN HTTPS redirects and blocks cleartext or foreign redirects', () async {
       final feedUri = Uri.parse(
-        'https://github.com/hg552/eSIM-Matrix/releases/download/update-feed/update_feed.json',
+        'https://github.com/wangskaa/eSIM-Matrix/releases/download/update-feed/update_feed.json',
       );
       final cdnFollowSeen = <Uri>[];
       final cdnRedirectClient = _StreamingMockClient((req) async {
@@ -205,7 +205,7 @@ void main() {
         {
           'version': '1.4.8',
           'build': 100,
-          'url': 'https://github.com/hg552/eSIM-Matrix/releases/tag/v1.4.8',
+          'url': 'https://github.com/wangskaa/eSIM-Matrix/releases/tag/v1.4.8',
           'download_url':
               'https://esim-cdn.758777.xyz/releases/download/v1.4.8/eSIM-Matrix-v1.4.8.apk',
           'sha256':
@@ -217,7 +217,7 @@ void main() {
       expect(cdnInfo, isNotNull);
       expect(
         cdnInfo!.fallbackDownloadUrl,
-        'https://github.com/hg552/eSIM-Matrix/releases/download/v1.4.8/eSIM-Matrix-v1.4.8.apk',
+        'https://github.com/wangskaa/eSIM-Matrix/releases/download/v1.4.8/eSIM-Matrix-v1.4.8.apk',
       );
       expect(cdnInfo.fallbackFeedUrl, UpdateService.fallbackGithubFeedUrl);
 
@@ -225,9 +225,9 @@ void main() {
         {
           'version': '1.4.8',
           'build': 100,
-          'url': 'https://github.com/hg552/eSIM-Matrix/releases/tag/v1.4.8',
+          'url': 'https://github.com/wangskaa/eSIM-Matrix/releases/tag/v1.4.8',
           'download_url':
-              'https://github.com/hg552/eSIM-Matrix/releases/download/v1.4.8/eSIM-Matrix-v1.4.8.apk',
+              'https://github.com/wangskaa/eSIM-Matrix/releases/download/v1.4.8/eSIM-Matrix-v1.4.8.apk',
           'sha256':
               '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
         },

@@ -322,6 +322,7 @@ jobs:
           sparse-checkout: |
             android/app/community.jks
             update_feed.json
+            CHANGELOG.md
           sparse-checkout-cone-mode: false
 
       - name: Download unsigned APK artifact
@@ -488,13 +489,14 @@ jobs:
             echo "::error::Refusing to publish APK assets into reserved feed tag '${UPDATE_FEED_TAG}'" >&2
             exit 1
           fi
-          NOTES="Version: \`${VERSION}+${BUILD_NUMBER}\` · Ref: \`${TARGET_REF}\` · Commit: \`${SHORT_SHA}\` · SHA-256: \`${APK_SHA256}\`"
+          METADATA_LINE="Version: \`${VERSION}+${BUILD_NUMBER}\` · Ref: \`${TARGET_REF}\` · Commit: \`${SHORT_SHA}\` · SHA-256: \`${APK_SHA256}\`"
 
           PRERELEASE_FLAG="--prerelease=false"
           if [ "$IS_PRERELEASE" = "true" ]; then
             PRERELEASE_FLAG="--prerelease"
           fi
 
+          TAG_ANNOTATION_MESSAGE=""
           if [[ "$TAG" == v* ]]; then
             # Always verify refs/tags/$TAG before either uploading to an existing
             # release or calling `gh release create "$TAG"` (which would silently
@@ -504,6 +506,7 @@ jobs:
               TAG_OBJ_SHA="${TAG_LOOKUP#*:}"
               if [ "$TAG_OBJ_TYPE" = "tag" ] && [ -n "$TAG_OBJ_SHA" ]; then
                 RESOLVED_TAG_COMMIT="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${TAG_OBJ_SHA}" -q .object.sha 2>/dev/null || true)"
+                TAG_ANNOTATION_MESSAGE="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${TAG_OBJ_SHA}" -q .message 2>/dev/null || true)"
               elif [ "$TAG_OBJ_TYPE" = "commit" ] && [ -n "$TAG_OBJ_SHA" ]; then
                 RESOLVED_TAG_COMMIT="$TAG_OBJ_SHA"
               else
@@ -522,14 +525,51 @@ jobs:
             fi
           fi
 
+          # Build rich release notes from CHANGELOG.md (matching ## [vX.Y.Z] or ## [TAG]),
+          # falling back to the annotated git tag message, plus a build metadata footer.
+          TAG_ANNOTATION_MESSAGE="$TAG_ANNOTATION_MESSAGE" \
+          python3 - "CHANGELOG.md" "dist/release_notes.md" "dist/feed_changelog.txt" "$VERSION" "$TAG" "$METADATA_LINE" "$UPDATE_FEED_URL" <<'PY'
+          import os, re, sys
+
+          changelog_path, notes_out, feed_out, version, tag, meta_line, feed_url = sys.argv[1:8]
+          tag_msg = (os.environ.get("TAG_ANNOTATION_MESSAGE") or "").strip()
+
+          section_body = ""
+          if os.path.isfile(changelog_path):
+              raw = open(changelog_path, "r", encoding="utf-8").read().replace("\r\n", "\n")
+              candidates = [f"v{version}", version, tag]
+              for cand in candidates:
+                  pat = re.compile(
+                      rf"^##\s+\[?{re.escape(cand)}\]?[^\n]*\n(.*?)(?=^##\s+|\Z)",
+                      re.MULTILINE | re.DOTALL,
+                  )
+                  m = pat.search(raw)
+                  if m and m.group(1).strip():
+                      section_body = m.group(1).strip()
+                      break
+
+          body = section_body or tag_msg
+          if body:
+              full_notes = f"{body}\n\n---\n\n{meta_line}\n\nUpdate Feed: `{feed_url}`\n"
+              feed_text = f"eSIM-Matrix v{version} (build {os.environ.get('BUILD_NUMBER', '')})\n\n{body}"
+          else:
+              full_notes = f"{meta_line}\n"
+              feed_text = f"eSIM-Matrix v{version} (build {os.environ.get('BUILD_NUMBER', '')})\n\n{meta_line}"
+
+          with open(notes_out, "w", encoding="utf-8") as fh:
+              fh.write(full_notes)
+          with open(feed_out, "w", encoding="utf-8") as fh:
+              fh.write(feed_text)
+          PY
+
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber
-            gh release edit "$TAG" --target "$COMMIT_SHA" --title "$TITLE" --notes "$NOTES" "$PRERELEASE_FLAG"
+            gh release upload "$TAG" dist/eSIM-Matrix-v*.apk dist/eSIM-Matrix-v*.apk.sha256 --clobber
+            gh release edit "$TAG" --target "$COMMIT_SHA" --title "$TITLE" --notes-file dist/release_notes.md "$PRERELEASE_FLAG"
           else
             if [ "$IS_PRERELEASE" = "true" ]; then
-              gh release create "$TAG" dist/* --target "$COMMIT_SHA" --title "$TITLE" --notes "$NOTES" --prerelease
+              gh release create "$TAG" dist/eSIM-Matrix-v*.apk dist/eSIM-Matrix-v*.apk.sha256 --target "$COMMIT_SHA" --title "$TITLE" --notes-file dist/release_notes.md --prerelease
             else
-              gh release create "$TAG" dist/* --target "$COMMIT_SHA" --title "$TITLE" --notes "$NOTES"
+              gh release create "$TAG" dist/eSIM-Matrix-v*.apk dist/eSIM-Matrix-v*.apk.sha256 --target "$COMMIT_SHA" --title "$TITLE" --notes-file dist/release_notes.md
             fi
           fi
 
@@ -565,10 +605,15 @@ jobs:
               EXISTING_FEED_PATH="dist/existing_feed/update_feed.json"
             fi
 
-            SHOULD_UPLOAD_FEED="$(python3 - "$EXISTING_FEED_PATH" "dist/update_feed.json" "$VERSION" "$BUILD_NUMBER" "$RELEASE_URL" "$DIRECT_URL" "$NOTES" "$APK_SHA256" <<'PY'
+            SHOULD_UPLOAD_FEED="$(python3 - "$EXISTING_FEED_PATH" "dist/update_feed.json" "$VERSION" "$BUILD_NUMBER" "$RELEASE_URL" "$DIRECT_URL" "dist/feed_changelog.txt" "$APK_SHA256" <<'PY'
           import json, os, re, sys
-          existing_path, out_path, version, build_num_raw, release_url, download_url, notes, apk_sha256 = sys.argv[1:9]
+          existing_path, out_path, version, build_num_raw, release_url, download_url, changelog_file, apk_sha256 = sys.argv[1:9]
           build_num = int(build_num_raw)
+          changelog_text = ""
+          if os.path.isfile(changelog_file):
+              changelog_text = open(changelog_file, "r", encoding="utf-8").read().strip()
+          if not changelog_text:
+              changelog_text = f"eSIM-Matrix v{version} (build {build_num})"
           existing_entries = []
           if os.path.isfile(existing_path):
               try:
@@ -598,7 +643,7 @@ jobs:
               "url": release_url,
               "download_url": download_url,
               "sha256": apk_sha256.lower(),
-              "changelog": f"eSIM-Matrix v{version} (build {build_num})\n\n{notes}",
+              "changelog": changelog_text,
               "signatures": [
                   "C47350C7BA682B34A3E584A0D58463EA42B1AD73",
                   "D1C0F48B370E74D4EA4770ED4C3CD70A3198D31F",

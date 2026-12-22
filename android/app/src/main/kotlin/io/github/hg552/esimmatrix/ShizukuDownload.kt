@@ -45,7 +45,7 @@ internal object ShizukuDownload {
     /** Upper bound for full eSIM-Matrix update APKs (Flutter + Rust + assets). */
     const val MAX_APP_UPDATE_APK_BYTES = 160_000_000L
 
-    private const val DEFAULT_APP_UPDATE_REPO_PREFIX = "/hg552/esim-matrix/"
+    private const val DEFAULT_APP_UPDATE_REPO_PREFIX = "/wangskaa/esim-matrix/"
 
     private val CDN_REDIRECT_HOSTS: Set<String> =
         setOf(

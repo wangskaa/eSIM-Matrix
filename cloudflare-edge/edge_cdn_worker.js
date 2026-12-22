@@ -10,14 +10,14 @@
  *   GET       /catalog/<3-digit-mcc>.toml         -> operator-icons.pages.dev (12h cache)
  *   GET       /icons/<scope>/<name>.png           -> operator-icons.pages.dev (30d cache)
  *   GET       /flags/u<hex>_u<hex>.png            -> static.toss.im 2d-emojis (30d cache)
- *   GET|HEAD  /update_feed.json                   -> github.com/hg552/eSIM-Matrix update-feed (5m cache, rewrites APK URLs to this origin)
- *   GET|HEAD  /releases/download/<tag>/<asset>    -> github.com/hg552/eSIM-Matrix releases (24h cache)
+ *   GET|HEAD  /update_feed.json                   -> github.com/wangskaa/eSIM-Matrix update-feed (5m cache, rewrites APK URLs to this origin)
+ *   GET|HEAD  /releases/download/<tag>/<asset>    -> github.com/wangskaa/eSIM-Matrix releases (24h cache)
  */
 
-const GITHUB_OWNER = 'hg552';
+const GITHUB_OWNER = 'wangskaa';
 const GITHUB_REPO = 'eSIM-Matrix';
 const GITHUB_RELEASE_PREFIX = `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases/download/`;
-const GITHUB_RELEASE_PREFIX_RE = /^https:\/\/github\.com\/hg552\/esim-matrix\/releases\/download\//i;
+const GITHUB_RELEASE_PREFIX_RE = /^https:\/\/github\.com\/wangskaa\/esim-matrix\/releases\/download\//i;
 const GITHUB_FEED_URL = `${GITHUB_RELEASE_PREFIX}update-feed/update_feed.json`;
 const OPERATOR_ICONS_ORIGIN = 'https://operator-icons.pages.dev';
 const FLAGS_UPSTREAM_PREFIX = 'https://static.toss.im/2d-emojis/png/4x/';

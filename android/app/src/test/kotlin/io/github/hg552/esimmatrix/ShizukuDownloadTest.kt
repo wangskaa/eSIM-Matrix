@@ -151,17 +151,17 @@ class ShizukuDownloadTest {
     fun restrictsAppUpdateUrlsToProjectReleasesAndValidRedirects() {
         assertTrue(
             ShizukuDownload.isAllowedAppUpdateUrl(
-                "https://github.com/hg552/eSIM-Matrix/releases/download/v1.4.8/eSIM-Matrix-v1.4.8.apk",
+                "https://github.com/wangskaa/eSIM-Matrix/releases/download/v1.4.8/eSIM-Matrix-v1.4.8.apk",
             ),
         )
         listOf(
             "https://github.com/attacker/eSIM-Matrix/releases/download/v1.4.8/evil.apk",
-            "https://github.com/hg552/eSIM-Matrix/releases/download/../../attacker/repo/evil.apk",
-            "https://github.com/hg552/eSIM-Matrix/releases/download/%2e%2e/evil.apk",
-            "https://github.com/hg552/eSIM-Matrix/releases/tag/v1.4.8",
+            "https://github.com/wangskaa/eSIM-Matrix/releases/download/../../attacker/repo/evil.apk",
+            "https://github.com/wangskaa/eSIM-Matrix/releases/download/%2e%2e/evil.apk",
+            "https://github.com/wangskaa/eSIM-Matrix/releases/tag/v1.4.8",
             "https://objects.githubusercontent.com/some/asset.apk",
-            "http://github.com/hg552/eSIM-Matrix/releases/download/v1.4.8/eSIM-Matrix-v1.4.8.apk",
-            "https://user@github.com/hg552/eSIM-Matrix/releases/download/v1.4.8/eSIM-Matrix-v1.4.8.apk",
+            "http://github.com/wangskaa/eSIM-Matrix/releases/download/v1.4.8/eSIM-Matrix-v1.4.8.apk",
+            "https://user@github.com/wangskaa/eSIM-Matrix/releases/download/v1.4.8/eSIM-Matrix-v1.4.8.apk",
         ).forEach { url ->
             assertFalse("should reject initial app update URL $url", ShizukuDownload.isAllowedAppUpdateUrl(url))
         }
@@ -195,7 +195,7 @@ class ShizukuDownloadTest {
         )
         assertFalse(
             ShizukuDownload.isAllowedAppUpdateUrl(
-                "https://github.com/hg552/eSIM-Matrix/releases/download/v1.4.9/eSIM-Matrix-v1.4.9.apk",
+                "https://github.com/wangskaa/eSIM-Matrix/releases/download/v1.4.9/eSIM-Matrix-v1.4.9.apk",
                 configuredFeedUrl = forkFeed,
             ),
         )

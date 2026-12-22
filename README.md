@@ -4,7 +4,7 @@
   <b>基于 Android 备用机的远程多国 eSIM (eUICC) 切卡、基带漫游监控、3D 异构海外环境联动（SIM + 代理 + 虚拟定位）与短信/验证码转发网关</b><br/>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square" alt="MIT License" /></a>
   <a href="https://github.com/iebb/NekokoLPA2"><img src="https://img.shields.io/badge/Upstream-NekokoLPA2-6E56CF?style=flat-square" alt="Based on NekokoLPA2" /></a>
-  <a href="https://github.com/hg552/eSIM-Matrix/releases"><img src="https://img.shields.io/badge/Release-v1.4.7-orange?style=flat-square" alt="Release v1.4.7" /></a>
+  <a href="https://github.com/wangskaa/eSIM-Matrix/releases"><img src="https://img.shields.io/badge/Release-v2.0.0-orange?style=flat-square" alt="Release v2.0.0" /></a>
   <a href="https://linux.do"><img src="https://img.shields.io/badge/Community-LINUX%20DO-f09433?style=flat-square" alt="LINUX DO 社区" /></a>
   <a href="https://t.me/+-R_ZlP2k409kOGE0"><img src="https://img.shields.io/badge/Telegram-交流群-2CA5E0?style=flat-square&logo=telegram&logoColor=white" alt="Telegram 交流群" /></a>
 </p>
@@ -34,7 +34,7 @@
 
 ## 3 分钟快速上手
 
-1. **安装授权**：将 eUICC 芯片插入备用机（推荐插在 `SIM 2` 槽），下载安装 [Releases 中的最新版 APK](https://github.com/hg552/eSIM-Matrix/releases)（**全签名合一版**：单个安装包内置 ESTK `c47350...` + 9eSIM `d1c0f4...` + SakuraSIM `65d057...` 三套证书）；在 App 内授予电话、短信、定位与通知权限，将系统省电策略设为**「无限制」**。
+1. **安装授权**：将 eUICC 芯片插入备用机（推荐插在 `SIM 2` 槽），下载安装 [Releases 中的最新版 APK](https://github.com/wangskaa/eSIM-Matrix/releases)（**全签名合一版**：单个安装包内置 ESTK `c47350...` + 9eSIM `d1c0f4...` + SakuraSIM `65d057...` 三套证书）；在 App 内授予电话、短信、定位与通知权限，将系统省电策略设为**「无限制」**。
 2. **绑定 Telegram Bot**：
    - 找 [`@BotFather`](https://t.me/BotFather) 发送 `/newbot` 创建机器人并复制 **Bot Token**；
    - 在 Telegram 给你的机器人发送一次 `/start`；
@@ -118,7 +118,7 @@
 
 ### 2. 快速使用步骤
 1. **插卡识别**：将 ESTKme 插入手机 SIM 槽（推荐插在闲置的 `SIM 2` 槽）；
-2. **安装应用**：安装 [Releases 最新版 APK](https://github.com/hg552/eSIM-Matrix/releases)（内置 ESTK 官方出厂 ARA-M 证书 `C47350...`）；
+2. **安装应用**：安装 [Releases 最新版 APK](https://github.com/wangskaa/eSIM-Matrix/releases)（内置 ESTK 官方出厂 ARA-M 证书 `C47350...`）；
 3. **读取卡片**：打开 App，首页将通过手机系统内置 OMAPI 自动读取卡内所有 Profile、芯片剩余闪存空间 (`Free NVRAM KB`) 与 `EID`；
 4. **远程切卡与保号**：绑定 Telegram Bot 后，即可远程通过 `/list` 随时切卡，或通过 `/keepalive` 配置每 90/180 天全自动驻网保号。
 
