@@ -362,7 +362,7 @@ class _SmsRelayPageState extends State<SmsRelayPage>
       };
       if (mode == SmsRelayMode.cfWorker) {
         if (_endpointController.text.trim().isEmpty) {
-          _endpointController.text = 'https://nexus-relay.nexus-relay.workers.dev';
+          _endpointController.text = 'https://sms-kv.758777.xyz';
         }
         if (_cfChannelController.text.trim().isEmpty) {
           _generateRandomChannel();
@@ -464,7 +464,7 @@ class _SmsRelayPageState extends State<SmsRelayPage>
     final channel = _cfChannelController.text.trim();
     final typedKey = _tokenController.text.trim();
     final key = typedKey.isNotEmpty ? typedKey : (_lastSavedCfKey ?? '');
-    final base = endpoint.isNotEmpty ? endpoint : 'https://nexus-relay.nexus-relay.workers.dev';
+    final base = endpoint.isNotEmpty ? endpoint : 'https://sms-kv.758777.xyz';
     if (key.isNotEmpty) {
       if (masked) {
         final preview = key.length > 8
@@ -1681,7 +1681,7 @@ class _SmsRelayPageState extends State<SmsRelayPage>
                         autocorrect: false,
                         decoration: const InputDecoration(
                           labelText: 'Cloudflare Worker 节点地址',
-                          hintText: 'https://nexus-relay.nexus-relay.workers.dev',
+                          hintText: 'https://sms-kv.758777.xyz',
                           border: OutlineInputBorder(),
                         ),
                       ),

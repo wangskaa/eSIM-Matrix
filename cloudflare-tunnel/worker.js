@@ -11,11 +11,14 @@
 // In-memory SSE clients set per channel (POP-local)
 const sseClients = new Map();
 
-addEventListener('fetch', event => {
-  event.respondWith(handleRequest(event.request, event));
-});
+export default {
+  async fetch(request, env, ctx) {
+    return handleRequest(request, env, ctx);
+  },
+};
 
-async function handleRequest(request, event) {
+async function handleRequest(request, env, ctx) {
+  const kv = env && env.SMS_KV ? env.SMS_KV : null;
   const url = new URL(request.url);
   const path = url.pathname;
 
@@ -32,16 +35,16 @@ async function handleRequest(request, event) {
 
   try {
     if (path === '/api/push' && request.method === 'POST') {
-      return await handlePush(request, corsHeaders);
+      return await handlePush(request, kv, corsHeaders);
     }
     if (path === '/api/heartbeat' && request.method === 'POST') {
-      return await handleHeartbeat(request, corsHeaders);
+      return await handleHeartbeat(request, kv, corsHeaders);
     }
     if (path === '/api/poll' && request.method === 'GET') {
-      return await handlePoll(request, url, corsHeaders);
+      return await handlePoll(request, url, kv, corsHeaders);
     }
     if (path === '/api/stream' && request.method === 'GET') {
-      return await handleStream(request, url);
+      return await handleStream(request, url, kv);
     }
     if (path === '/api/health') {
       return new Response(JSON.stringify({ status: 'ok', time: Date.now() }), {
@@ -95,31 +98,31 @@ function isValidCipherField(val, maxLen) {
   return typeof val === 'string' && val.length > 0 && val.length <= maxLen;
 }
 
-async function verifyAuth(channelId, token, { allowCreate = true } = {}) {
+async function verifyAuth(kv, channelId, token, { allowCreate = true } = {}) {
   if (!channelId || !token) return false;
   if (!/^[a-zA-Z0-9_-]{4,64}$/.test(channelId)) return false;
   if (!/^[a-fA-F0-9]{64}$/.test(token)) return false;
 
-  if (typeof SMS_KV !== 'undefined') {
+  if (kv) {
     const authKey = `auth:${channelId}`;
-    const stored = await SMS_KV.get(authKey);
+    const stored = await kv.get(authKey);
     if (!stored) {
       if (!allowCreate) return false;
       // First write registration binds this channel to the token
-      await SMS_KV.put(authKey, token.toLowerCase(), { expirationTtl: 86400 * 30 });
+      await kv.put(authKey, token.toLowerCase(), { expirationTtl: 86400 * 30 });
       return true;
     }
     const matched = constantTimeEqual(stored, token);
     if (matched && allowCreate) {
       // Refresh channel ownership TTL on verified device writes so active channels do not expire.
-      await SMS_KV.put(authKey, stored.toLowerCase(), { expirationTtl: 86400 * 30 });
+      await kv.put(authKey, stored.toLowerCase(), { expirationTtl: 86400 * 30 });
     }
     return matched;
   }
   return true;
 }
 
-async function handlePush(request, corsHeaders) {
+async function handlePush(request, kv, corsHeaders) {
   const channelId = request.headers.get('X-Channel-Id');
   const token = request.headers.get('X-Channel-Token');
 
@@ -130,7 +133,7 @@ async function handlePush(request, corsHeaders) {
     });
   }
 
-  const authed = await verifyAuth(channelId, token, { allowCreate: true });
+  const authed = await verifyAuth(kv, channelId, token, { allowCreate: true });
   if (!authed) {
     return new Response(JSON.stringify({ error: 'unauthorized_channel' }), {
       status: 403,
@@ -157,14 +160,14 @@ async function handlePush(request, corsHeaders) {
     });
   }
 
-  if (typeof SMS_KV !== 'undefined') {
+  if (kv) {
     // Store the rolling 50-message window in one KV value so /api/poll stays
     // well below Cloudflare Workers' 50-subrequest limit even with 50 messages.
     const listKey = `msgs:${channelId}`;
-    let list = await SMS_KV.get(listKey, 'json');
+    let list = await kv.get(listKey, 'json');
     if (!Array.isArray(list)) list = [];
     list = [item, ...list.filter((existing) => existing && existing.id !== id)].slice(0, 50);
-    await SMS_KV.put(listKey, JSON.stringify(list), { expirationTtl: 86400 * 7 });
+    await kv.put(listKey, JSON.stringify(list), { expirationTtl: 86400 * 7 });
   }
 
   // Broadcast to local SSE clients
@@ -175,7 +178,7 @@ async function handlePush(request, corsHeaders) {
   });
 }
 
-async function handleHeartbeat(request, corsHeaders) {
+async function handleHeartbeat(request, kv, corsHeaders) {
   const channelId = request.headers.get('X-Channel-Id');
   const token = request.headers.get('X-Channel-Token');
 
@@ -186,7 +189,7 @@ async function handleHeartbeat(request, corsHeaders) {
     });
   }
 
-  const authed = await verifyAuth(channelId, token, { allowCreate: true });
+  const authed = await verifyAuth(kv, channelId, token, { allowCreate: true });
   if (!authed) {
     return new Response(JSON.stringify({ error: 'unauthorized_channel' }), {
       status: 403,
@@ -207,8 +210,8 @@ async function handleHeartbeat(request, corsHeaders) {
     timestamp: typeof payload.timestamp === 'number' ? payload.timestamp : Date.now(),
   };
 
-  if (typeof SMS_KV !== 'undefined') {
-    await SMS_KV.put(`hb:${channelId}`, JSON.stringify(hbData), { expirationTtl: 3600 });
+  if (kv) {
+    await kv.put(`hb:${channelId}`, JSON.stringify(hbData), { expirationTtl: 3600 });
   }
 
   broadcastSSE(channelId, { type: 'heartbeat', data: hbData });
@@ -218,7 +221,7 @@ async function handleHeartbeat(request, corsHeaders) {
   });
 }
 
-async function handlePoll(request, url, corsHeaders) {
+async function handlePoll(request, url, kv, corsHeaders) {
   const channelId = url.searchParams.get('channel');
   const token = url.searchParams.get('token');
   const since = parseInt(url.searchParams.get('since') || '0', 10);
@@ -230,7 +233,7 @@ async function handlePoll(request, url, corsHeaders) {
     });
   }
 
-  const authed = await verifyAuth(channelId, token, { allowCreate: false });
+  const authed = await verifyAuth(kv, channelId, token, { allowCreate: false });
   if (!authed) {
     return new Response(JSON.stringify({ error: 'unauthorized_channel' }), {
       status: 403,
@@ -241,8 +244,8 @@ async function handlePoll(request, url, corsHeaders) {
   let items = [];
   let heartbeat = null;
 
-  if (typeof SMS_KV !== 'undefined') {
-    const packed = await SMS_KV.get(`msgs:${channelId}`, 'json');
+  if (kv) {
+    const packed = await kv.get(`msgs:${channelId}`, 'json');
     if (Array.isArray(packed)) {
       for (const msg of packed) {
         if (!msg) continue;
@@ -252,16 +255,16 @@ async function handlePoll(request, url, corsHeaders) {
     } else {
       // Backward-compatible fallback for pre-upgrade channels using idx:/msg: keys
       // (capped to 40 reads so KV subrequests never exceed the 50-call Worker limit).
-      const idx = (await SMS_KV.get(`idx:${channelId}`, 'json')) || [];
+      const idx = (await kv.get(`idx:${channelId}`, 'json')) || [];
       for (const id of idx.slice(0, 40)) {
-        const msg = await SMS_KV.get(`msg:${channelId}:${id}`, 'json');
+        const msg = await kv.get(`msg:${channelId}:${id}`, 'json');
         if (msg) {
           if (since && msg.timestamp <= since) continue;
           items.push(msg);
         }
       }
     }
-    heartbeat = await SMS_KV.get(`hb:${channelId}`, 'json');
+    heartbeat = await kv.get(`hb:${channelId}`, 'json');
   }
 
   return new Response(JSON.stringify({ success: true, items, heartbeat }), {
@@ -269,7 +272,7 @@ async function handlePoll(request, url, corsHeaders) {
   });
 }
 
-async function handleStream(request, url) {
+async function handleStream(request, url, kv) {
   const channelId = url.searchParams.get('channel');
   const token = url.searchParams.get('token');
 
@@ -277,7 +280,7 @@ async function handleStream(request, url) {
     return new Response('channel and token required', { status: 400 });
   }
 
-  const authed = await verifyAuth(channelId, token, { allowCreate: false });
+  const authed = await verifyAuth(kv, channelId, token, { allowCreate: false });
   if (!authed) {
     return new Response('unauthorized_channel', { status: 403 });
   }

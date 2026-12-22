@@ -127,7 +127,7 @@ internal object SmsRelayStore {
         }
         val endpoint = preferences.getString(KEY_ENDPOINT, null)
         val webhookEndpoint = preferences.getString(KEY_WEBHOOK_ENDPOINT, null)
-            ?: endpoint?.takeIf { !it.contains(".workers.dev", ignoreCase = true) }
+            ?: endpoint?.takeIf { mode != SmsRelayMode.CF_WORKER && !it.contains(".workers.dev", ignoreCase = true) }
         val telegramChatId = preferences.getString(KEY_TELEGRAM_CHAT_ID, null)?.let { raw ->
             runCatching { TelegramChatIdValidator.normalize(raw) }.getOrNull()
         }
