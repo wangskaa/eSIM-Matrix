@@ -44,7 +44,7 @@ env:
   FLUTTER_VERSION: '3.47.2'
   GM_PSK_URL: https://key.9esim.com/psk
   UPDATE_FEED_TAG: update-feed
-  UPDATE_FEED_URL: https://cdn.758777.xyz/update_feed.json
+  UPDATE_FEED_URL: https://esim-cdn.758777.xyz/update_feed.json
 
 jobs:
   build-apk:

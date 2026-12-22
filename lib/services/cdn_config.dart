@@ -1,10 +1,10 @@
 /// Centralized configuration for the self-hosted Cloudflare Edge CDN
-/// (`cdn.758777.xyz`) that accelerates operator icons, country flags, and
+/// (`esim-cdn.758777.xyz`) that accelerates operator icons, country flags, and
 /// update feeds while keeping automatic fallback to upstream sources.
 class CdnConfig {
   CdnConfig._();
 
-  static const String defaultBaseUrl = 'https://cdn.758777.xyz';
+  static const String defaultBaseUrl = 'https://esim-cdn.758777.xyz';
 
   /// Override at build time with `--dart-define=ESIM_CDN_BASE_URL=https://...`.
   static const String _configuredBaseUrl = String.fromEnvironment(
