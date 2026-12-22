@@ -156,6 +156,33 @@ void main() {
     );
     expect(sim.calls, 0);
   });
+
+  test(
+    'Android mobile VoWiFi allows external raw-APDU readers and rejects OMAPI',
+    () {
+      for (final omapi in [false, true]) {
+        for (final raw in [false, true]) {
+          expect(
+            BuildCapabilities.isMobileVowifiReaderAvailable(
+              isOmapi: omapi,
+              supportsRawApdu: raw,
+            ),
+            !omapi && raw,
+          );
+        }
+      }
+      final rawAdapter = _RawAdapter();
+      final omapi = _RawOmapi();
+      final external = Reader(id: 'ccid:1', name: 'USB CCID', source: rawAdapter);
+      final internal = Reader(id: 'omapi:1', name: 'OMAPI', source: omapi);
+      expect(supportsMobileVowifiReader(external, adapter: rawAdapter), isTrue);
+      expect(supportsMobileVowifiReader(internal, adapter: omapi), isFalse);
+      expect(
+        () => requireMobileVowifiReader(omapi, external),
+        throwsUnsupportedError,
+      );
+    },
+  );
 }
 
 class _AkaSim extends VowifiSimService {

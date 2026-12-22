@@ -150,6 +150,11 @@ flutter {
 dependencies {
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
 
+    val mobilecoreAar = file("../../local_packages/proletarius_vowifi/android/libs/mobilecore.aar")
+    if (mobilecoreAar.exists()) {
+        implementation(files(mobilecoreAar))
+    }
+
     // Only the `shell` user may open a QRTR socket, so the app asks Shizuku to
     // run a service there and takes the descriptor back over Binder.
     implementation("dev.rikka.shizuku:api:13.1.5")

@@ -92,6 +92,7 @@ class SmsRelayPlugin :
             "clearHistory" -> clearHistory(result)
             "retryFailedHistory" -> retryFailedHistory(call, result)
             "getDeviceHealth" -> getDeviceHealth(result)
+            "forwardExternalSms" -> forwardExternalSms(call, result)
             else -> result.notImplemented()
         }
     }
@@ -778,5 +779,36 @@ class SmsRelayPlugin :
         } catch (_: Exception) {
             result.success(emptyMap<String, Any?>())
         }
+    }
+
+    private fun forwardExternalSms(call: MethodCall, result: MethodChannel.Result) {
+        val context = appContext
+        if (context == null) {
+            result.success(false)
+            return
+        }
+        val sender = (call.argument<String>("sender") ?: "").trim()
+        val body = (call.argument<String>("body") ?: "").trim()
+        if (sender.isEmpty() || body.isEmpty()) {
+            result.success(false)
+            return
+        }
+        val carrierName = (call.argument<String>("carrierName") ?: "VoWiFi").trim()
+            .ifEmpty { "VoWiFi" }
+        val receivedAtMillis = (call.argument<Number>("receivedAtEpochMillis")?.toLong())
+            ?: System.currentTimeMillis()
+        val enqueued = SmsRelayReceiver.enqueueIncomingSms(
+            context = context,
+            sender = sender,
+            body = body,
+            origin = SmsRelayOrigin(
+                subscriptionId = null,
+                slotIndex = null,
+                carrierName = carrierName,
+            ),
+            receivedAtMillis = receivedAtMillis,
+            dedupWindowMillis = 5_000L,
+        )
+        result.success(enqueued)
     }
 }

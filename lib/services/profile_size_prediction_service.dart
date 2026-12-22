@@ -170,4 +170,66 @@ class ProfileSizePredictionService extends ChangeNotifier {
 
     return null;
   }
+
+  /// Total number of carrier profile size reference rows currently loaded.
+  int get referenceEntryCount =>
+      (_data?['results'] as List<dynamic>?)?.length ?? 0;
+
+  /// Returns the most common service provider name associated with [smdpAddress].
+  String? inferCarrierForSmdp(String smdpAddress) {
+    final rows = _byRsp[smdpAddress.trim().toLowerCase()];
+    if (rows == null || rows.isEmpty) return null;
+    final counts = <String, int>{};
+    for (final row in rows) {
+      final spn = (row['serviceProviderName'] as String?)?.trim();
+      if (spn != null && spn.isNotEmpty) {
+        counts[spn] = (counts[spn] ?? 0) + 1;
+      }
+    }
+    if (counts.isEmpty) return null;
+    final sorted = counts.entries.toList()
+      ..sort((a, b) => b.value.compareTo(a.value));
+    return sorted.first.key;
+  }
+
+  /// Searches the offline reference NVRAM size catalog by SPN, RSP host, or PLMN.
+  List<Map<String, dynamic>> searchReferenceSizes(
+    String query, {
+    String? eid,
+    int limit = 80,
+  }) {
+    final rows = _data?['results'] as List<dynamic>?;
+    if (rows == null || rows.isEmpty) return const [];
+    final q = query.trim().toLowerCase();
+    final eumPrefix = eid != null && eid.length >= 8 ? eid.substring(0, 8) : null;
+    final matches = <Map<String, dynamic>>[];
+
+    for (final raw in rows) {
+      if (raw is! Map) continue;
+      final rsp = (raw['rsp'] as String?) ?? '';
+      final spn = (raw['serviceProviderName'] as String?) ?? '';
+      final plmn = (raw['plmn'] as String?) ?? '';
+      if (q.isNotEmpty &&
+          !rsp.toLowerCase().contains(q) &&
+          !spn.toLowerCase().contains(q) &&
+          !plmn.toLowerCase().contains(q)) {
+        continue;
+      }
+      final eumSizes = raw['eum_sizes'] as Map<String, dynamic>?;
+      final exactSize = (eumPrefix != null && eumSizes != null && eumSizes[eumPrefix] is int)
+          ? eumSizes[eumPrefix] as int
+          : null;
+      final refSize = raw['reference_size'] as int?;
+      matches.add({
+        'rsp': rsp,
+        'serviceProviderName': spn,
+        'plmn': plmn,
+        'referenceSize': refSize,
+        'matchedSize': exactSize ?? refSize,
+        'exactEumMatch': exactSize != null,
+      });
+      if (matches.length >= limit) break;
+    }
+    return matches;
+  }
 }

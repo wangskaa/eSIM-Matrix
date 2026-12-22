@@ -57,4 +57,12 @@ class BuildCapabilities {
     required bool isOmapi,
     required bool supportsRawApdu,
   }) => !isAndroid && !isOmapi && supportsRawApdu;
+
+  /// Eligibility for the embedded `mobilecore` reader-backed VoWiFi engine
+  /// (iOS and Android external USB CCID / BLE readers; OMAPI internal slots
+  /// remain excluded because Android OMAPI blocks basic-channel USIM AKA).
+  static bool isMobileVowifiReaderAvailable({
+    required bool isOmapi,
+    required bool supportsRawApdu,
+  }) => !isOmapi && supportsRawApdu;
 }

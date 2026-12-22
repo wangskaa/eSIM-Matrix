@@ -23,6 +23,7 @@ import 'settings/ble_devices_settings_page.dart';
 import 'app_logs_page.dart';
 import 'adb_bridge_connect_page.dart';
 import 'settings/tags_and_reminders_page.dart';
+import 'card_tools_hub_page.dart';
 
 import '../l10n/app_localizations.dart';
 import '../utils/platform_adapter.dart';
@@ -561,6 +562,35 @@ class SettingsPage extends StatelessWidget {
             context,
             MaterialPageRoute(
               builder: (context) => const TagsAndRemindersPage(),
+            ),
+          ),
+        ),
+        _buildDivider(context),
+        _buildResponsiveTile(
+          context,
+          screenWidth: screenWidth,
+          icon: Container(
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: Colors.teal.withValues(alpha: 0.1),
+              shape: BoxShape.circle,
+            ),
+            child: const Icon(
+              Icons.widgets_outlined,
+              size: 20,
+              color: Colors.teal,
+            ),
+          ),
+          title: '卡务与离线工具箱',
+          subtitle: '未启用 LPA 卡片库、保号账本、服务绑定台账、MCC-MNC/APN/容量查询',
+          child: Icon(
+            Icons.chevron_right,
+            color: AppTheme.onSurfaceVerySubtle(context),
+          ),
+          onTap: () => Navigator.push(
+            context,
+            MaterialPageRoute(
+              builder: (context) => const CardToolsHubPage(),
             ),
           ),
         ),

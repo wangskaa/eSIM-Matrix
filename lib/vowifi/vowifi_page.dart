@@ -16,7 +16,10 @@ import 'settings_store.dart';
 import 'inbox_page.dart';
 import 'call_history_page.dart';
 import 'privacy_redaction.dart';
+import '../utils/platform_adapter.dart';
 import '../settings/app_settings.dart';
+import '../services/sim_pin_service.dart';
+import '../widgets/sim_pin_dialog.dart';
 
 class VoWifiPage extends StatefulWidget {
   const VoWifiPage({
@@ -816,10 +819,48 @@ class _VoWifiPageState extends State<VoWifiPage> with WidgetsBindingObserver {
                 enabled: !active && !busy,
                 hint: 'socks5://host:port',
               ),
+              if (!active && !busy)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: [
+                      ActionChip(
+                        avatar: const Icon(Icons.bolt_rounded, size: 16),
+                        label: const Text('直连免代理 (推荐 · VOXI/3UK)'),
+                        onPressed: () => setState(() => _proxy.clear()),
+                      ),
+                      ActionChip(
+                        avatar: const Icon(Icons.hub_outlined, size: 16),
+                        label: const Text('本地 SOCKS5 (127.0.0.1:7890)'),
+                        onPressed: () => setState(
+                          () => _proxy.text = 'socks5://127.0.0.1:7890',
+                        ),
+                      ),
+                      if (SimPinService.supportsReader(
+                        widget.reader,
+                        adapter: widget.adapter,
+                      ))
+                        ActionChip(
+                          avatar: const Icon(Icons.pin_outlined, size: 16),
+                          label: const Text('SIM PIN 解锁 / 管理'),
+                          onPressed: () => SimPinDialog.show(
+                            context,
+                            adapter: widget.adapter,
+                            reader: widget.reader,
+                            iccid: widget.profileIccid,
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
               Padding(
                 padding: const EdgeInsets.only(bottom: 12),
                 child: Text(
-                  voWifiL10n(context).voWifi127001RefersToThisIPhoneNot,
+                  PlatformX.isAndroid
+                      ? '留空即直连 Wi-Fi（如英国 VOXI、Three UK 通常无需代理即可直接拉起 VoWiFi 激活）；如遇运营商封锁地区 IP，可填写本地 FlClash / Mihomo SOCKS5 代理。收到的 VoWiFi 短信会自动同步到短信转发通道。'
+                      : voWifiL10n(context).voWifi127001RefersToThisIPhoneNot,
                   style: theme.textTheme.bodySmall,
                 ),
               ),

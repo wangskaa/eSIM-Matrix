@@ -4,11 +4,17 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+import '../adapter/ble/bee_sim_adapter.dart';
+import '../adapter/ble/nble_sim_adapter.dart';
 import '../adapter/ble/red_ble_adapter.dart';
 import '../adapter/ble/red_ble2_adapter.dart';
+import '../adapter/ble/sim_link_adapter.dart';
+import '../adapter/ble/ty_ble_adapter.dart';
 import '../adapter/ccid/ccid_adapter.dart';
 import '../adapter/euicc_adapter.dart';
+import '../services/sms_relay_service.dart';
 import '../utils/mcc_mapper.dart';
+import '../utils/platform_adapter.dart';
 import '../utils/vowifi_reader_support.dart';
 import 'apdu_exchange.dart';
 import 'call_store.dart';
@@ -73,11 +79,15 @@ class VoWifiService extends ChangeNotifier {
   String? callHistoryError;
 
   static bool supports(Reader? reader) =>
-      supportsVowifiReader(reader) &&
+      supportsMobileVowifiReader(reader) &&
       reader != null &&
       (reader.source is CcidAdapter ||
           reader.source is RedBleAdapter ||
-          reader.source is RedBle2Adapter);
+          reader.source is RedBle2Adapter ||
+          reader.source is BeeSimAdapter ||
+          reader.source is NBLESimAdapter ||
+          reader.source is TYBLEAdapter ||
+          reader.source is SimLinkAdapter);
 
   bool get active => _lease != null || _startingDone != null;
   bool get stopping => _stopping != null;
@@ -175,7 +185,7 @@ class VoWifiService extends ChangeNotifier {
     if (!supports(reader)) {
       throw StateError('This reader does not support Wi-Fi calling');
     }
-    requireVowifiReader(adapter, reader);
+    requireMobileVowifiReader(adapter, reader);
     _generation = DateTime.now().microsecondsSinceEpoch;
     _cancelStart = false;
     error = null;
@@ -502,6 +512,23 @@ class VoWifiService extends ChangeNotifier {
         // Schedule after the commit and isolate presentation from carrier ACK.
         // The row ID and line are captured before a reader/session can change.
         unawaited(_notifyIncoming(saved!.id, lineKey));
+        if (PlatformX.isAndroid) {
+          final carrier = status['carrier'] is String &&
+                  (status['carrier'] as String).isNotEmpty
+              ? 'VoWiFi · ${status['carrier']}'
+              : 'VoWiFi · $lineKey';
+          final atMillis = event['at'] is String
+              ? DateTime.tryParse(event['at'] as String)?.millisecondsSinceEpoch
+              : null;
+          unawaited(
+            const SmsRelayService().forwardExternalSms(
+              sender: event['sender'] as String,
+              body: event['content'] as String,
+              carrierName: carrier,
+              receivedAtEpochMillis: atMillis,
+            ),
+          );
+        }
       }
       // Carrier acknowledgement depends on the commit above, not presentation.
       unawaited(loadMessages().catchError((Object _) {}));

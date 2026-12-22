@@ -363,6 +363,28 @@ class SmsRelayService {
         await _channel.invokeMethod<Object?>('getDeviceHealth'),
       );
 
+  /// Enqueues an externally received SMS (e.g. from external-reader VoWiFi)
+  /// into the existing Telegram / Cloudflare Worker / Webhook multi-channel relay.
+  Future<bool> forwardExternalSms({
+    required String sender,
+    required String body,
+    String? carrierName,
+    int? receivedAtEpochMillis,
+  }) async {
+    try {
+      return await _channel.invokeMethod<bool>('forwardExternalSms', {
+            'sender': sender,
+            'body': body,
+            if (carrierName != null && carrierName.isNotEmpty)
+              'carrierName': carrierName,
+            'receivedAtEpochMillis': ?receivedAtEpochMillis,
+          }) ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
   static bool isPrivateOrTailnetHost(String rawHost) {
     final host = rawHost.trim().toLowerCase().replaceAll(RegExp(r'^\[|\]$'), '');
     if (host == 'localhost' || host == '::1' || host.startsWith('fd7a:115c:a1e0:')) {

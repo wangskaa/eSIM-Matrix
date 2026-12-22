@@ -535,6 +535,8 @@ class UnsupportedCardState extends StatelessWidget {
   final bool isOmapi;
   final VoidCallback onRetry;
   final VoidCallback onAboutAram;
+  final VoidCallback? onOpenVoWifi;
+  final VoidCallback? onManageSimPin;
   final String? operatorIconBase64;
   final String? fallbackDetails;
 
@@ -544,6 +546,8 @@ class UnsupportedCardState extends StatelessWidget {
     required this.isOmapi,
     required this.onRetry,
     required this.onAboutAram,
+    this.onOpenVoWifi,
+    this.onManageSimPin,
     this.operatorIconBase64,
     this.fallbackDetails,
   });
@@ -554,6 +558,8 @@ class UnsupportedCardState extends StatelessWidget {
     final l10n = AppLocalizations.of(context)!;
     final subtitle = <String>[
       l10n.cardUnsupportedSubtitle,
+      if (onOpenVoWifi != null || onManageSimPin != null)
+        '当前卡不是 eUICC（例如普通实体 SIM / VOXI / Three UK / giffgaff），仍可直接通过外接读卡器拉起 VoWiFi 激活、收发短信/语音，或管理 SIM PIN/PUK。',
       if (fallbackDetails != null && fallbackDetails!.trim().isNotEmpty)
         fallbackDetails!.trim(),
     ].join('\n\n');
@@ -605,6 +611,22 @@ class UnsupportedCardState extends StatelessWidget {
       title: l10n.cardUnsupported,
       subtitle: subtitle,
       actions: [
+        if (onOpenVoWifi != null)
+          ElevatedButton.icon(
+            onPressed: onOpenVoWifi,
+            icon: const Icon(Icons.wifi_calling_3, size: 18),
+            label: Text(l10n.voWifiWiFiCalling),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: theme.colorScheme.secondary,
+              foregroundColor: theme.colorScheme.onSecondary,
+            ),
+          ),
+        if (onManageSimPin != null)
+          OutlinedButton.icon(
+            onPressed: onManageSimPin,
+            icon: const Icon(Icons.pin_outlined, size: 18),
+            label: const Text('SIM PIN / PUK'),
+          ),
         OutlinedButton.icon(
           onPressed: () async {
             final uri = Uri.parse("https://github.com/hg552/eSIM-Matrix#readme");

@@ -84,6 +84,11 @@ import '../widgets/log_console.dart';
 import '../vowifi/vowifi_page.dart';
 import '../vowifi/vowifi_service.dart';
 import '../vowifi/session_owner.dart';
+import '../services/sim_pin_service.dart';
+import '../widgets/sim_pin_dialog.dart';
+import '../services/card_ledger_service.dart';
+import 'card_ledger_page.dart';
+import 'card_tools_hub_page.dart';
 
 enum ReaderStatus {
   idle,
@@ -552,7 +557,9 @@ class _ProfilesScreenState extends State<ProfilesScreen>
   void _openVoWifi() {
     final active = VoWifiSessionOwner.instance.activeService;
     final reader = active?.reader ?? _selectedReader;
-    if (!PlatformX.isIOS || reader == null || !VoWifiService.supports(reader)) {
+    if (!(PlatformX.isIOS || PlatformX.isAndroid) ||
+        reader == null ||
+        !VoWifiService.supports(reader)) {
       return;
     }
     String? iccid;
@@ -569,6 +576,77 @@ class _ProfilesScreenState extends State<ProfilesScreen>
           reader: reader,
           profileIccid: iccid,
           service: active,
+        ),
+      ),
+    );
+  }
+
+  void _openSimPinManager() {
+    if (_rejectVoWifiConflict()) return;
+    final reader = _selectedReader;
+    if (reader == null ||
+        !SimPinService.supportsReader(reader, adapter: _adapter)) {
+      return;
+    }
+    String? iccid;
+    for (final profile in _profiles ?? <EuiccProfile>[]) {
+      if (profile.enabled) {
+        iccid = profile.iccid;
+        break;
+      }
+    }
+    SimPinDialog.show(
+      context,
+      adapter: _adapter,
+      reader: reader,
+      iccid: iccid,
+    );
+  }
+
+  void _openCardToolsHub() {
+    final reader = _selectedReader;
+    final canInstall = _eid != null && reader != null && !_voWifiOwnsReader;
+    final canVoWifi =
+        (PlatformX.isIOS || PlatformX.isAndroid) &&
+        (_voWifiOwnsReader || VoWifiService.supports(reader));
+    final canPin =
+        !_voWifiOwnsReader &&
+        SimPinService.supportsReader(reader, adapter: _adapter);
+
+    final connected = <ConnectedCardRef>[
+      for (final p in _profiles ?? <EuiccProfile>[])
+        ConnectedCardRef(iccid: p.iccid, label: p.displayName),
+    ];
+
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => CardToolsHubPage(
+          connectedCards: connected,
+          currentEid: _eid,
+          freeNvramBytes: _info2?.extCardResource?.freeNonVolatileMemory,
+          onOpenVoWifi: canVoWifi ? _openVoWifi : null,
+          onManageSimPin: canPin ? _openSimPinManager : null,
+          onInstallLpa: canInstall
+              ? (lpaCode) async {
+                  if (_rejectVoWifiConflict()) return false;
+                  final success = await Navigator.push<bool>(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) => DownloadProfilePage(
+                        profileManager: _manager,
+                        adapter: _adapter,
+                        reader: reader,
+                        initialCode: lpaCode,
+                      ),
+                    ),
+                  );
+                  if (success == true) {
+                    await _listProfiles();
+                    return true;
+                  }
+                  return false;
+                }
+              : null,
         ),
       ),
     );
@@ -2368,7 +2446,7 @@ class _ProfilesScreenState extends State<ProfilesScreen>
 
     // Define all actions in order (right to left folding priority)
     final allActions = <Map<String, dynamic>>[
-      if (PlatformX.isIOS &&
+      if ((PlatformX.isIOS || PlatformX.isAndroid) &&
           (_voWifiOwnsReader || VoWifiService.supports(_selectedReader)))
         {
           'icon': Icons.wifi_calling_3,
@@ -2376,6 +2454,20 @@ class _ProfilesScreenState extends State<ProfilesScreen>
           'onPressed': _openVoWifi,
           'key': 'wifi_calling',
         },
+      if (!_voWifiOwnsReader &&
+          SimPinService.supportsReader(_selectedReader, adapter: _adapter))
+        {
+          'icon': Icons.pin_outlined,
+          'tooltip': 'SIM PIN / PUK 管理',
+          'onPressed': _openSimPinManager,
+          'key': 'sim_pin',
+        },
+      {
+        'icon': Icons.widgets_outlined,
+        'tooltip': '卡务与离线工具箱',
+        'onPressed': _openCardToolsHub,
+        'key': 'card_tools_hub',
+      },
       if (_eid != null || _isUnsupported || _isAraMFailed)
         {
           'icon': revealIdentifiers
@@ -3477,11 +3569,31 @@ class _ProfilesScreenState extends State<ProfilesScreen>
 
   Future<void> _deleteProfile(EuiccProfile p) async {
     if (_rejectVoWifiConflict()) return;
+    List<BoundServiceEntry> boundServices = const [];
+    try {
+      boundServices = await CardLedgerService().listBindingsForIccid(p.iccid);
+    } catch (e) {
+      _log.warning('Failed to check bound services before profile delete: $e');
+    }
+    if (!mounted) return;
+
+    final baseDeleteMessage = AppLocalizations.of(
+      context,
+    )!.deleteProfileConfirmation(p.displayName);
+    final bindingWarning = boundServices.isEmpty
+        ? null
+        : '⚠️ 防误删警告：该卡在「服务绑定台账」中登记了 ${boundServices.length} 个重要服务：\n'
+              '${boundServices.map((b) => '• ${b.serviceName}${b.accountHint != null ? ' (${b.accountHint})' : ''}').join('\n')}\n\n'
+              '删除 Profile 后该号码将无法再接收验证码，请确认已完成换绑再删除！';
+    final deletePromptMessage = bindingWarning == null
+        ? baseDeleteMessage
+        : '$bindingWarning\n\n$baseDeleteMessage';
+
     final confirmed = await _showPremiumConfirmDialog(
-      title: AppLocalizations.of(context)!.deleteProfile,
-      message: AppLocalizations.of(
-        context,
-      )!.deleteProfileConfirmation(p.displayName),
+      title: boundServices.isEmpty
+          ? AppLocalizations.of(context)!.deleteProfile
+          : '⚠️ 该卡已绑定重要服务',
+      message: deletePromptMessage,
       confirmLabel: AppLocalizations.of(context)!.delete,
       isDestructive: true,
     );
@@ -3491,9 +3603,7 @@ class _ProfilesScreenState extends State<ProfilesScreen>
 
     final secondConfirmed = await _showPremiumConfirmDialog(
       title: AppLocalizations.of(context)!.deleteProfile,
-      message: AppLocalizations.of(
-        context,
-      )!.deleteProfileConfirmation(p.displayName),
+      message: deletePromptMessage,
       confirmLabel: AppLocalizations.of(context)!.delete,
       isDestructive: true,
       swapButtons: true,
@@ -5647,6 +5757,16 @@ class _ProfilesScreenState extends State<ProfilesScreen>
           isOmapi: reader != null && _isOmapi(reader),
           operatorIconBase64: _unsupportedOperatorIcon,
           fallbackDetails: _unsupportedFallbackDetails,
+          onOpenVoWifi:
+              (PlatformX.isIOS || PlatformX.isAndroid) &&
+                  (_voWifiOwnsReader || VoWifiService.supports(reader))
+              ? _openVoWifi
+              : null,
+          onManageSimPin:
+              !_voWifiOwnsReader &&
+                  SimPinService.supportsReader(reader, adapter: _adapter)
+              ? _openSimPinManager
+              : null,
           onRetry: _listProfiles,
           onAboutAram: () => Navigator.push(
             context,
