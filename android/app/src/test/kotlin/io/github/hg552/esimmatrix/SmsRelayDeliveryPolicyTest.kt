@@ -216,4 +216,110 @@ class SmsRelayDeliveryPolicyTest {
         )
         assertEquals("invalid_channel", cfResult)
     }
+
+    private fun sampleSettings(
+        mode: String,
+        hasTelegram: Boolean = false,
+        hasCf: Boolean = false,
+        hasWebhook: Boolean = false,
+    ): SmsRelaySettings = SmsRelaySettings(
+        mode = mode,
+        enabled = true,
+        endpoint = when (mode) {
+            SmsRelayMode.CF_WORKER -> if (hasCf) "https://sms-kv.758777.xyz" else null
+            SmsRelayMode.WEBHOOK -> if (hasWebhook) "https://hook.example.com/sms" else null
+            else -> null
+        },
+        webhookEndpoint = if (hasWebhook) "https://hook.example.com/sms" else null,
+        cfEndpoint = if (hasCf) "https://sms-kv.758777.xyz" else null,
+        telegramChatId = if (hasTelegram) "5721946343" else null,
+        cfChannelId = if (hasCf) "ch_dual_test" else null,
+        token = "active-token",
+        webhookToken = if (hasWebhook) "wh-token" else null,
+        telegramToken = if (hasTelegram) "123456:tg-token" else null,
+        cfToken = if (hasCf) "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" else null,
+        lastDeliveryAtMillis = null,
+        lastDeliveryError = null,
+    )
+
+    @Test
+    fun secondaryModesForEnablesDualDeliveryAcrossTelegramCfWorkerAndWebhook() {
+        assertEquals(
+            listOf(SmsRelayMode.CF_WORKER),
+            SmsRelayDeliveryPolicy.secondaryModesFor(
+                sampleSettings(mode = SmsRelayMode.TELEGRAM, hasTelegram = true, hasCf = true),
+            ),
+        )
+        assertEquals(
+            listOf(SmsRelayMode.TELEGRAM),
+            SmsRelayDeliveryPolicy.secondaryModesFor(
+                sampleSettings(mode = SmsRelayMode.CF_WORKER, hasTelegram = true, hasCf = true),
+            ),
+        )
+        assertEquals(
+            listOf(SmsRelayMode.CF_WORKER, SmsRelayMode.WEBHOOK),
+            SmsRelayDeliveryPolicy.secondaryModesFor(
+                sampleSettings(
+                    mode = SmsRelayMode.TELEGRAM,
+                    hasTelegram = true,
+                    hasCf = true,
+                    hasWebhook = true,
+                ),
+            ),
+        )
+        assertEquals(
+            listOf(SmsRelayMode.TELEGRAM, SmsRelayMode.CF_WORKER),
+            SmsRelayDeliveryPolicy.secondaryModesFor(
+                sampleSettings(
+                    mode = SmsRelayMode.WEBHOOK,
+                    hasTelegram = true,
+                    hasCf = true,
+                    hasWebhook = true,
+                ),
+            ),
+        )
+        // Incomplete CF config (missing channel ID) must not trigger secondary delivery.
+        val incompleteCf = sampleSettings(
+            mode = SmsRelayMode.TELEGRAM,
+            hasTelegram = true,
+            hasCf = true,
+        ).copy(cfChannelId = null)
+        assertTrue(SmsRelayDeliveryPolicy.secondaryModesFor(incompleteCf).isEmpty())
+    }
+
+    @Test
+    fun runWithSecondaryCopiesDeliversBothChannelsOnceAndIsolatesFailures() {
+        val secondaryCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        val primaryAttempts = java.util.concurrent.atomic.AtomicInteger(0)
+        val recordedSecondaryErrors = java.util.concurrent.CopyOnWriteArrayList<String>()
+
+        // Primary retries once before succeeding, while secondary executes only once in parallel.
+        val primaryErr = SmsRelayDeliveryPolicy.runWithSecondaryCopies(
+            secondaryTasks = listOf(
+                SmsRelayMode.CF_WORKER to {
+                    secondaryCalls.incrementAndGet()
+                    null
+                },
+                SmsRelayMode.WEBHOOK to {
+                    secondaryCalls.incrementAndGet()
+                    "http_502"
+                },
+            ),
+            deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(10),
+            onSecondaryError = { mode, err -> recordedSecondaryErrors.add("$mode:$err") },
+        ) {
+            SmsRelayDeliveryPolicy.runWithRetryBudget(
+                attemptTimeoutMs = 1_000L,
+                sleepMillis = {},
+            ) { idx ->
+                primaryAttempts.incrementAndGet()
+                if (idx == 0) "network_error" to false else null to false
+            }
+        }
+
+        assertNull(primaryErr)
+        assertEquals(2, primaryAttempts.get())
+        assertEquals(2, secondaryCalls.get())
+        assertEquals(listOf("${SmsRelayMode.WEBHOOK}:http_502"), recordedSecondaryErrors)
+    }
 }

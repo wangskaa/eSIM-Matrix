@@ -173,11 +173,7 @@ internal object SmsRelayStore {
         val hasTelegram = !telegramChatId.isNullOrBlank() && !telegramToken.isNullOrBlank()
         val hasWebhook = !webhookEndpoint.isNullOrBlank() && !webhookToken.isNullOrBlank()
         val hasCf = !cfEndpoint.isNullOrBlank() && !cfChannelId.isNullOrBlank() && !cfToken.isNullOrBlank()
-        val configured = when (mode) {
-            SmsRelayMode.TELEGRAM -> hasTelegram || hasWebhook
-            SmsRelayMode.CF_WORKER -> hasCf || hasWebhook
-            else -> hasWebhook || hasTelegram
-        }
+        val configured = hasTelegram || hasWebhook || hasCf
         val enabled = preferences.getBoolean(KEY_ENABLED, false) && configured
         val lastDelivery = if (preferences.contains(KEY_LAST_DELIVERY)) {
             preferences.getLong(KEY_LAST_DELIVERY, 0L)

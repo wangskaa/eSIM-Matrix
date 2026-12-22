@@ -238,7 +238,10 @@ class SmsRelayPlugin :
                     !updatedSms.telegramChatId.isNullOrBlank()
                 val hasWebhookControl = !updatedSms.webhookEndpoint.isNullOrBlank() &&
                     !updatedSms.webhookToken.isNullOrBlank()
-                if (enabled || hasTelegramControl || hasWebhookControl) {
+                val hasCfControl = !updatedSms.cfEndpoint.isNullOrBlank() &&
+                    !updatedSms.cfChannelId.isNullOrBlank() &&
+                    !updatedSms.cfToken.isNullOrBlank()
+                if (enabled || hasTelegramControl || hasWebhookControl || hasCfControl) {
                     GatewayAlarmPolicy.startRecoverySafely(
                         startForegroundRecovery = {
                             RemoteGatewayForegroundService.start(appContext!!)

@@ -49,6 +49,7 @@ class _SmsRelayPageState extends State<SmsRelayPage>
   String? _savedChatId;
   String? _savedWebhookEndpoint;
   String? _savedCfEndpoint;
+  String? _savedCfChannelId;
   String? _lastSavedCfKey;
   String? _error;
   List<SmsHistoryEntry> _history = const <SmsHistoryEntry>[];
@@ -241,6 +242,7 @@ class _SmsRelayPageState extends State<SmsRelayPage>
       if (!mounted) return;
       _savedWebhookEndpoint = configuration.webhookEndpoint;
       _savedCfEndpoint = configuration.cfEndpoint;
+      _savedCfChannelId = configuration.cfChannelId;
       _endpointController.text = switch (configuration.mode) {
         SmsRelayMode.cfWorker =>
           configuration.cfEndpoint ?? configuration.endpoint ?? '',
@@ -475,6 +477,61 @@ class _SmsRelayPageState extends State<SmsRelayPage>
     setState(() {
       _tokenController.text = hex;
     });
+  }
+
+  Widget _buildDualDeliveryBanner() {
+    final activeChannels = <String>[
+      if (_telegramTokenConfigured && (_savedChatId?.isNotEmpty ?? false))
+        'Telegram Bot',
+      if (_cfTokenConfigured &&
+          (_savedCfEndpoint?.isNotEmpty ?? false) &&
+          (_savedCfChannelId?.isNotEmpty ?? false))
+        'Cloudflare 加密隧道',
+      if (_webhookTokenConfigured && (_savedWebhookEndpoint?.isNotEmpty ?? false))
+        'Webhook',
+    ];
+    final isMulti = activeChannels.length >= 2;
+    final colorScheme = Theme.of(context).colorScheme;
+    final bgColor = isMulti
+        ? Colors.green.withValues(alpha: 0.12)
+        : colorScheme.surfaceContainerHighest.withValues(alpha: 0.4);
+    final borderColor = isMulti
+        ? Colors.green.withValues(alpha: 0.35)
+        : colorScheme.outlineVariant.withValues(alpha: 0.5);
+    final iconColor = isMulti ? Colors.green.shade700 : colorScheme.onSurfaceVariant;
+    final text = isMulti
+        ? '已启用多通道同时双发：${activeChannels.join(' + ')}（收到短信与来电将并行送达，互不阻塞）'
+        : '支持同时双发：分别保存「Telegram Bot」与「Cloudflare 加密隧道」后，收到短信与来电将自动双发至两个通道。';
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+      decoration: BoxDecoration(
+        color: bgColor,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: borderColor),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(
+            isMulti ? Icons.hub_rounded : Icons.info_outline_rounded,
+            size: 18,
+            color: iconColor,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              text,
+              style: TextStyle(
+                fontSize: 12,
+                height: 1.4,
+                color: isMulti ? colorScheme.onSurface : colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
   }
 
   String _getLiveWebUrl({bool masked = false}) {
@@ -1656,6 +1713,8 @@ class _SmsRelayPageState extends State<SmsRelayPage>
                       ],
                       onChanged: _saving ? null : _onModeChanged,
                     ),
+                    const SizedBox(height: 10),
+                    _buildDualDeliveryBanner(),
                     if (_mode == SmsRelayMode.webhook) ...[
                       const SizedBox(height: 12),
                       TextField(
