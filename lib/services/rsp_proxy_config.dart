@@ -44,6 +44,15 @@ class RspProxyConfig {
     return '$proxyType ${forwardHost.trim()}:$forwardPort';
   }
 
+  static const String _configuredDefaultWebProxy = String.fromEnvironment(
+    'WEB_RSP_PROXY_URL',
+  );
+
+  static String get defaultWebProxyPrefix {
+    final trimmed = _configuredDefaultWebProxy.trim();
+    return trimmed.isEmpty ? 'https://nlpa-data.nekoko.ee/rsp' : trimmed;
+  }
+
   Uri buildRspUri({
     required String rspAddress,
     required String endpoint,
@@ -58,7 +67,7 @@ class RspProxyConfig {
     }
 
     if (useDefaultWebProxy) {
-      return _appendReversePath('https://nlpa-data.nekoko.ee/rsp', host, path);
+      return _appendReversePath(defaultWebProxyPrefix, host, path);
     }
 
     return Uri.parse('https://$host/$path');

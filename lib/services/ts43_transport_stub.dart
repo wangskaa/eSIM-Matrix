@@ -10,6 +10,15 @@ class _WebTransport implements Ts43Transport {
   _WebTransport({Duration? timeout})
       : _timeout = timeout ?? const Duration(seconds: 30);
 
+  static const String _configuredProxyPrefix = String.fromEnvironment(
+    'WEB_TS43_PROXY_URL',
+  );
+
+  static String get _proxyPrefix {
+    final trimmed = _configuredProxyPrefix.trim().replaceAll(RegExp(r'/+$'), '');
+    return trimmed.isEmpty ? 'https://nlpa-data.nekoko.ee/ts43' : trimmed;
+  }
+
   final http.Client _client = http.Client();
   final Duration _timeout;
 
@@ -17,7 +26,7 @@ class _WebTransport implements Ts43Transport {
     final uri = Uri.parse(url);
     final hostPath = '${uri.host}${uri.hasPort ? ':${uri.port}' : ''}${uri.path}';
     final query = uri.hasQuery ? '?${uri.query}' : '';
-    return 'https://nlpa-data.nekoko.ee/ts43/$hostPath$query';
+    return '$_proxyPrefix/$hostPath$query';
   }
 
   @override
