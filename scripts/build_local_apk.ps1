@@ -122,20 +122,20 @@ if (Test-Path $sqliteCache) {
     Copy-Item -Path "$sqliteCache\*" -Destination $sqliteDest -Recurse -Force
 }
 
-$wrapper = Join-Path $env:TEMP 'esim_matrix_local_build.cmd'
+$wrapper = Join-Path $env:TEMP ("esim_matrix_local_build_" + [guid]::NewGuid().ToString('N') + ".cmd")
 @"
 @echo off
 $vcvarsCall
-set JAVA_HOME=$JdkRoot
-set ANDROID_HOME=$AndroidSdk
-set ANDROID_SDK_ROOT=$AndroidSdk
-set ANDROID_NDK_HOME=$($env:ANDROID_NDK_HOME)
-set CARGO_HOME=$CargoHome
-$(if ($RustupHome) { "set RUSTUP_HOME=$RustupHome" })
-$(if ($env:GRADLE_USER_HOME) { "set GRADLE_USER_HOME=$($env:GRADLE_USER_HOME)" })
-$(if ($env:PUB_CACHE) { "set PUB_CACHE=$($env:PUB_CACHE)" })
-set PATH=$FlutterRoot\bin;%JAVA_HOME%\bin;$CargoHome\bin;$AndroidSdk\platform-tools;%PATH%
-cd /d $repo
+set "JAVA_HOME=$JdkRoot"
+set "ANDROID_HOME=$AndroidSdk"
+set "ANDROID_SDK_ROOT=$AndroidSdk"
+set "ANDROID_NDK_HOME=$($env:ANDROID_NDK_HOME)"
+set "CARGO_HOME=$CargoHome"
+$(if ($RustupHome) { "set `"RUSTUP_HOME=$RustupHome`"" })
+$(if ($env:GRADLE_USER_HOME) { "set `"GRADLE_USER_HOME=$($env:GRADLE_USER_HOME)`"" })
+$(if ($env:PUB_CACHE) { "set `"PUB_CACHE=$($env:PUB_CACHE)`"" })
+set "PATH=$FlutterRoot\bin;%JAVA_HOME%\bin;$CargoHome\bin;$AndroidSdk\platform-tools;%PATH%"
+cd /d "$repo"
 call "$FlutterRoot\bin\flutter.bat" build apk --release --flavor m --target-platform $TargetPlatform $pubArg --build-name=$version --build-number=$buildNumber --dart-define=APP_VARIANT=multi --dart-define=APP_DISPLAY_NAME=eSIM-Matrix --dart-define=GM_PSK_URL=https://key.9esim.com/psk --dart-define=APP_UPDATE_FEED_URL=https://esim-cdn.758777.xyz/update_feed.json
 exit /b %ERRORLEVEL%
 "@ | Set-Content -Path $wrapper -Encoding ASCII
@@ -148,9 +148,13 @@ Write-Host "==> flutter build apk (multi, $TargetPlatform, v$version+$buildNumbe
 # signal that counts here.
 $previousPreference = $ErrorActionPreference
 $ErrorActionPreference = 'Continue'
-& cmd /c $wrapper
-$buildExit = $LASTEXITCODE
-$ErrorActionPreference = $previousPreference
+try {
+    & cmd /c $wrapper
+    $buildExit = $LASTEXITCODE
+} finally {
+    $ErrorActionPreference = $previousPreference
+    Remove-Item -LiteralPath $wrapper -Force -ErrorAction SilentlyContinue
+}
 if ($buildExit -ne 0) { throw "flutter build failed ($buildExit)" }
 
 $unsigned = 'build\app\outputs\flutter-apk\app-m-release.apk'
@@ -192,7 +196,9 @@ Write-Host "==> signing with the three release certificates" -ForegroundColor Cy
     --out $out $unsigned
 if ($LASTEXITCODE -ne 0) { throw "apksigner failed ($LASTEXITCODE)" }
 
-& $apksigner verify --print-certs $out | Select-String 'SHA-1 digest'
+$verifyOut = & $apksigner verify --print-certs $out
+if ($LASTEXITCODE -ne 0) { throw "apksigner verify failed ($LASTEXITCODE)" }
+$verifyOut | Select-String 'SHA-1 digest'
 $hash = (Get-FileHash $out -Algorithm SHA256).Hash
 $size = [math]::Round((Get-Item $out).Length / 1MB, 2)
 Write-Host "==> $out  ($size MB)" -ForegroundColor Green

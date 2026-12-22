@@ -13,6 +13,7 @@ import (
 func TestWebhookAndOTPWaiter(t *testing.T) {
 	tmpState := filepath.Join(t.TempDir(), "state.json")
 	hub := NewHubServer(tmpState)
+	t.Cleanup(hub.Close)
 	hub.config.AutoCopyOTP = false
 	hub.config.DesktopNotify = false
 	handler := hub.routes()
@@ -67,9 +68,8 @@ func TestWebhookAndOTPWaiter(t *testing.T) {
 		t.Fatal("timed out waiting for long-polling OTP")
 	}
 
-	// The saver runs in the background; give it a beat so TempDir cleanup does
-	// not race a state write.
-	time.Sleep(300 * time.Millisecond)
+	// Ensure coalesced background save flushes cleanly before TempDir cleanup.
+	hub.Close()
 }
 
 func TestParseLPACode(t *testing.T) {

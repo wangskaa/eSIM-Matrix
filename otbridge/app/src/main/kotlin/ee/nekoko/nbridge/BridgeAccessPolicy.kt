@@ -33,6 +33,10 @@ internal class BridgeAccessPolicy(private val serviceUid: Int) {
         owners.remove(connectionId)
     }
 
+    fun clear() {
+        owners.clear()
+    }
+
     fun ownedConnections(uid: Int): List<String> {
         val result = ArrayList<String>()
         for ((id, owner) in owners) if (owner == uid) result.add(id)

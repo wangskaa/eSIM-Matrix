@@ -29,21 +29,30 @@ class DatabaseTransferService {
 
     // Prefer atomic VACUUM INTO (SQLite >= 3.27) so concurrent writes cannot
     // race between WAL checkpoint and file read. Fall back to checkpoint +
-    // exclusive read on older Android 9 (SQLite 3.22) devices.
-    final tempDir = await Directory.systemTemp.createTemp('esim_matrix_snap_');
-    final snapshotFile = File('${tempDir.path}/snapshot.db');
+    // exclusive read on older Android 9 (SQLite 3.22) devices or if temp
+    // snapshot creation fails on restricted filesystems.
+    Directory? tempDir;
     try {
+      final dbParent = File(database.path).parent;
+      final baseTempDir =
+          await dbParent.exists() ? dbParent : Directory.systemTemp;
+      tempDir = await baseTempDir.createTemp('esim_matrix_snap_');
+      final snapshotFile = File('${tempDir.path}/snapshot.db');
       final escapedPath = snapshotFile.path.replaceAll("'", "''");
       await database.execute("VACUUM INTO '$escapedPath'");
       return await snapshotFile.readAsBytes();
     } on DatabaseException {
       // Fall through to legacy WAL checkpoint path for SQLite < 3.27.
+    } on FileSystemException {
+      // Fall through to legacy WAL checkpoint path if temp snapshot fails.
     } finally {
-      try {
-        if (await tempDir.exists()) {
-          await tempDir.delete(recursive: true);
-        }
-      } catch (_) {}
+      if (tempDir != null) {
+        try {
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        } catch (_) {}
+      }
     }
 
     final checkpoint = await database.rawQuery('PRAGMA wal_checkpoint(FULL)');

@@ -13,7 +13,7 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   ANDROID_ARTIFACT_PREFIX: io.github.hg552.esimmatrix.community
@@ -41,6 +41,10 @@ jobs:
           TOOLS_ONLY: ${{ inputs.android_tools_only }}
         run: |
           version="$(awk '/^version:/ { print $2; exit }' pubspec.yaml)"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\+[0-9]+)?$ ]]; then
+            echo "Invalid version format in pubspec.yaml: $version" >&2
+            exit 1
+          fi
           version_clean="${version//+/-}"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "version_clean=$version_clean" >> "$GITHUB_OUTPUT"
@@ -238,15 +242,18 @@ jobs:
       - run: flutter build windows --release --dart-define=APP_VARIANT=std --dart-define=GM_PSK_URL=${{ env.GM_PSK_URL }}
       - name: Stage release tree
         shell: pwsh
+        env:
+          VERSION_CLEAN: ${{ needs.meta.outputs.version_clean }}
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          $base = "${env:DESKTOP_PACKAGE_ID}.windows-${{ needs.meta.outputs.version_clean }}-x64"
+          $base = "${env:DESKTOP_PACKAGE_ID}.windows-${env:VERSION_CLEAN}-x64"
           Compress-Archive -Path build\windows\x64\runner\Release\* `
             -DestinationPath "dist\$base.zip" -Force
       - name: Build Inno Setup installer
         shell: pwsh
         env:
           APP_VERSION: ${{ needs.meta.outputs.version }}
+          VERSION_CLEAN: ${{ needs.meta.outputs.version_clean }}
         run: |
           $version = $env:APP_VERSION
           $name    = ($version -split '\+')[0]
@@ -263,7 +270,7 @@ jobs:
             Write-Error "Installer not produced at $expected"
             exit 1
           }
-          Copy-Item $expected "dist\${env:DESKTOP_PACKAGE_ID}.windows-${{ needs.meta.outputs.version_clean }}-setup.exe"
+          Copy-Item $expected "dist\${env:DESKTOP_PACKAGE_ID}.windows-${env:VERSION_CLEAN}-setup.exe"
       - uses: actions/upload-artifact@v4
         with:
           name: windows
@@ -271,6 +278,8 @@ jobs:
 
   release:
     name: Create GitHub Release
+    permissions:
+      contents: write
     if: >-
       always() && !cancelled() &&
       github.event_name != 'pull_request' &&

@@ -28,6 +28,7 @@ class _ScheduledNotificationsPageState
   Future<void> _loadNotifications() async {
     setState(() => _isLoading = true);
     final list = await TagNotificationService().getAllNotifications();
+    if (!mounted) return;
     setState(() {
       _notifications = list;
       _isLoading = false;

@@ -34,6 +34,7 @@ class _NotificationHistoryPageState extends State<NotificationHistoryPage> {
 
   Future<void> _loadData() async {
     final data = await DatabaseService().getAllNotifications();
+    if (!mounted) return;
     setState(() {
       _records = data;
     });

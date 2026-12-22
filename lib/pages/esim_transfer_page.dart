@@ -81,6 +81,7 @@ class _EsimTransferPageState extends State<EsimTransferPage> {
   Future<void> _run() async {
     try {
       await widget.adapter.connect(widget.reader);
+      if (!mounted) return;
 
       // 1. Ensure the source profile is enabled and read the target EID.
       _setStatus(_l10n.transferEnablingSource);
@@ -99,6 +100,7 @@ class _EsimTransferPageState extends State<EsimTransferPage> {
       } finally {
         await session.close();
       }
+      if (!mounted) return;
 
       // 2. Read the source SIM identity over its USIM applet.
       _setStatus(_l10n.transferReadingSource);
@@ -107,9 +109,10 @@ class _EsimTransferPageState extends State<EsimTransferPage> {
         _identity = await _source!.probe();
       } on SourceSimUnavailable catch (e) {
         _log.warning('Source SIM unavailable: $e');
-        _terminalError(_l10n.transferIneligibleReader);
+        if (mounted) _terminalError(_l10n.transferIneligibleReader);
         return;
       }
+      if (!mounted) return;
 
       // 3. Discover the carrier entitlement configuration.
       _setStatus(_l10n.transferCheckingEligibility);
@@ -119,12 +122,14 @@ class _EsimTransferPageState extends State<EsimTransferPage> {
             await Ts43EntitlementDb.discover(_identity!, SimType.esim);
       } on EntitlementException catch (e) {
         _log.warning('Entitlement discovery failed: $e');
-        _terminalError(_l10n.transferNoEntitlement);
+        if (mounted) _terminalError(_l10n.transferNoEntitlement);
         return;
       }
+      if (!mounted) return;
 
       // 4. Build the target device + TS.43 client.
       final imeiBytes = await AppSettings().getImei();
+      if (!mounted) return;
       final imei = imeiDigitsFromStoredBytes(imeiBytes);
       final target = Device(imei: imei, eid: targetEid ?? '');
       final source = Device(
@@ -143,10 +148,11 @@ class _EsimTransferPageState extends State<EsimTransferPage> {
       // 5. Run the transfer state machine.
       _setStatus(_l10n.transferContactingCarrier);
       var result = await _client!.transfer();
+      if (!mounted) return;
       await _drive(result);
     } catch (e, st) {
       _log.severe('Transfer failed: $e', e, st);
-      _terminalError(_l10n.transferFailed(e.toString()));
+      if (mounted) _terminalError(_l10n.transferFailed(e.toString()));
     }
   }
 
@@ -165,7 +171,7 @@ class _EsimTransferPageState extends State<EsimTransferPage> {
         case Ts43State.pendingUserInput:
           final event = result.event as UserInputEvent;
           final answer = await _askUserInput(event.message);
-          if (answer == null) return;
+          if (answer == null || !mounted) return;
           _setStatus(_l10n.transferContactingCarrier);
           result = await _client!
               .continueFlow(result, ContinueRequest(userInput: answer));
@@ -173,7 +179,7 @@ class _EsimTransferPageState extends State<EsimTransferPage> {
         case Ts43State.pendingWebsheet:
           final event = result.event as WebsheetEvent;
           final ws = await _openWebsheet(event.websheet);
-          if (ws == null) return;
+          if (ws == null || !mounted) return;
           _setStatus(_l10n.transferContactingCarrier);
           result = await _client!
               .continueFlow(result, ContinueRequest(websheet: ws));
@@ -181,27 +187,28 @@ class _EsimTransferPageState extends State<EsimTransferPage> {
         case Ts43State.pendingSourceProfileDeletion:
           final event = result.event as SourceProfileDeletionEvent;
           final ok = await _deleteSourceProfile(event.iccid);
-          if (!ok) return;
+          if (!ok || !mounted) return;
           _setStatus(_l10n.transferContactingCarrier);
           result = await _client!.continueFlow(
               result, const ContinueRequest(sourceProfileDeleted: true));
           break;
         case Ts43State.pendingDownload:
           final iccid = await _downloadProfile(result.downloadConfig);
+          if (!mounted) return;
           _setStatus(_l10n.transferContactingCarrier);
           result = await _client!
               .completeActivation(result, ActivationResult(iccid: iccid ?? ''));
           break;
         case Ts43State.pendingSmdsDiscovery:
           final iccid = await _smdsDiscoverAndDownload();
-          if (iccid == null) return; // terminal state handled or cancelled
+          if (iccid == null || !mounted) return; // terminal state handled or cancelled
           _setStatus(_l10n.transferContactingCarrier);
           result = await _client!
               .completeActivation(result, ActivationResult(iccid: iccid));
           break;
         case Ts43State.pendingDelayedDownload:
           final iccid = await _promptInstalledIccid();
-          if (iccid == null) return;
+          if (iccid == null || !mounted) return;
           _setStatus(_l10n.transferContactingCarrier);
           result = await _client!
               .completeActivation(result, ActivationResult(iccid: iccid));
@@ -304,6 +311,7 @@ class _EsimTransferPageState extends State<EsimTransferPage> {
 
     // Free the source USIM channel before driving ISD-R operations.
     await _source?.dispose();
+    if (!mounted) return false;
     _setStatus(_l10n.transferEnablingSource);
     final session = await widget.manager.openSession();
     try {
@@ -352,7 +360,9 @@ class _EsimTransferPageState extends State<EsimTransferPage> {
     final result = await downloader.downloadInstallEnable(
       activationCode: code,
       onStatus: (m) => _setStatus(m, progress: _progress),
-      onProgress: (p) => _setStatus(_l10n.transferDownloadingProfile, progress: p),
+      onProgress: (p) {
+        if (mounted) _setStatus(_l10n.transferDownloadingProfile, progress: p);
+      },
     );
     return (result.iccid?.isNotEmpty ?? false)
         ? result.iccid
@@ -412,12 +422,13 @@ class _EsimTransferPageState extends State<EsimTransferPage> {
     );
     final events =
         await service.discover(smdsAddress: kRootSmdsAddress, imei: imei);
+    if (!mounted) return null;
     if (events.isEmpty) {
       _terminalInfo(_l10n.transferSmdsNoProfiles);
       return null;
     }
     final chosen = events.length == 1 ? events.first : await _selectEvent(events);
-    if (chosen == null) return null;
+    if (chosen == null || !mounted) return null;
     return _downloadProfile(DownloadConfig(
       smdpFqdn: chosen.address,
       matchingId: chosen.eventId,

@@ -314,6 +314,7 @@ class _LocationPickerDialogState extends State<LocationPickerDialog> {
                           tooltip: '删除自定义模板',
                           onPressed: () async {
                             await widget.settings.deleteUserLocationTemplate(tpl.id);
+                            if (!mounted) return;
                             setState(() {
                               _templates = widget.settings.allLocationTemplates;
                               if (_selectedTemplateId == tpl.id) _selectedTemplateId = _autoKey;

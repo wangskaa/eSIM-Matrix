@@ -66,6 +66,7 @@ class SimLinkAdapter extends BaseAdapter implements BleAdapter {
             log.warning("SimLink disconnected unexpectedly");
             _txChar = null;
             _rxChar = null;
+            updateConnectedReader(null);
             _stateController.add(EuiccPortState.closed);
           }
         });
@@ -199,7 +200,8 @@ class SimLinkAdapter extends BaseAdapter implements BleAdapter {
     final completer = Completer<String>();
     String accumulatedResponse = "";
 
-    _rxSub = _rxChar!.onValueReceived.listen((data) {
+    StreamSubscription<List<int>>? sub;
+    sub = _rxChar!.onValueReceived.listen((data) {
       // Notifications can split a multi-byte code point across packets;
       // allowMalformed keeps the ASCII JSON readable instead of throwing and
       // silently dropping the chunk.
@@ -212,8 +214,10 @@ class SimLinkAdapter extends BaseAdapter implements BleAdapter {
             final error = decoded['error'];
             if (error == "APDU channel not open!" && !isRetry) {
               log.info("SimLink channel not open, attempting auto-reopen...");
-              _rxSub?.cancel();
-              _rxSub = null;
+              final oldSub = sub;
+              sub = null;
+              if (identical(_rxSub, oldSub)) _rxSub = null;
+              unawaited(oldSub?.cancel().catchError((Object _) {}));
 
               (() async {
                 try {
@@ -254,6 +258,7 @@ class SimLinkAdapter extends BaseAdapter implements BleAdapter {
         // Not a complete JSON yet, keep waiting
       }
     });
+    _rxSub = sub;
 
     try {
       final bytes = Uint8List.fromList(utf8.encode(jsonStr));
@@ -271,8 +276,11 @@ class SimLinkAdapter extends BaseAdapter implements BleAdapter {
         ),
       );
     } finally {
-      await _rxSub?.cancel();
-      _rxSub = null;
+      final currentSub = sub;
+      await currentSub?.cancel();
+      if (identical(_rxSub, currentSub)) {
+        _rxSub = null;
+      }
     }
   }
 

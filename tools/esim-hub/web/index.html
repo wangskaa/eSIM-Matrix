@@ -1310,9 +1310,12 @@ async function setCurrentAsDefault() {
 
 async function kickNetwork() {
   showToast('正在触发基带重搜网…');
-  await fetch('/api/phone/network/kick', {method: 'POST', body: '{}'});
-  showToast('已触发重搜网');
-  setTimeout(loadPhoneDashboard, 1500);
+  try {
+    const res = await fetch('/api/phone/network/kick', {method: 'POST', body: '{}'});
+    if (!res.ok) { showToast('触发重搜网失败：HTTP ' + res.status); return; }
+    showToast('已触发重搜网');
+    setTimeout(loadPhoneDashboard, 1500);
+  } catch (e) { showToast('触发重搜网异常：' + e); }
 }
 
 async function renamePhoneProfile(slotNum, currentAlias) {
@@ -1336,7 +1339,7 @@ async function deletePhoneProfile(slotNum, alias) {
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok || !data.token) { showToast('发起删除失败：' + (data.error || res.status)); return; }
-  const typed = await showGlassPrompt('确认永久删除「' + alias + '」\n请输入确认码：' + data.token, data.token);
+  const typed = await showGlassPrompt('确认永久删除「' + alias + '」\n请输入确认码：' + data.token, '');
   if (!typed || typed.trim() !== String(data.token)) return;
   showToast('正在从芯片抹除…');
   const cfm = await fetch('/api/phone/delete/confirm', {
@@ -1482,22 +1485,29 @@ function renderSmsList() {
 }
 
 async function simulateSms() {
-  await fetch('/api/tools/simulate-sms', {method: 'POST', body: '{}'});
-  showToast('已模拟推送一条验证码短信');
-  fetchState();
+  try {
+    const res = await fetch('/api/tools/simulate-sms', {method: 'POST', body: '{}'});
+    if (!res.ok) { showToast('模拟推送失败：HTTP ' + res.status); return; }
+    showToast('已模拟推送一条验证码短信');
+    fetchState();
+  } catch (e) { showToast('模拟推送异常：' + e); }
 }
 
 async function copyText(text) {
+  let copied = false;
   if (typeof window.nativeCopyClipboard === 'function') {
-    try { await window.nativeCopyClipboard(text); } catch (_) {}
+    try { await window.nativeCopyClipboard(text); copied = true; } catch (_) {}
   }
-  try { await navigator.clipboard.writeText(text); } catch (_) {}
-  await fetch('/api/tools/clipboard', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({text})
-  });
-  showToast('已复制：' + text);
+  try { await navigator.clipboard.writeText(text); copied = true; } catch (_) {}
+  try {
+    const res = await fetch('/api/tools/clipboard', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({text})
+    });
+    if (res.ok) copied = true;
+  } catch (_) {}
+  showToast(copied ? ('已复制：' + text) : '复制失败，请手动复制');
 }
 
 function copyLatestOtp() {
@@ -1516,9 +1526,12 @@ function exportSmsJson() {
 }
 
 async function clearAllHistory() {
-  await fetch('/api/local/clear', {method: 'POST'});
-  showToast('已清空本地记录');
-  fetchState();
+  try {
+    const res = await fetch('/api/local/clear', {method: 'POST'});
+    if (!res.ok) { showToast('清空失败：HTTP ' + res.status); return; }
+    showToast('已清空本地记录');
+    fetchState();
+  } catch (e) { showToast('清空异常：' + e); }
 }
 
 async function runSwitchAndWaitOtp() {
@@ -1536,7 +1549,8 @@ async function runSwitchAndWaitOtp() {
     });
     const data = await res.json();
     if (data.ok && data.otp) {
-      out.textContent = '收到验证码 ' + data.otp + '（已复制，并已切回主卡）';
+      const revertNote = data.reverted === false ? '未自动切回主卡' : '并已切回主卡';
+      out.textContent = '收到验证码 ' + data.otp + '（已复制，' + revertNote + '）';
       copyText(data.otp);
     } else {
       out.textContent = '等待结束：' + (data.error || data.detail || '未收到验证码');
@@ -1563,9 +1577,12 @@ async function injectCustomLocation() {
 }
 
 async function stopPhoneLocation() {
-  await fetch('/api/phone/location', {method: 'DELETE'});
-  showToast('已停止虚拟定位');
-  loadPhoneDashboard();
+  try {
+    const res = await fetch('/api/phone/location', {method: 'DELETE'});
+    if (!res.ok) { showToast('停止虚拟定位失败：HTTP ' + res.status); return; }
+    showToast('已停止虚拟定位');
+    loadPhoneDashboard();
+  } catch (e) { showToast('停止虚拟定位异常：' + e); }
 }
 
 async function loadProxyStatus() {
@@ -1583,13 +1600,16 @@ async function loadProxyStatus() {
       b.className = 'sm' + (node === data.currentNode ? ' primary' : '');
       b.textContent = node;
       b.onclick = async () => {
-        await fetch('/api/phone/proxy/switch', {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({node})
-        });
-        showToast('已切换节点：' + node);
-        loadProxyStatus();
+        try {
+          const swRes = await fetch('/api/phone/proxy/switch', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({node})
+          });
+          if (!swRes.ok) { showToast('切换节点失败：HTTP ' + swRes.status); return; }
+          showToast('已切换节点：' + node);
+          loadProxyStatus();
+        } catch (e) { showToast('切换节点异常：' + e); }
       };
       row.appendChild(b);
     });
@@ -1613,7 +1633,7 @@ async function loadKeepAliveRules() {
       item.innerHTML =
         '<div class="list-main">' +
           '<div class="list-title">' + escapeHtml((r.alias || pid) + suffix) + '</div>' +
-          '<div class="list-sub">每 ' + r.intervalDays + ' 天驻留 ' + Math.round((r.dwellSeconds || 300) / 60) + ' 分钟</div>' +
+          '<div class="list-sub">每 ' + (Number(r.intervalDays) || 0) + ' 天驻留 ' + Math.round((Number(r.dwellSeconds) || 300) / 60) + ' 分钟</div>' +
         '</div>' +
         '<div class="actions" style="margin:0;">' +
           '<button class="sm primary" data-run="' + escapeAttr(pid) + '">立即执行</button>' +
@@ -1644,23 +1664,29 @@ async function saveKeepAliveRule() {
   const intervalDays = parseInt(document.getElementById('kaIntervalInput').value || '30', 10);
   const dwellMinutes = parseInt(document.getElementById('kaDwellInput').value || '5', 10);
   if (!profile) { showToast('请填写卡名或 ICCID'); return; }
-  await fetch('/api/phone/keepalive', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({profile, intervalDays, dwellSeconds: dwellMinutes * 60, enabled: true})
-  });
-  showToast('保号规则已保存');
-  loadKeepAliveRules();
+  try {
+    const res = await fetch('/api/phone/keepalive', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({profile, intervalDays, dwellSeconds: dwellMinutes * 60, enabled: true})
+    });
+    if (!res.ok) { showToast('保存保号规则失败：HTTP ' + res.status); return; }
+    showToast('保号规则已保存');
+    loadKeepAliveRules();
+  } catch (e) { showToast('保存保号规则异常：' + e); }
 }
 
 async function deleteKeepAliveRule(profile) {
   if (!profile) return;
-  await fetch('/api/phone/keepalive', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({profile, intervalDays: 0, enabled: false})
-  });
-  loadKeepAliveRules();
+  try {
+    const res = await fetch('/api/phone/keepalive', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({profile, intervalDays: 0, enabled: false})
+    });
+    if (!res.ok) { showToast('删除保号规则失败：HTTP ' + res.status); return; }
+    loadKeepAliveRules();
+  } catch (e) { showToast('删除保号规则异常：' + e); }
 }
 
 /* ---------- LPA ---------- */
@@ -1956,6 +1982,7 @@ function renderFanoutList() {
 }
 
 function addFanoutRow() {
+  if (!hubState || !hubState.config) return;
   if (!hubState.config.fanoutTargets) hubState.config.fanoutTargets = [];
   hubState.config.fanoutTargets.push({
     id: 'fo_' + Date.now(), name: '飞书通知', type: 'feishu', endpoint: '', enabled: true, onlyOtp: false
@@ -1964,9 +1991,12 @@ function addFanoutRow() {
 }
 
 async function testFanout() {
-  await saveHubSettings(false);
-  await fetch('/api/tools/fanout/test', {method: 'POST'});
-  showToast('已向所有启用的渠道发送测试消息');
+  try {
+    await saveHubSettings(false);
+    const res = await fetch('/api/tools/fanout/test', {method: 'POST'});
+    if (!res.ok) { showToast('发送测试失败：HTTP ' + res.status); return; }
+    showToast('已向所有启用的渠道发送测试消息');
+  } catch (e) { showToast('发送测试异常：' + e); }
 }
 
 /* ---------- 设置 ---------- */

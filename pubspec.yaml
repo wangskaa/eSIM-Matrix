@@ -114,7 +114,6 @@ flutter:
     - assets/variant_tabs.yaml
     - assets/turtle.webp
     - data/reference_sizes_simple.json
-    - assets/fonts/static/
     - assets/ts43/entitlement.json
     - assets/ts43/odsa_service_flow.js
 
@@ -127,15 +126,7 @@ flutter:
           weight: 500
         - asset: assets/fonts/static/GoogleSans-SemiBold.ttf
           weight: 600
-        - asset: assets/fonts/static/GoogleSans-SemiBold.ttf
-          weight: 700
     - family: IBMPlexMono
       fonts:
         - asset: assets/fonts/static/IBMPlexMono-Regular.ttf
           weight: 400
-        - asset: assets/fonts/static/IBMPlexMono-Regular.ttf
-          weight: 500
-        - asset: assets/fonts/static/IBMPlexMono-Regular.ttf
-          weight: 600
-        - asset: assets/fonts/static/IBMPlexMono-Regular.ttf
-          weight: 700

@@ -88,155 +88,174 @@ class BleManager extends ChangeNotifier {
     // Persistence disabled as per user request
   }
 
+  bool _startingScan = false;
+
   Future<void> startScan() async {
-    if (_isScanning) {
+    if (_isScanning || _startingScan) {
       _log.info("Scan already in progress, skipping.");
       return;
     }
-
-    _log.info("Starting Bluetooth scan... (kIsWeb: $kIsWeb)");
-
-    // Permissions check - only pertinent for mobile platforms
-    if (!kIsWeb && (PlatformX.isAndroid || PlatformX.isIOS)) {
-      try {
-        if (await Permission.bluetoothScan.request().isDenied ||
-            await Permission.bluetoothConnect.request().isDenied ||
-            await Permission.location.request().isDenied) {
-          _log.warning("Bluetooth/Location permissions denied");
-          return;
-        }
-      } catch (e) {
-        _log.warning("Permission check failed: $e");
-      }
-    }
-
-    // Cancel any existing subscriptions
-    await _scanSubscription?.cancel();
-    await _isScanningSub?.cancel();
-    _scanSubscription = null;
-    _isScanningSub = null;
-
-    _scanResults.clear();
-    notifyListeners();
-
-    // Wait for Bluetooth to be ready
-    // On Web, we skip this explicit wait as the browser handles the prompt and state during requestDevice
-    if (!kIsWeb) {
-      try {
-        final state = await Ble.adapterState.first;
-        _log.info("Current Bluetooth adapter state: $state");
-        if (state != BluetoothAdapterState.on) {
-          _log.info("Waiting for Bluetooth adapter to be ON...");
-          await Ble.adapterState
-              .where((s) => s == BluetoothAdapterState.on)
-              .first
-              .timeout(const Duration(seconds: 10));
-        }
-      } catch (e) {
-        _log.warning("Bluetooth adapter is not ON or timed out: $e");
-        _isScanning = false;
-        notifyListeners();
-        return;
-      }
-    }
-
-    // Check support
-    if (kIsWeb) {
-      final supported = await Ble.isSupported;
-      _log.info("Checking Web Bluetooth support: $supported");
-      if (!supported) {
-        _log.warning("Web Bluetooth is not supported in this browser");
-        return;
-      }
-    }
-
-    // Track scanning state directly from the source
-    _isScanningSub = Ble.isScanning.listen((scanning) {
-      _log.info("FBP Scanning state: $scanning");
-      _isScanning = scanning;
-      notifyListeners();
-    });
-
-    // Use scanResults stream for cumulative results and filter in code
-    _scanSubscription = Ble.scanResults.listen((results) {
-      final filtered = results.where((r) {
-        final advName = r.advertisementData.advName;
-        final platformName = r.device.platformName;
-        final displayName = platformName.isEmpty ? advName : platformName;
-        final matchedType = BleAdapterType.fromDeviceNames(
-          displayName: displayName,
-          advertisedName: advName,
-        );
-
-        _log.info("Found device: $displayName");
-        // A writer that advertises non-connectably, or without its GATT
-        // service, can never be connected to -- every attempt just times out.
-        // Record what it actually broadcast so that is distinguishable from a
-        // host-side failure.
-        _log.fine(
-          () =>
-              "  adv[$displayName] connectable=${r.advertisementData.connectable} "
-              "rssi=${r.rssi} "
-              "services=${r.advertisementData.serviceUuids} "
-              "serviceData=${r.advertisementData.serviceData.keys.toList()} "
-              "msd=${r.advertisementData.manufacturerData.keys.toList()} "
-              "txPower=${r.advertisementData.txPowerLevel}",
-        );
-
-        // Keywords filter
-        final matchKeyword =
-            matchedType != null &&
-            (matchedType != BleAdapterType.glocalMe || !kIsWeb);
-
-        if (matchKeyword) return true;
-
-        // Service UUID filter
-        final services = r.advertisementData.serviceUuids;
-        final serviceIds = services.map((s) => s.toString().toLowerCase());
-        final matchService =
-            services.contains(Guid('4553')) ||
-            serviceIds.any((id) => _scanServiceUuids.any(id.contains));
-
-        return matchService;
-      }).toList();
-
-      _log.info(
-        "Found ${results.length} total, ${filtered.length} matched filters",
-      );
-      _scanResults.clear();
-      _scanResults.addAll(filtered);
-      notifyListeners();
-    });
-
+    _startingScan = true;
     try {
-      final services = [
-        Guid('4553'),
-        ..._scanServiceUuids.map(Guid.new),
-        // Guid('544b') and Guid('6d65') are characteristics, not services
-      ];
+      _log.info("Starting Bluetooth scan... (kIsWeb: $kIsWeb)");
 
-      final keywords = [
-        'ESTKme',
-        'eSIM_Writer',
-        'BeeSIM',
-        for (final kind in BleAdapterType.kinds) ...kind.scanKeywords,
-        if (!kIsWeb) 'GlocalMe',
-        '9eSIM',
-      ];
+      // Permissions check - only pertinent for mobile platforms
+      if (!kIsWeb && (PlatformX.isAndroid || PlatformX.isIOS)) {
+        try {
+          if (await Permission.bluetoothScan.request().isDenied ||
+              await Permission.bluetoothConnect.request().isDenied ||
+              await Permission.location.request().isDenied) {
+            _log.warning("Bluetooth/Location permissions denied");
+            return;
+          }
+        } catch (e) {
+          _log.warning("Permission check failed: $e");
+        }
+      }
 
-      _log.info("Calling Ble.startScan with keywords: $keywords");
-      await Ble.startScan(
-        withServices: (kIsWeb) ? services : [],
-        withKeywords: keywords,
-        continuousUpdates: true,
-        timeout: const Duration(seconds: 15),
-      );
-    } catch (e) {
-      _log.severe("Scan failed to start: $e");
-      _isScanning = false;
+      // Cancel any existing subscriptions
       await _scanSubscription?.cancel();
       await _isScanningSub?.cancel();
+      _scanSubscription = null;
+      _isScanningSub = null;
+
+      _scanResults.clear();
       notifyListeners();
+
+      // Wait for Bluetooth to be ready
+      // On Web, we skip this explicit wait as the browser handles the prompt and state during requestDevice
+      if (!kIsWeb) {
+        try {
+          final state = await Ble.adapterState.first;
+          _log.info("Current Bluetooth adapter state: $state");
+          if (state != BluetoothAdapterState.on) {
+            _log.info("Waiting for Bluetooth adapter to be ON...");
+            await Ble.adapterState
+                .where((s) => s == BluetoothAdapterState.on)
+                .first
+                .timeout(const Duration(seconds: 10));
+          }
+        } catch (e) {
+          _log.warning("Bluetooth adapter is not ON or timed out: $e");
+          _isScanning = false;
+          notifyListeners();
+          return;
+        }
+      }
+
+      // Check support
+      if (kIsWeb) {
+        final supported = await Ble.isSupported;
+        _log.info("Checking Web Bluetooth support: $supported");
+        if (!supported) {
+          _log.warning("Web Bluetooth is not supported in this browser");
+          return;
+        }
+      }
+
+      // Track scanning state directly from the source
+      var sawActiveScan = false;
+      _isScanningSub = Ble.isScanning.listen((scanning) {
+        _log.info("FBP Scanning state: $scanning");
+        _isScanning = scanning;
+        if (scanning) {
+          sawActiveScan = true;
+        } else if (sawActiveScan) {
+          sawActiveScan = false;
+          final sub = _scanSubscription;
+          _scanSubscription = null;
+          if (sub != null) {
+            unawaited(sub.cancel().catchError((Object _) {}));
+          }
+        }
+        notifyListeners();
+      });
+
+      // Use scanResults stream for cumulative results and filter in code
+      _scanSubscription = Ble.scanResults.listen((results) {
+        final filtered = results.where((r) {
+          final advName = r.advertisementData.advName;
+          final platformName = r.device.platformName;
+          final displayName = platformName.isEmpty ? advName : platformName;
+          final matchedType = BleAdapterType.fromDeviceNames(
+            displayName: displayName,
+            advertisedName: advName,
+          );
+
+          _log.info("Found device: $displayName");
+          // A writer that advertises non-connectably, or without its GATT
+          // service, can never be connected to -- every attempt just times out.
+          // Record what it actually broadcast so that is distinguishable from a
+          // host-side failure.
+          _log.fine(
+            () =>
+                "  adv[$displayName] connectable=${r.advertisementData.connectable} "
+                "rssi=${r.rssi} "
+                "services=${r.advertisementData.serviceUuids} "
+                "serviceData=${r.advertisementData.serviceData.keys.toList()} "
+                "msd=${r.advertisementData.manufacturerData.keys.toList()} "
+                "txPower=${r.advertisementData.txPowerLevel}",
+          );
+
+          // Keywords filter
+          final matchKeyword =
+              matchedType != null &&
+              (matchedType != BleAdapterType.glocalMe || !kIsWeb);
+
+          if (matchKeyword) return true;
+
+          // Service UUID filter
+          final services = r.advertisementData.serviceUuids;
+          final serviceIds = services.map((s) => s.toString().toLowerCase());
+          final matchService =
+              services.contains(Guid('4553')) ||
+              serviceIds.any((id) => _scanServiceUuids.any(id.contains));
+
+          return matchService;
+        }).toList();
+
+        _log.info(
+          "Found ${results.length} total, ${filtered.length} matched filters",
+        );
+        _scanResults.clear();
+        _scanResults.addAll(filtered);
+        notifyListeners();
+      });
+
+      try {
+        final services = [
+          Guid('4553'),
+          ..._scanServiceUuids.map(Guid.new),
+          // Guid('544b') and Guid('6d65') are characteristics, not services
+        ];
+
+        final keywords = [
+          'ESTKme',
+          'eSIM_Writer',
+          'BeeSIM',
+          for (final kind in BleAdapterType.kinds) ...kind.scanKeywords,
+          if (!kIsWeb) 'GlocalMe',
+          '9eSIM',
+        ];
+
+        _log.info("Calling Ble.startScan with keywords: $keywords");
+        await Ble.startScan(
+          withServices: (kIsWeb) ? services : [],
+          withKeywords: keywords,
+          continuousUpdates: true,
+          timeout: const Duration(seconds: 15),
+        );
+      } catch (e) {
+        _log.severe("Scan failed to start: $e");
+        _isScanning = false;
+        await _scanSubscription?.cancel();
+        await _isScanningSub?.cancel();
+        _scanSubscription = null;
+        _isScanningSub = null;
+        notifyListeners();
+      }
+    } finally {
+      _startingScan = false;
     }
   }
 

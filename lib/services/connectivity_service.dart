@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:http/http.dart' as http;
 import 'package:logging/logging.dart';
 import '../settings/app_settings.dart';
+import 'cdn_config.dart';
 
 class ConnectivityService {
   static final Logger _log = Logger('ConnectivityService');
@@ -32,7 +33,8 @@ class ConnectivityService {
     try {
       final urls = [
         'https://cp.cloudflare.com/generate_204',
-        'http://connectivity-check.ubuntu.com/',
+        '${CdnConfig.baseUrl}/api/health',
+        'https://connectivitycheck.gstatic.com/generate_204',
       ];
 
       for (final url in urls) {
@@ -41,7 +43,7 @@ class ConnectivityService {
               .get(Uri.parse(url))
               .timeout(const Duration(seconds: 5));
           if (response.statusCode == 204 ||
-              (url.contains('ubuntu') && response.statusCode == 200)) {
+              (url.endsWith('/api/health') && response.statusCode == 200)) {
             _updateOnlineStatus(true);
             return true;
           }

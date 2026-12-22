@@ -4,6 +4,21 @@ import { handleAppleWebhook } from './handlers/apple.ts';
 import { handleManualUpdate } from './handlers/manual.ts';
 import { handleSubmission } from './handlers/submission.ts';
 
+async function constantTimeSecretEqual(a: string, b: string): Promise<boolean> {
+    const encoder = new TextEncoder();
+    const [digestA, digestB] = await Promise.all([
+        crypto.subtle.digest('SHA-256', encoder.encode(a)),
+        crypto.subtle.digest('SHA-256', encoder.encode(b)),
+    ]);
+    const bytesA = new Uint8Array(digestA);
+    const bytesB = new Uint8Array(digestB);
+    let diff = 0;
+    for (let i = 0; i < bytesA.length; i++) {
+        diff |= bytesA[i] ^ bytesB[i];
+    }
+    return diff === 0;
+}
+
 export default {
     async fetch(request: Request, env: Env): Promise<Response> {
         if (request.method !== 'POST') {
@@ -11,9 +26,9 @@ export default {
         }
 
         const url = new URL(request.url);
-        const authKey = request.headers.get('X-Access-Key') || url.searchParams.get('key');
+        const authKey = request.headers.get('X-Access-Key') || url.searchParams.get('key') || '';
 
-        if (!env.ACCESS_KEY || authKey !== env.ACCESS_KEY) {
+        if (!env.ACCESS_KEY || !authKey || !(await constantTimeSecretEqual(authKey, env.ACCESS_KEY))) {
             return new Response('Unauthorized', { status: 401 });
         }
 
@@ -29,8 +44,17 @@ export default {
             appName = appName.substring(0, appName.length - 5);
         }
 
+        let body: any;
         try {
-            const body = await request.json() as any;
+            body = await request.json();
+        } catch (_) {
+            return new Response('Invalid JSON body', { status: 400 });
+        }
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+            return new Response('JSON object body required', { status: 400 });
+        }
+
+        try {
             const type = url.searchParams.get('type');
 
             if (isGitEndpoint) {
@@ -42,8 +66,8 @@ export default {
             } else {
                 return await handleManualUpdate(request, body, env, appName, env.DB);
             }
-        } catch (e: any) {
-            return new Response(e.message || 'Internal Server Error', { status: 500 });
+        } catch (_) {
+            return new Response('Internal Server Error', { status: 500 });
         }
     },
 };

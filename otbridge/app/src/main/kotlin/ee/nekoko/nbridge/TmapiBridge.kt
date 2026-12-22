@@ -13,9 +13,9 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
 class TmapiBridge(private val context: Context) {
-    private val telephonyManager: TelephonyManager =
-        context.getSystemService(Context.TELEPHONY_SERVICE) as TelephonyManager
-    private val subscriptionManager: SubscriptionManager =
+    private val telephonyManager: TelephonyManager? =
+        context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
+    private val subscriptionManager: SubscriptionManager? =
         context.getSystemService(SubscriptionManager::class.java)
     private val connections = ConcurrentHashMap<String, TmapiConnection>()
 
@@ -174,6 +174,7 @@ class TmapiBridge(private val context: Context) {
     }
 
     fun isAvailable(): Boolean {
+        if (telephonyManager == null) return false
         val hasModifyPhoneState =
             context.checkSelfPermission(Manifest.permission.MODIFY_PHONE_STATE) ==
                 PackageManager.PERMISSION_GRANTED
@@ -193,10 +194,11 @@ class TmapiBridge(private val context: Context) {
             return emptyList()
         }
 
+        val tm = telephonyManager ?: return emptyList()
         val slots = mutableListOf<SlotDescriptor>()
         val activeSubscriptionSlots = activeSubscriptionSlotIndexes()
         val slotCardStates = readUiccSlotCardStates()
-        val cardsInfo = runCatching { getUiccCardsInfo?.invoke(telephonyManager) as? List<*> }.getOrNull()
+        val cardsInfo = runCatching { getUiccCardsInfo?.invoke(tm) as? List<*> }.getOrNull()
 
         cardsInfo?.forEach { card ->
             if (card == null) return@forEach
@@ -209,7 +211,7 @@ class TmapiBridge(private val context: Context) {
             }.getOrDefault(false)
             val ports = readPorts(card, cardClass, slotIndex)
             val usePortSuffix = shouldUsePortSuffix(ports)
-            val simState = runCatching { telephonyManager.getSimState(slotIndex) }.getOrDefault(0)
+            val simState = runCatching { tm.getSimState(slotIndex) }.getOrDefault(0)
 
             ports.forEach { port ->
                 val portIndex = port["portIndex"] as Int
@@ -248,12 +250,12 @@ class TmapiBridge(private val context: Context) {
         }
 
         val count = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            telephonyManager.activeModemCount
+            tm.activeModemCount
         } else {
             1
         }
         for (slotIndex in 0 until count) {
-            val simState = runCatching { telephonyManager.getSimState(slotIndex) }.getOrDefault(0)
+            val simState = runCatching { tm.getSimState(slotIndex) }.getOrDefault(0)
             val present = resolvePresent(
                 slotIndex = slotIndex,
                 portIndex = 0,
@@ -326,16 +328,18 @@ class TmapiBridge(private val context: Context) {
     }
 
     private fun activeSubscriptionSlotIndexes(): Set<Int> {
+        val sm = subscriptionManager ?: return emptySet()
         return runCatching {
-            subscriptionManager.activeSubscriptionInfoList.orEmpty()
+            sm.activeSubscriptionInfoList.orEmpty()
                 .mapNotNull { info -> info.simSlotIndex.takeIf { it >= 0 } }
                 .toSet()
         }.getOrDefault(emptySet())
     }
 
     private fun readUiccSlotCardStates(): Map<Int, Int> {
+        val tm = telephonyManager ?: return emptyMap()
         val slotInfos = runCatching {
-            getUiccSlotsInfo?.invoke(telephonyManager) as? Array<*>
+            getUiccSlotsInfo?.invoke(tm) as? Array<*>
         }.getOrNull() ?: return emptyMap()
         val result = mutableMapOf<Int, Int>()
         slotInfos.forEachIndexed { slotIndex, slotInfo ->
@@ -518,12 +522,16 @@ class TmapiBridge(private val context: Context) {
         }
     }
 
+    private fun requireTelephonyManager(): TelephonyManager =
+        telephonyManager ?: throw IllegalStateException("TelephonyManager unavailable on this device")
+
     private fun openLogicalChannel(slotIndex: Int, portIndex: Int, aid: String): IccOpenLogicalChannelResponse {
+        val tm = requireTelephonyManager()
         return when {
             iccOpenLogicalChannelByPort != null -> {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     iccOpenLogicalChannelByPort!!.invoke(
-                        telephonyManager,
+                        tm,
                         slotIndex,
                         portIndex,
                         aid,
@@ -531,7 +539,7 @@ class TmapiBridge(private val context: Context) {
                     ) as IccOpenLogicalChannelResponse
                 } else {
                     iccOpenLogicalChannelByPort!!.invoke(
-                        telephonyManager,
+                        tm,
                         portIndex,
                         aid,
                         0,
@@ -540,7 +548,7 @@ class TmapiBridge(private val context: Context) {
             }
             iccOpenLogicalChannelBySlot != null -> {
                 iccOpenLogicalChannelBySlot!!.invoke(
-                    telephonyManager,
+                    tm,
                     slotIndex,
                     aid,
                     0,
@@ -551,16 +559,17 @@ class TmapiBridge(private val context: Context) {
     }
 
     private fun closeLogicalChannel(slotIndex: Int, portIndex: Int, channel: Int) {
+        val tm = requireTelephonyManager()
         when {
             iccCloseLogicalChannelByPort != null -> {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    iccCloseLogicalChannelByPort!!.invoke(telephonyManager, slotIndex, portIndex, channel)
+                    iccCloseLogicalChannelByPort!!.invoke(tm, slotIndex, portIndex, channel)
                 } else {
-                    iccCloseLogicalChannelByPort!!.invoke(telephonyManager, portIndex, channel)
+                    iccCloseLogicalChannelByPort!!.invoke(tm, portIndex, channel)
                 }
             }
             iccCloseLogicalChannelBySlot != null -> {
-                iccCloseLogicalChannelBySlot!!.invoke(telephonyManager, slotIndex, channel)
+                iccCloseLogicalChannelBySlot!!.invoke(tm, slotIndex, channel)
             }
             else -> throw IllegalStateException("Close logical channel APIs not available")
         }
@@ -572,11 +581,12 @@ class TmapiBridge(private val context: Context) {
         channel: Int,
         apdu: ParsedApdu,
     ): String? {
+        val tm = requireTelephonyManager()
         return when {
             iccTransmitApduLogicalChannelByPort != null -> {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     iccTransmitApduLogicalChannelByPort!!.invoke(
-                        telephonyManager,
+                        tm,
                         slotIndex,
                         portIndex,
                         channel,
@@ -589,7 +599,7 @@ class TmapiBridge(private val context: Context) {
                     ) as String?
                 } else {
                     iccTransmitApduLogicalChannelByPort!!.invoke(
-                        telephonyManager,
+                        tm,
                         portIndex,
                         channel,
                         apdu.cla,
@@ -603,7 +613,7 @@ class TmapiBridge(private val context: Context) {
             }
             iccTransmitApduLogicalChannelBySlot != null -> {
                 iccTransmitApduLogicalChannelBySlot!!.invoke(
-                    telephonyManager,
+                    tm,
                     slotIndex,
                     channel,
                     apdu.cla,
@@ -619,11 +629,12 @@ class TmapiBridge(private val context: Context) {
     }
 
     private fun transmitBasicChannel(slotIndex: Int, portIndex: Int, apdu: ParsedApdu): String? {
+        val tm = requireTelephonyManager()
         return when {
             iccTransmitApduBasicChannelByPort != null -> {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     iccTransmitApduBasicChannelByPort!!.invoke(
-                        telephonyManager,
+                        tm,
                         slotIndex,
                         portIndex,
                         apdu.cla,
@@ -635,7 +646,7 @@ class TmapiBridge(private val context: Context) {
                     ) as String?
                 } else {
                     iccTransmitApduBasicChannelByPort!!.invoke(
-                        telephonyManager,
+                        tm,
                         portIndex,
                         apdu.cla,
                         apdu.ins,
@@ -648,7 +659,7 @@ class TmapiBridge(private val context: Context) {
             }
             iccTransmitApduBasicChannelBySlot != null -> {
                 iccTransmitApduBasicChannelBySlot!!.invoke(
-                    telephonyManager,
+                    tm,
                     slotIndex,
                     apdu.cla,
                     apdu.ins,

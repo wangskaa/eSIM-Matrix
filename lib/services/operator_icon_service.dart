@@ -252,6 +252,14 @@ class OperatorIconService {
     }
   }
 
+  void _cacheDownloadedIcon(String url, _DownloadedIcon downloaded) {
+    if (_downloadedIconsByUrl.length >= _maxUrlCacheEntries &&
+        !_downloadedIconsByUrl.containsKey(url)) {
+      _downloadedIconsByUrl.remove(_downloadedIconsByUrl.keys.first);
+    }
+    _downloadedIconsByUrl[url] = downloaded;
+  }
+
   Future<_DownloadedIcon?> _downloadIconImage(String imageUrl) {
     final cached = _downloadedIconsByUrl[imageUrl];
     if (cached != null) return Future<_DownloadedIcon?>.value(cached);
@@ -259,7 +267,12 @@ class OperatorIconService {
     final pending = _pendingDownloads[imageUrl];
     if (pending != null) return pending;
 
-    final download = _downloadWithFallback(imageUrl);
+    late final Future<_DownloadedIcon?> download;
+    download = _downloadWithFallback(imageUrl).whenComplete(() {
+      if (identical(_pendingDownloads[imageUrl], download)) {
+        _pendingDownloads.remove(imageUrl);
+      }
+    });
     _pendingDownloads[imageUrl] = download;
     return download;
   }
@@ -272,7 +285,16 @@ class OperatorIconService {
         imageUrl.startsWith(primaryPrefix)) {
       final fallbackUrl =
           '${OperatorIconSource.fallbackBaseUrl}/icons/${imageUrl.substring(primaryPrefix.length)}';
-      return _performIconDownload(fallbackUrl);
+      final cachedFallback = _downloadedIconsByUrl[fallbackUrl];
+      if (cachedFallback != null) {
+        _cacheDownloadedIcon(imageUrl, cachedFallback);
+        return cachedFallback;
+      }
+      final fallback = await _performIconDownload(fallbackUrl);
+      if (fallback != null) {
+        _cacheDownloadedIcon(imageUrl, fallback);
+      }
+      return fallback;
     }
     return null;
   }
@@ -371,7 +393,6 @@ class OperatorIconService {
     final uri = Uri.tryParse(imageUrl);
     if (!_isAllowedIconHopUri(uri)) {
       _log.warning('Rejected non-HTTPS or invalid operator icon URL: $imageUrl');
-      _pendingDownloads.remove(imageUrl);
       return null;
     }
     final initialHost = uri!.host.toLowerCase();
@@ -445,11 +466,7 @@ class OperatorIconService {
         }
         final base64Image = base64Encode(bytes);
         final downloaded = (base64: base64Image, bytes: bytes);
-        if (_downloadedIconsByUrl.length >= _maxUrlCacheEntries &&
-            !_downloadedIconsByUrl.containsKey(imageUrl)) {
-          _downloadedIconsByUrl.remove(_downloadedIconsByUrl.keys.first);
-        }
-        _downloadedIconsByUrl[imageUrl] = downloaded;
+        _cacheDownloadedIcon(imageUrl, downloaded);
         return downloaded;
       }
       await streamed.stream
@@ -465,7 +482,6 @@ class OperatorIconService {
       return null;
     } finally {
       tempClient?.close();
-      _pendingDownloads.remove(imageUrl);
     }
   }
 

@@ -176,6 +176,9 @@ class NBridgeAdapter extends BaseAdapter {
           : localChannelId;
 
       if (_connections.containsKey(exposedChannelNumber)) {
+        try {
+          await NBridgeService.closeLogicalChannel(connectionId: connectionId);
+        } catch (_) {}
         throw CardBusyException(
           'NBridge channel number collision for $exposedChannelNumber',
         );

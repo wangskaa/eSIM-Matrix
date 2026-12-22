@@ -80,9 +80,11 @@ class OperatorIconSource {
     ];
     final client = http.Client();
     try {
-      var sawDefinitiveNotFound = false;
+      var authoritativeNotFound = false;
       for (final candidateBase in candidates) {
-        final expectedHost = Uri.parse(candidateBase).host.toLowerCase();
+        final parsedBase = Uri.tryParse(candidateBase);
+        final expectedHost = parsedBase?.host.toLowerCase();
+        if (expectedHost == null || expectedHost.isEmpty) continue;
         final outcome = await _fetchCatalogFromBase(
           client,
           candidateBase,
@@ -94,12 +96,11 @@ class OperatorIconSource {
           _catalogCache[mcc] = outcome.catalog;
           return outcome.catalog;
         }
-        if (outcome.notFound) {
-          sawDefinitiveNotFound = true;
-          continue;
+        if (outcome.notFound && candidateBase == fallbackBaseUrl) {
+          authoritativeNotFound = true;
         }
       }
-      if (sawDefinitiveNotFound) {
+      if (authoritativeNotFound) {
         _catalogCache[mcc] = null;
       }
       return null;

@@ -18,6 +18,9 @@
     "DEFAULT_COLLECTION": "app_updates"
   },
   "observability": {
-    "enabled": true
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
   }
 }

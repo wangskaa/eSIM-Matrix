@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -93,6 +94,7 @@ class _BatchDownloadPageState extends State<BatchDownloadPage> {
 
   @override
   void dispose() {
+    _stopRequested = true;
     _inputController.dispose();
     super.dispose();
   }
@@ -111,7 +113,9 @@ class _BatchDownloadPageState extends State<BatchDownloadPage> {
             _remainingSpace = info2.extCardResource?.freeNonVolatileMemory;
             _eid = eid;
           });
-          _parseInput(); // Re-parse to update predictions with EID
+          if (!_isProcessing) {
+            unawaited(_parseInput()); // Re-parse to update predictions with EID
+          }
         }
       } finally {
         await channel.close();
@@ -121,7 +125,7 @@ class _BatchDownloadPageState extends State<BatchDownloadPage> {
     }
   }
 
-  void _parseInput() async {
+  Future<void> _parseInput() async {
     final text = _inputController.text;
     final lines = text.split('\n');
     final List<BatchDownloadItem> newItems = [];
@@ -161,8 +165,8 @@ class _BatchDownloadPageState extends State<BatchDownloadPage> {
   }
 
   Future<void> _startBatch() async {
-    _parseInput();
-    if (_items.isEmpty) return;
+    await _parseInput();
+    if (!mounted || _items.isEmpty) return;
 
     setState(() {
       _isProcessing = true;
@@ -172,7 +176,7 @@ class _BatchDownloadPageState extends State<BatchDownloadPage> {
     });
 
     for (int i = 0; i < _items.length; i++) {
-      if (_stopRequested) break;
+      if (_stopRequested || !mounted) break;
 
       setState(() {
         _currentIndex = i;
@@ -181,19 +185,23 @@ class _BatchDownloadPageState extends State<BatchDownloadPage> {
 
       try {
         await _downloadSingle(i);
-        setState(() {
-          _items[i].status = 'Success';
-          _items[i].message = null; // Clear any transient status
-          _items[i].isSuccess = true;
-        });
+        if (mounted) {
+          setState(() {
+            _items[i].status = 'Success';
+            _items[i].message = null; // Clear any transient status
+            _items[i].isSuccess = true;
+          });
+        }
         await _updateRemainingSpace();
       } catch (e) {
         _log.severe("Batch item $i failed: $e");
-        setState(() {
-          _items[i].status = 'Error';
-          _items[i].isError = true;
-          _items[i].message = e.toString();
-        });
+        if (mounted) {
+          setState(() {
+            _items[i].status = 'Error';
+            _items[i].isError = true;
+            _items[i].message = e.toString();
+          });
+        }
 
         // Reporting failure happens inside _downloadSingle or via specialized handler soon
 
@@ -268,6 +276,7 @@ class _BatchDownloadPageState extends State<BatchDownloadPage> {
       // Step 2: Confirmation Code Handling
       final signed2 = session.getSmdpSigned2();
       if (signed2?.ccRequiredFlag == true) {
+        if (!mounted) throw Exception("Batch download cancelled");
         setState(() => item.status = l10n.confirmationCodeRequired);
         final code = await _promptConfirmationCode(index, ac.smdpAddress);
         if (code == null) throw Exception("Confirmation code required");
@@ -291,7 +300,7 @@ class _BatchDownloadPageState extends State<BatchDownloadPage> {
       if (initialFreeMemory != null && finalFree != null) {
         final consumed = initialFreeMemory - finalFree;
         if (consumed > 0) {
-          setState(() => item.size = consumed);
+          if (mounted) setState(() => item.size = consumed);
 
           // Save to Database for recognition in profile list
           try {
@@ -333,11 +342,13 @@ class _BatchDownloadPageState extends State<BatchDownloadPage> {
       }
     } catch (e) {
       if (authResult?.authBefore != null) {
-        _notifyInstallationReported(
-          session: authResult?.session,
-          authBefore: authResult?.authBefore,
-          installResult: e.toString(),
-          bppSize: null,
+        unawaited(
+          _notifyInstallationReported(
+            session: authResult?.session,
+            authBefore: authResult?.authBefore,
+            installResult: e.toString(),
+            bppSize: null,
+          ).catchError((Object _) {}),
         );
       }
       rethrow;
@@ -348,7 +359,7 @@ class _BatchDownloadPageState extends State<BatchDownloadPage> {
     final item = _items[index];
     final l10n = AppLocalizations.of(context)!;
 
-    setState(() => item.status = l10n.connectingToEuicc);
+    if (mounted) setState(() => item.status = l10n.connectingToEuicc);
     await widget.adapter.connect(widget.reader);
     final channel = await widget.profileManager.openSession();
     try {
@@ -755,7 +766,9 @@ class _BatchDownloadPageState extends State<BatchDownloadPage> {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text("${AppLocalizations.of(context)!.exportFailed}: $e"),
+            content: Text(
+              AppLocalizations.of(context)!.exportFailed(e.toString()),
+            ),
             backgroundColor: Colors.red,
           ),
         );

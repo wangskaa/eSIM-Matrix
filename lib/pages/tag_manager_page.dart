@@ -58,6 +58,7 @@ class _TagManagerPageState extends State<TagManagerPage> {
 
       final sortedTags = map.keys.toList()..sort();
 
+      if (!mounted) return;
       setState(() {
         _tagsToProfiles = map;
         _sortedTags = sortedTags;
@@ -68,8 +69,8 @@ class _TagManagerPageState extends State<TagManagerPage> {
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(SnackBar(content: Text("Failed to load tags: $e")));
+        setState(() => _isLoading = false);
       }
-      setState(() => _isLoading = false);
     }
   }
 

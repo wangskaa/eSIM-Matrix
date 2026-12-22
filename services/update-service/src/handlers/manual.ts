@@ -1,11 +1,23 @@
 import type { D1Database } from "@cloudflare/workers-types";
 import type { Env } from '../types.ts';
 
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 export async function handleManualUpdate(request: Request, body: any, env: Env, appName: string, db: D1Database): Promise<Response> {
     const { platform, identifier, data } = body;
 
-    if (!platform || !identifier || !data) {
-        return new Response('Missing required fields: platform, identifier, data', { status: 400 });
+    if (
+        typeof platform !== 'string' ||
+        !platform ||
+        FORBIDDEN_KEYS.has(platform) ||
+        typeof identifier !== 'string' ||
+        !identifier ||
+        FORBIDDEN_KEYS.has(identifier) ||
+        !data ||
+        typeof data !== 'object' ||
+        Array.isArray(data)
+    ) {
+        return new Response('Missing or invalid required fields: platform, identifier, data', { status: 400 });
     }
 
     const updated_at = new Date().toISOString();

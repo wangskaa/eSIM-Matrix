@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/services.dart';
 import 'package:flutter/material.dart';
@@ -349,7 +350,11 @@ class _DownloadProfilePageState extends State<DownloadProfilePage> {
       // so the SM-DP+ falls back to its own session timeout.
       _log.warning('Page closed with an RSP session still open; not cancelled');
     }
-    _sessionChannel?.close();
+    final staleChannel = _sessionChannel;
+    _sessionChannel = null;
+    if (staleChannel != null) {
+      unawaited(staleChannel.close().catchError((Object _) {}));
+    }
     if (_isHalDownload) {
       SeHalHost.halEndDownload(_halSlot).catchError((Object e) {
         _log.warning('Could not clear HAL download approval: $e');
@@ -507,7 +512,13 @@ class _DownloadProfilePageState extends State<DownloadProfilePage> {
          if (_isHalDownload) {
            await SeHalHost.halBeginDownload(_halSlot);
          }
-         _sessionChannel?.close();
+         final existingChannel = _sessionChannel;
+         _sessionChannel = null;
+         if (existingChannel != null) {
+           try {
+             await existingChannel.close();
+           } catch (_) {}
+         }
        }
        _sessionChannel = null;
        
@@ -1140,9 +1151,9 @@ class _DownloadProfilePageState extends State<DownloadProfilePage> {
         rethrow;
       } finally {
         if (shouldCloseChannel) {
+          if (channel == _sessionChannel) _sessionChannel = null;
           try {
             await channel.close();
-            if (channel == _sessionChannel) _sessionChannel = null;
           } catch (_) {}
         }
       }
@@ -1323,6 +1334,7 @@ class _DownloadProfilePageState extends State<DownloadProfilePage> {
                             icon: const Icon(Icons.image_outlined),
                             onPressed: () async {
                                 final result = await FilePicker.platform.pickFiles(type: FileType.image);
+                                if (!mounted) return;
                                 if (result != null && result.files.single.path != null) {
                                    await _handleImageFile(result.files.single.path!);
                                 }
@@ -1533,6 +1545,7 @@ class _DownloadProfilePageState extends State<DownloadProfilePage> {
   }
 
   Future<void> _handleImageFile(String path) async {
+     if (!mounted) return;
      final l10n = AppLocalizations.of(context)!;
      setState(() {
         _isLoading = true;

@@ -190,11 +190,29 @@ class OmapiBridge(private val context: Context) {
     }
 
     private fun findReusableConnection(slotId: String, aid: String, ownerUid: Int): OmapiConnection? {
-        return connections.values.firstOrNull { connection ->
-            connection.slotId == slotId &&
+        if (seService?.isConnected != true) return null
+        val staleIds = mutableListOf<String>()
+        var matched: OmapiConnection? = null
+        for (connection in connections.values) {
+            if (connection.slotId == slotId &&
                 connection.ownerUid == ownerUid &&
                 connection.aid.equals(aid, ignoreCase = true)
+            ) {
+                val alive = runCatching {
+                    !connection.session.isClosed && connection.channel.isOpen
+                }.getOrDefault(false)
+                if (alive) {
+                    matched = connection
+                    break
+                } else {
+                    staleIds.add(connection.connectionId)
+                }
+            }
         }
+        for (staleId in staleIds) {
+            closeLogicalChannel(staleId)
+        }
+        return matched
     }
 
     private data class OmapiConnection(

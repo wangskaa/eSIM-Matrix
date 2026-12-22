@@ -13,7 +13,10 @@ export default {
         // 1. Basic Caching Logic
         const cache = (caches as any).default;
         // Separate this representation from cached responses that replaced artifact URLs.
-        const cacheKey = new Request(`${url.origin}${url.pathname}?feed-schema=2`, request);
+        // Use a clean GET request so conditional/Range headers do not poison cache lookups.
+        const cacheKey = new Request(`${url.origin}${url.pathname}?feed-schema=2`, {
+            method: 'GET',
+        });
 
         const countryHeader = (request as any).cf?.country || 'Unknown';
         let response = await cache.match(cacheKey);
@@ -21,7 +24,7 @@ export default {
             const hitHeaders = new Headers(response.headers);
             hitHeaders.set('X-Config-Cache', 'HIT');
             hitHeaders.set('X-Visitor-Country', countryHeader);
-            return new Response(response.body, { headers: hitHeaders });
+            return new Response(response.body, { status: response.status, headers: hitHeaders });
         }
 
         try {
@@ -58,12 +61,17 @@ export default {
                 ) {
                     continue;
                 }
-                const data = toUpdateFeedEntry({
-                    version: build.version as string,
-                    build: build.build as number,
-                    url: build.url as string | null,
-                    data: build.data as string,
-                });
+                let data: unknown;
+                try {
+                    data = toUpdateFeedEntry({
+                        version: build.version as string,
+                        build: build.build as number,
+                        url: build.url as string | null,
+                        data: build.data as string,
+                    });
+                } catch (_) {
+                    continue;
+                }
 
                 if (!Object.prototype.hasOwnProperty.call(config, platform)) {
                     config[platform] = Object.create(null);
@@ -84,7 +92,7 @@ export default {
             });
 
             // Store shared response in cache without visitor-specific headers.
-            ctx.waitUntil(cache.put(cacheKey, cachedResponse.clone()));
+            ctx.waitUntil(cache.put(cacheKey, cachedResponse.clone()).catch(() => {}));
 
             const outHeaders = new Headers(cachedResponse.headers);
             outHeaders.set('X-Visitor-Country', countryHeader);

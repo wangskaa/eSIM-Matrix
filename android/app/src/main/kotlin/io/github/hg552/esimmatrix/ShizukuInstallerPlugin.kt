@@ -190,6 +190,8 @@ class ShizukuInstallerPlugin :
         val downloadUrl = call.argument<String>("downloadUrl")?.trim()
         val expectedSha256 = call.argument<String>("sha256")?.trim()?.lowercase()
         val configuredFeedUrl = call.argument<String>("feedUrl")?.trim()
+        val fallbackDownloadUrl = call.argument<String>("fallbackDownloadUrl")?.trim()
+        val fallbackFeedUrl = call.argument<String>("fallbackFeedUrl")?.trim()
         if (!ShizukuDownload.isAllowedAppUpdateUrl(downloadUrl, configuredFeedUrl)) {
             result.error("UNTRUSTED_URL", "Update URL is not an allowed HTTPS release asset", null)
             return
@@ -202,7 +204,14 @@ class ShizukuInstallerPlugin :
             allowInstall(ctx, result)
             return
         }
-        val verifiedUrl = downloadUrl!!
+        val candidates = mutableListOf<Pair<String, String?>>()
+        candidates.add(downloadUrl!! to configuredFeedUrl)
+        if (!fallbackDownloadUrl.isNullOrEmpty() &&
+            fallbackDownloadUrl != downloadUrl &&
+            ShizukuDownload.isAllowedAppUpdateUrl(fallbackDownloadUrl, fallbackFeedUrl)
+        ) {
+            candidates.add(fallbackDownloadUrl to fallbackFeedUrl)
+        }
         val pinnedSha256 = expectedSha256!!
         worker.execute {
             var launched: String? = null
@@ -210,70 +219,76 @@ class ShizukuInstallerPlugin :
             var failure: Throwable? = null
             val dir = File(ctx.cacheDir, "app_updates").apply { mkdirs() }
             val finalTarget = File(dir, "esim-matrix-${pinnedSha256.take(16)}.apk")
-            val stagingTmp = File(dir, "download-${System.nanoTime()}.tmp")
             pruneStaleUpdateFiles(dir, keepName = finalTarget.name)
-            try {
-                fetch(
-                    url = verifiedUrl,
-                    target = stagingTmp,
-                    maxBytes = ShizukuDownload.MAX_APP_UPDATE_APK_BYTES,
-                    urlValidator = { hop ->
-                        ShizukuDownload.isAllowedAppUpdateRedirectUrl(hop, configuredFeedUrl)
-                    },
-                )
-                if (!ShizukuDownload.isPlausibleAppUpdateApk(stagingTmp.length())) {
-                    errorCode = "INVALID_APK_SIZE"
-                    throw IllegalStateException(
-                        "downloaded body is ${stagingTmp.length()} bytes, not a valid update APK",
+            for ((candidateUrl, candidateFeedUrl) in candidates) {
+                val stagingTmp = File(dir, "download-${System.nanoTime()}.tmp")
+                var candidateErrorCode = "UPDATE_INSTALL_FAILED"
+                try {
+                    fetch(
+                        url = candidateUrl,
+                        target = stagingTmp,
+                        maxBytes = ShizukuDownload.MAX_APP_UPDATE_APK_BYTES,
+                        urlValidator = { hop ->
+                            ShizukuDownload.isAllowedAppUpdateRedirectUrl(hop, candidateFeedUrl)
+                        },
                     )
-                }
-                val actualSha256 = fileSha256(stagingTmp)
-                if (actualSha256 != pinnedSha256) {
-                    errorCode = "SHA256_MISMATCH"
-                    throw IllegalStateException(
-                        "APK SHA-256 mismatch (expected $pinnedSha256, got $actualSha256)",
-                    )
-                }
-                val installedInfo = readInstalledPackageInfo(ctx)
-                val archiveInfo = readArchivePackageInfo(ctx, stagingTmp)
-                val identityError =
-                    ShizukuDownload.verifyAppUpdateArchiveIdentity(
-                        expectedPackageName = ctx.packageName,
-                        installedVersionCode = installedInfo?.let(::versionCodeCompat) ?: Long.MAX_VALUE,
-                        installedSigners = installedInfo?.let(::extractPackageSignersSha256).orEmpty(),
-                        archivePackageName = archiveInfo?.packageName,
-                        archiveVersionCode = archiveInfo?.let(::versionCodeCompat),
-                        archiveSigners = archiveInfo?.let(::extractPackageSignersSha256).orEmpty(),
-                    )
-                if (identityError != null) {
-                    errorCode = identityError
-                    throw IllegalStateException(
-                        "Downloaded update APK failed identity verification ($identityError)",
-                    )
-                }
-                // Content-addressed promote: never overwrite an already-verified file
-                // whose FileProvider URI may currently be open in PackageInstaller.
-                if (finalTarget.exists() && runCatching { fileSha256(finalTarget) }.getOrNull() == pinnedSha256) {
-                    stagingTmp.delete()
-                } else {
-                    if (finalTarget.exists()) {
-                        finalTarget.setWritable(true)
-                        finalTarget.delete()
+                    if (!ShizukuDownload.isPlausibleAppUpdateApk(stagingTmp.length())) {
+                        candidateErrorCode = "INVALID_APK_SIZE"
+                        throw IllegalStateException(
+                            "downloaded body is ${stagingTmp.length()} bytes, not a valid update APK",
+                        )
                     }
-                    if (!stagingTmp.renameTo(finalTarget)) {
-                        stagingTmp.copyTo(finalTarget, overwrite = true)
+                    val actualSha256 = fileSha256(stagingTmp)
+                    if (actualSha256 != pinnedSha256) {
+                        candidateErrorCode = "SHA256_MISMATCH"
+                        throw IllegalStateException(
+                            "APK SHA-256 mismatch (expected $pinnedSha256, got $actualSha256)",
+                        )
+                    }
+                    val installedInfo = readInstalledPackageInfo(ctx)
+                    val archiveInfo = readArchivePackageInfo(ctx, stagingTmp)
+                    val identityError =
+                        ShizukuDownload.verifyAppUpdateArchiveIdentity(
+                            expectedPackageName = ctx.packageName,
+                            installedVersionCode = installedInfo?.let(::versionCodeCompat) ?: Long.MAX_VALUE,
+                            installedSigners = installedInfo?.let(::extractPackageSignersSha256).orEmpty(),
+                            archivePackageName = archiveInfo?.packageName,
+                            archiveVersionCode = archiveInfo?.let(::versionCodeCompat),
+                            archiveSigners = archiveInfo?.let(::extractPackageSignersSha256).orEmpty(),
+                        )
+                    if (identityError != null) {
+                        candidateErrorCode = identityError
+                        throw IllegalStateException(
+                            "Downloaded update APK failed identity verification ($identityError)",
+                        )
+                    }
+                    // Content-addressed promote: never overwrite an already-verified file
+                    // whose FileProvider URI may currently be open in PackageInstaller.
+                    if (finalTarget.exists() && runCatching { fileSha256(finalTarget) }.getOrNull() == pinnedSha256) {
+                        stagingTmp.delete()
+                    } else {
+                        if (finalTarget.exists()) {
+                            finalTarget.setWritable(true)
+                            finalTarget.delete()
+                        }
+                        if (!stagingTmp.renameTo(finalTarget)) {
+                            stagingTmp.copyTo(finalTarget, overwrite = true)
+                            stagingTmp.delete()
+                        }
+                        runCatching { finalTarget.setReadOnly() }
+                    }
+                    launched = openInstaller(ctx, finalTarget)
+                    failure = null
+                    break
+                } catch (e: Throwable) {
+                    stagingTmp.delete()
+                    Log.e(TAG, "Verified app update download/install failed ($candidateErrorCode) for $candidateUrl", e)
+                    errorCode = candidateErrorCode
+                    failure = e
+                } finally {
+                    if (stagingTmp.exists()) {
                         stagingTmp.delete()
                     }
-                    runCatching { finalTarget.setReadOnly() }
-                }
-                launched = openInstaller(ctx, finalTarget)
-            } catch (e: Throwable) {
-                stagingTmp.delete()
-                Log.e(TAG, "Verified app update download/install failed ($errorCode)", e)
-                failure = e
-            } finally {
-                if (stagingTmp.exists()) {
-                    stagingTmp.delete()
                 }
             }
             val done = launched

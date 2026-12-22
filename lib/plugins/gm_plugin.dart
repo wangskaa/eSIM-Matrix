@@ -19,11 +19,20 @@ class GmDatabase {
   GmDatabase._internal();
 
   Database? _db;
+  Future<Database>? _initFuture;
 
-  Future<Database> get database async {
-    if (_db != null) return _db!;
-    _db = await _initDb();
-    return _db!;
+  Future<Database> get database {
+    if (_db != null) return Future.value(_db!);
+    return _initFuture ??= _initDb().then(
+      (db) {
+        _db = db;
+        return db;
+      },
+      onError: (Object error, StackTrace stackTrace) {
+        _initFuture = null;
+        Error.throwWithStackTrace(error, stackTrace);
+      },
+    );
   }
 
   Future<Database> _initDb() async {

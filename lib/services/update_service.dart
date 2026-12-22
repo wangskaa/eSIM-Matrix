@@ -19,6 +19,8 @@ class UpdateInfo {
   final String? changelog;
   final String? sha256;
   final String? sourceFeedUrl;
+  final String? fallbackDownloadUrl;
+  final String? fallbackFeedUrl;
 
   UpdateInfo({
     required this.version,
@@ -28,6 +30,8 @@ class UpdateInfo {
     this.changelog,
     this.sha256,
     this.sourceFeedUrl,
+    this.fallbackDownloadUrl,
+    this.fallbackFeedUrl,
   });
 }
 
@@ -50,11 +54,32 @@ class UpdateService {
     'APP_UPDATE_FEED_URL',
   );
 
+  static String get _trimmedConfiguredConfigUrl => _configuredConfigUrl.trim();
+
+  static bool get _usesDefaultOrCdnFeed {
+    final configured = _trimmedConfiguredConfigUrl;
+    if (configured.isEmpty) return true;
+    final configuredUri = Uri.tryParse(configured);
+    final cdnUri = Uri.tryParse(CdnConfig.updateFeedUrl);
+    final defaultCdnUri = Uri.tryParse(
+      '${CdnConfig.defaultBaseUrl}/update_feed.json',
+    );
+    bool sameEndpoint(Uri? a, Uri? b) =>
+        a != null &&
+        b != null &&
+        a.scheme.toLowerCase() == b.scheme.toLowerCase() &&
+        a.host.toLowerCase() == b.host.toLowerCase() &&
+        a.port == b.port &&
+        a.path == b.path;
+    return sameEndpoint(configuredUri, cdnUri) ||
+        sameEndpoint(configuredUri, defaultCdnUri);
+  }
+
   /// The primary feed this build reads (defaults to self-hosted CF Edge CDN
   /// with automatic fallback to [fallbackGithubFeedUrl]).
-  static String get configUrl => _configuredConfigUrl.isEmpty
+  static String get configUrl => _trimmedConfiguredConfigUrl.isEmpty
       ? CdnConfig.updateFeedUrl
-      : _configuredConfigUrl;
+      : _trimmedConfiguredConfigUrl;
 
   static String _expectedGithubRepoPrefix() {
     final feedUri = Uri.tryParse(configUrl);
@@ -143,8 +168,7 @@ class UpdateService {
         configuredFeedHost == null ||
         configuredFeedHost == 'github.com' ||
         configuredFeedHost == 'raw.githubusercontent.com';
-    final allowDefaultGithubFallback =
-        isGithubFeed || configUrl == CdnConfig.updateFeedUrl;
+    final allowDefaultGithubFallback = isGithubFeed || _usesDefaultOrCdnFeed;
 
     if (configuredFeedHost != null &&
         configuredFeedHost.isNotEmpty &&
@@ -242,13 +266,11 @@ class UpdateService {
 
       final candidateFeeds = <String>[
         configUrl,
-        if (configUrl != fallbackGithubFeedUrl &&
-            (_configuredConfigUrl.isEmpty ||
-                configUrl == CdnConfig.updateFeedUrl))
+        if (configUrl != fallbackGithubFeedUrl && _usesDefaultOrCdnFeed)
           fallbackGithubFeedUrl,
       ];
 
-      String? body;
+      Map<dynamic, dynamic>? config;
       String activeFeedUrl = configUrl;
       for (final candidate in candidateFeeds) {
         final feedUri = Uri.tryParse(candidate);
@@ -256,24 +278,33 @@ class UpdateService {
           _log.warning('Rejected non-HTTPS update feed URL');
           continue;
         }
+        String? body;
         try {
           body = await _fetchFeedBody(feedUri);
         } catch (e) {
           _log.warning('Failed to fetch update feed from ${feedUri.host}: $e');
           body = null;
         }
-        if (body != null && body.isNotEmpty) {
-          activeFeedUrl = candidate;
-          break;
+        if (body == null || body.isEmpty) {
+          continue;
+        }
+        try {
+          final parsed = jsonDecode(body);
+          if (parsed is Map) {
+            config = parsed;
+            activeFeedUrl = candidate;
+            break;
+          }
+          _log.warning(
+            'Invalid update config JSON root from ${feedUri.host}; trying fallback if available',
+          );
+        } catch (e) {
+          _log.warning(
+            'Malformed update config JSON from ${feedUri.host}: $e; trying fallback if available',
+          );
         }
       }
-      if (body == null || body.isEmpty) {
-        return null;
-      }
-
-      final config = jsonDecode(body);
-      if (config is! Map) {
-        _log.warning('Invalid update config JSON root');
+      if (config == null) {
         return null;
       }
 
@@ -410,6 +441,36 @@ class UpdateService {
       _log.warning('Rejected update entry with untrusted URL(s)');
       return null;
     }
+    String? effectiveSourceFeedUrl = sourceFeedUrl;
+    String? fallbackDownloadUrl;
+    String? fallbackFeedUrl;
+    if (isAndroid && safeDownloadUrl != null) {
+      final downloadUri = Uri.tryParse(safeDownloadUrl);
+      final downloadHost = downloadUri?.host.toLowerCase();
+      if (downloadHost == 'github.com') {
+        final feedHost = Uri.tryParse(
+          sourceFeedUrl ?? configUrl,
+        )?.host.toLowerCase();
+        if (feedHost != 'github.com' &&
+            feedHost != 'raw.githubusercontent.com' &&
+            _usesDefaultOrCdnFeed) {
+          effectiveSourceFeedUrl = fallbackGithubFeedUrl;
+        }
+      } else if (downloadUri != null && _usesDefaultOrCdnFeed) {
+        final cdnHost = Uri.tryParse(CdnConfig.baseUrl)?.host.toLowerCase();
+        final defaultCdnHost =
+            Uri.tryParse(CdnConfig.defaultBaseUrl)?.host.toLowerCase();
+        if ((downloadHost == cdnHost || downloadHost == defaultCdnHost) &&
+            downloadUri.path.startsWith('/releases/download/')) {
+          final derived =
+              'https://github.com/hg552/eSIM-Matrix${downloadUri.path}';
+          if (isTrustedUpdateUrl(derived, forAndroidApk: true)) {
+            fallbackDownloadUrl = derived;
+            fallbackFeedUrl = fallbackGithubFeedUrl;
+          }
+        }
+      }
+    }
     return UpdateInfo(
       version: data['version']?.toString() ?? 'Unknown',
       build: data['build'] is int ? data['build'] as int : 0,
@@ -417,7 +478,9 @@ class UpdateService {
       downloadUrl: safeDownloadUrl,
       changelog: data['changelog'] is String ? data['changelog'] as String : null,
       sha256: validSha256,
-      sourceFeedUrl: sourceFeedUrl,
+      sourceFeedUrl: effectiveSourceFeedUrl,
+      fallbackDownloadUrl: fallbackDownloadUrl,
+      fallbackFeedUrl: fallbackFeedUrl,
     );
   }
 

@@ -215,22 +215,39 @@ public class FlutterBluePlusPlugin implements
 
         // stop scanning
         if (mBluetoothAdapter != null && mIsScanning) {
-            BluetoothLeScanner scanner = mBluetoothAdapter.getBluetoothLeScanner();
-            if (scanner != null) {
-                log(LogLevel.DEBUG, "calling stopScan (OnDetachedFromEngine)");
-                scanner.stopScan(getScanCallback());
+            try {
+                BluetoothLeScanner scanner = mBluetoothAdapter.getBluetoothLeScanner();
+                if (scanner != null) {
+                    log(LogLevel.DEBUG, "calling stopScan (OnDetachedFromEngine)");
+                    scanner.stopScan(getScanCallback());
+                }
+            } catch (Exception e) {
+                log(LogLevel.WARNING, "stopScan failed during detach: " + e.getMessage());
+            } finally {
                 mIsScanning = false;
             }
         }
 
         disconnectAllDevices("onDetachedFromEngine");
 
-        context.unregisterReceiver(mBluetoothBondStateReceiver);
-        context.unregisterReceiver(mBluetoothAdapterStateReceiver);
+        if (context != null) {
+            try {
+                context.unregisterReceiver(mBluetoothBondStateReceiver);
+            } catch (Exception e) {
+                log(LogLevel.WARNING, "unregisterReceiver(bond) failed: " + e.getMessage());
+            }
+            try {
+                context.unregisterReceiver(mBluetoothAdapterStateReceiver);
+            } catch (Exception e) {
+                log(LogLevel.WARNING, "unregisterReceiver(adapter) failed: " + e.getMessage());
+            }
+        }
         context = null;
 
-        methodChannel.setMethodCallHandler(null);
-        methodChannel = null;
+        if (methodChannel != null) {
+            methodChannel.setMethodCallHandler(null);
+            methodChannel = null;
+        }
 
         mBluetoothAdapter = null;
         mBluetoothManager = null;
@@ -1729,31 +1746,48 @@ public class FlutterBluePlusPlugin implements
     {
         log(LogLevel.DEBUG, "disconnectAllDevices("+func+")");
 
+        boolean adapterTurnOff = "adapterTurnOff".equals(func);
+        java.util.Set<BluetoothGatt> gatts = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        gatts.addAll(mConnectedDevices.values());
+        gatts.addAll(mCurrentlyConnectingDevices.values());
+        gatts.addAll(mAutoConnected.values());
+
         // request disconnections
-        for (BluetoothGatt gatt : mConnectedDevices.values()) {
-
-            if (func == "adapterTurnOff") {
-
-                // Note:
-                //  - calling `disconnect` and `close` after the adapter
-                //    is turned off is not necessary. It is implied.
-                //    Calling them leads to a `DeadObjectException`.
-                //  - But, we must make sure the disconnect callback is called.
-                //    It's surprising but android does not invoke this callback itself.
-                mGattCallback.onConnectionStateChange(gatt, 0, BluetoothProfile.STATE_DISCONNECTED);
-
+        for (BluetoothGatt gatt : gatts) {
+            if (gatt == null) continue;
+            if (adapterTurnOff) {
+                if (mConnectedDevices.containsValue(gatt)) {
+                    // Note:
+                    //  - calling `disconnect` and `close` after the adapter
+                    //    is turned off is not necessary. It is implied.
+                    //    Calling them leads to a `DeadObjectException`.
+                    //  - But, we must make sure the disconnect callback is called.
+                    //    It's surprising but android does not invoke this callback itself.
+                    try {
+                        mGattCallback.onConnectionStateChange(gatt, 0, BluetoothProfile.STATE_DISCONNECTED);
+                    } catch (Exception e) {
+                        log(LogLevel.WARNING, "onConnectionStateChange failed: " + e.getMessage());
+                    }
+                }
             } else {
-
-                String remoteId = gatt.getDevice().getAddress();
+                String remoteId = gatt.getDevice() != null ? gatt.getDevice().getAddress() : "unknown";
 
                 // disconnect
                 log(LogLevel.DEBUG, "calling disconnect: " + remoteId);
-                gatt.disconnect();
+                try {
+                    gatt.disconnect();
+                } catch (Exception e) {
+                    log(LogLevel.WARNING, "gatt.disconnect failed for " + remoteId + ": " + e.getMessage());
+                }
 
                 // it is important to close after disconnection, otherwise we will
                 // quickly run out of bluetooth resources, preventing new connections
                 log(LogLevel.DEBUG, "calling close: " + remoteId);
-                gatt.close();
+                try {
+                    gatt.close();
+                } catch (Exception e) {
+                    log(LogLevel.WARNING, "gatt.close failed for " + remoteId + ": " + e.getMessage());
+                }
             }
         }
 
@@ -1772,7 +1806,7 @@ public class FlutterBluePlusPlugin implements
             Map<Integer, byte[]> map = adv.getAdvertisingDataMap();
             if (map.containsKey(ScanRecord.DATA_TYPE_APPEARANCE)) {
                 byte[] bytes = map.get(ScanRecord.DATA_TYPE_APPEARANCE);
-                if (bytes.length == 2) {
+                if (bytes != null && bytes.length == 2) {
                     int loByte = bytes[0] & 0xFF;
                     int hiByte = bytes[1] & 0xFF;
                     return hiByte * 256 + loByte;

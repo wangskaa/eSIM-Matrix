@@ -1777,8 +1777,8 @@ class _ManageDialog extends StatefulWidget {
 class _ManageDialogState extends State<_ManageDialog> {
   bool _loading = true;
   String? _error;
-  late TextEditingController _nameController;
-  late TextEditingController _passController;
+  final TextEditingController _nameController = TextEditingController();
+  final TextEditingController _passController = TextEditingController();
   final Logger _log = Logger('ManageDialog');
   String _namePrefix = "";
   String _fullDeviceName = "";
@@ -1787,10 +1787,25 @@ class _ManageDialogState extends State<_ManageDialog> {
   bool _usingDefaultPassword = false;
   bool _obscurePass = true;
 
+  void _onFieldChanged() {
+    if (mounted) setState(() {});
+  }
+
   @override
   void initState() {
     super.initState();
+    _nameController.addListener(_onFieldChanged);
+    _passController.addListener(_onFieldChanged);
     _loadData();
+  }
+
+  @override
+  void dispose() {
+    _nameController.removeListener(_onFieldChanged);
+    _passController.removeListener(_onFieldChanged);
+    _nameController.dispose();
+    _passController.dispose();
+    super.dispose();
   }
 
   Future<void> _loadData() async {
@@ -1798,22 +1813,18 @@ class _ManageDialogState extends State<_ManageDialog> {
       final info = await _getDeviceCredentials();
       if (!mounted) return;
 
+      _nameController.text = info['name'] ?? "";
+      _passController.text = info['password'] ?? "";
       setState(() {
-        _nameController = TextEditingController(text: info['name']);
-        _passController = TextEditingController(text: info['password']);
-        _nameController.addListener(() => setState(() {}));
-        _passController.addListener(() => setState(() {}));
         _loading = false;
       });
     } catch (e) {
       if (mounted) {
         // If read fails (e.g., 6D00), just allow user to write.
         _log.info("Read failed, but allowing write: $e");
+        _nameController.text = "";
+        _passController.text = "";
         setState(() {
-          _nameController = TextEditingController(text: "");
-          _passController = TextEditingController(text: "");
-          _nameController.addListener(() => setState(() {}));
-          _passController.addListener(() => setState(() {}));
           _loading = false;
         });
       }

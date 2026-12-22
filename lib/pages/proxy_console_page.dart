@@ -103,6 +103,7 @@ class _ProxyConsolePageState extends State<ProxyConsolePage> {
     required bool showInlineStatus,
     required bool loadData,
   }) async {
+    if (!mounted) return;
     setState(() {
       _testingConnection = true;
     });
@@ -205,6 +206,7 @@ class _ProxyConsolePageState extends State<ProxyConsolePage> {
       _service.updateConfig(controllerUrl: url, secret: secret);
       _selectedGroup = targetGroup;
 
+      if (!mounted) return;
       await _testConnectionInternal(showInlineStatus: true, loadData: true);
     } catch (e) {
       if (!mounted) return;

@@ -315,7 +315,24 @@ class RemoteGatewayService {
     return base64Url.encode(bytes).replaceAll('=', '');
   }
 
-  Future<void> start() async {
+  Future<void> _lifecycleTail = Future<void>.value();
+
+  Future<T> _runLifecycle<T>(Future<T> Function() action) {
+    final completer = Completer<T>();
+    final prev = _lifecycleTail;
+    _lifecycleTail = prev.catchError((Object _) {}).then((_) async {
+      try {
+        completer.complete(await action());
+      } catch (e, st) {
+        completer.completeError(e, st);
+      }
+    });
+    return completer.future;
+  }
+
+  Future<void> start() => _runLifecycle(_startInternal);
+
+  Future<void> _startInternal() async {
     var config = await _smsRelay.loadGatewayConfiguration();
     if (config.apiToken == null || config.apiToken!.length != 43) {
       final token = generateApiToken();
@@ -349,6 +366,7 @@ class RemoteGatewayService {
       return;
     }
     _running = true;
+    await _networkSubscription?.cancel();
     _networkSubscription = _profiles.networkUpdates.listen(
       _onNetworkStatus,
       onError: (Object _) {},
@@ -356,6 +374,7 @@ class RemoteGatewayService {
     unawaited(_profiles.refreshNetworkStatus().catchError((Object _) {}));
     await _restoreFallback();
     await _refreshHttpServer();
+    _serverRefreshTimer?.cancel();
     _serverRefreshTimer = Timer.periodic(const Duration(seconds: 20), (_) {
       unawaited(_refreshHttpServer());
       unawaited(_runPeriodicMaintenance());
@@ -375,19 +394,21 @@ class RemoteGatewayService {
     } catch (_) {}
   }
 
-  Future<void> resumeIfEnabled() async {
+  Future<void> resumeIfEnabled() => _runLifecycle(() async {
     final sms = await _smsRelay.loadConfiguration();
     final config = await _smsRelay.loadGatewayConfiguration();
     final session = await _loadSession();
     if (!config.enabled && !sms.enabled && session == null) return;
     try {
-      await start();
+      await _startInternal();
     } catch (error) {
       _log.warning('Remote gateway could not resume (${_errorCode(error)})');
     }
-  }
+  });
 
-  Future<void> stop() async {
+  Future<void> stop() => _runLifecycle(_stopInternal);
+
+  Future<void> _stopInternal() async {
     if (!_running && _session == null) {
       await _smsRelay.stopGateway();
       return;

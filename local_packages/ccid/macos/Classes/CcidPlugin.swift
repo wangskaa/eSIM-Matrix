@@ -4,17 +4,18 @@ import CryptoTokenKit
 
 extension String {
     var hexadecimal: Data? {
-        var data = Data(capacity: count / 2)
-
-        let regex = try! NSRegularExpression(pattern: "[0-9a-f]{1,2}", options: .caseInsensitive)
-        regex.enumerateMatches(in: self, range: NSRange(startIndex..., in: self)) { match, _, _ in
-            let byteString = (self as NSString).substring(with: match!.range)
-            let num = UInt8(byteString, radix: 16)!
-            data.append(num)
+        let trimmed = trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count % 2 == 0 else { return nil }
+        var data = Data(capacity: trimmed.count / 2)
+        var index = trimmed.startIndex
+        while index < trimmed.endIndex {
+            let nextIndex = trimmed.index(index, offsetBy: 2)
+            guard let byte = UInt8(trimmed[index..<nextIndex], radix: 16) else {
+                return nil
+            }
+            data.append(byte)
+            index = nextIndex
         }
-
-        guard data.count > 0 else { return nil }
-
         return data
     }
 }
@@ -66,7 +67,10 @@ public class CcidPlugin: NSObject, FlutterPlugin {
             result(slotATRMap)
             
         case "connect":
-            let reader = call.arguments as! String
+            guard let reader = call.arguments as? String else {
+                result(FlutterError(code: "INVALID_ARGUMENTS", message: "Reader name required", details: nil))
+                return
+            }
             let manager = TKSmartCardSlotManager.default
             if let slot = manager?.slotNamed(reader) {
                 if let card = slot.makeSmartCard() {
@@ -80,29 +84,43 @@ public class CcidPlugin: NSObject, FlutterPlugin {
             }
             
         case "transceive":
-            let args = call.arguments as! [String: Any?]
-            let reader = args["reader"] as! String
-            let capdu = args["capdu"] as! String
-            let capduData = capdu.hexadecimal!
-            let card = cards[reader]
-            
-            card?.beginSession { (success, error) in
-                if !success {
-                    result(self.mapTKError(error!, defaultCode: "BEGIN_SESSION_ERROR"))
+            guard let args = call.arguments as? [String: Any?],
+                  let reader = args["reader"] as? String,
+                  let capdu = args["capdu"] as? String,
+                  let capduData = capdu.hexadecimal else {
+                result(FlutterError(code: "INVALID_ARGUMENTS", message: "Valid reader and hex capdu required", details: nil))
+                return
+            }
+            guard let card = cards[reader] else {
+                result(FlutterError(code: "NO_CARD", message: "Reader is not connected", details: nil))
+                return
+            }
+
+            card.beginSession { [weak self] (success, error) in
+                guard success else {
+                    let err = self?.mapTKError(error, defaultCode: "BEGIN_SESSION_ERROR")
+                        ?? FlutterError(code: "BEGIN_SESSION_ERROR", message: error?.localizedDescription ?? "Failed to begin session", details: nil)
+                    DispatchQueue.main.async { result(err) }
                     return
                 }
-                card?.transmit(capduData) { (rapdu, error) in
+                card.transmit(capduData) { [weak self] (rapdu, error) in
+                    card.endSession()
                     if let rapdu = rapdu {
-                        result(rapdu.hexadecimal)
+                        let hex = rapdu.hexadecimal
+                        DispatchQueue.main.async { result(hex) }
                     } else {
-                        result(self.mapTKError(error!, defaultCode: "TRANSMIT_ERROR"))
+                        let err = self?.mapTKError(error, defaultCode: "TRANSMIT_ERROR")
+                            ?? FlutterError(code: "TRANSMIT_ERROR", message: error?.localizedDescription ?? "Transmit failed", details: nil)
+                        DispatchQueue.main.async { result(err) }
                     }
-                    card?.endSession()
                 }
             }
             
         case "disconnect":
-            let reader = call.arguments as! String
+            guard let reader = call.arguments as? String else {
+                result(FlutterError(code: "INVALID_ARGUMENTS", message: "Reader name required", details: nil))
+                return
+            }
             cards.removeValue(forKey: reader)
             result(nil)
             
@@ -111,7 +129,10 @@ public class CcidPlugin: NSObject, FlutterPlugin {
         }
     }
 
-    private func mapTKError(_ error: Error, defaultCode: String) -> FlutterError {
+    private func mapTKError(_ error: Error?, defaultCode: String) -> FlutterError {
+        guard let error = error else {
+            return FlutterError(code: defaultCode, message: "Unknown CryptoTokenKit error", details: nil)
+        }
         let nsError = error as NSError
         if nsError.domain == TKErrorDomain {
             switch nsError.code {

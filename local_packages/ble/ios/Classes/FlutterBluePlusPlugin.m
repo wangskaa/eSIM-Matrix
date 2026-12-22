@@ -34,6 +34,9 @@ typedef NS_ENUM(NSUInteger, LogLevel) {
 @interface FlutterBluePlusPlugin ()
 @property(nonatomic, retain) NSObject<FlutterPluginRegistrar> *registrar;
 @property(nonatomic, retain) FlutterMethodChannel *methodChannel;
+#if !TARGET_OS_OSX
+@property(nonatomic, retain) BLEAccessorySetupPlugin *accessorySetupPlugin;
+#endif
 @property(nonatomic, retain) CBCentralManager *centralManager;
 @property(nonatomic) NSMutableDictionary *knownPeripherals;
 @property(nonatomic) NSMutableDictionary *connectedPeripherals;
@@ -54,13 +57,14 @@ typedef NS_ENUM(NSUInteger, LogLevel) {
 
 @implementation FlutterBluePlusPlugin
 + (void)registerWithRegistrar:(NSObject<FlutterPluginRegistrar> *)registrar {
-#if !TARGET_OS_OSX
-  [BLEAccessorySetupPlugin registerWithRegistrar:registrar];
-#endif
   FlutterMethodChannel *methodChannel =
       [FlutterMethodChannel methodChannelWithName:NAMESPACE @"/methods"
                                   binaryMessenger:[registrar messenger]];
   FlutterBluePlusPlugin *instance = [[FlutterBluePlusPlugin alloc] init];
+#if !TARGET_OS_OSX
+  instance.accessorySetupPlugin =
+      [BLEAccessorySetupPlugin registerAndReturnWithRegistrar:registrar];
+#endif
   instance.methodChannel = methodChannel;
   instance.knownPeripherals = [NSMutableDictionary new];
   instance.connectedPeripherals = [NSMutableDictionary new];
@@ -77,6 +81,7 @@ typedef NS_ENUM(NSUInteger, LogLevel) {
   instance.restoreState = @(NO);
 
   [registrar addMethodCallDelegate:instance channel:methodChannel];
+  [registrar publish:instance];
 }
 
 ////////////////////////////////////////////////////////////
@@ -103,7 +108,12 @@ typedef NS_ENUM(NSUInteger, LogLevel) {
     [self.checkForMtuChangesTimer invalidate];
     self.checkForMtuChangesTimer = nil;
   }
+  [self.methodChannel setMethodCallHandler:nil];
   self.centralManager.delegate = nil;
+#if !TARGET_OS_OSX
+  [self.accessorySetupPlugin detachFromEngineForRegistrar:registrar];
+  self.accessorySetupPlugin = nil;
+#endif
 }
 
 - (void)handleMethodCall:(FlutterMethodCall *)call
@@ -154,12 +164,18 @@ typedef NS_ENUM(NSUInteger, LogLevel) {
     if (self.checkForMtuChangesTimer == nil) {
       Log(LDEBUG, @"initializing checkForMtuChangesTimer");
 
+      __weak typeof(self) weakSelf = self;
       self.checkForMtuChangesTimer = [NSTimer
           scheduledTimerWithTimeInterval:0.025
-                                  target:self
-                                selector:@selector(checkForMtuChangesCallback)
-                                userInfo:@{}
-                                 repeats:YES];
+                                 repeats:YES
+                                   block:^(NSTimer * _Nonnull timer) {
+                                     __strong typeof(weakSelf) strongSelf = weakSelf;
+                                     if (strongSelf == nil) {
+                                       [timer invalidate];
+                                       return;
+                                     }
+                                     [strongSelf checkForMtuChangesCallback];
+                                   }];
     }
     // check that we have an adapter, except for the
     // functions that don't need it

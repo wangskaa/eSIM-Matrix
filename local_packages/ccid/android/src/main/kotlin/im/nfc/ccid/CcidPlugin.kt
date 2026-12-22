@@ -7,6 +7,8 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.hardware.usb.*
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import io.flutter.Log
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.embedding.engine.plugins.activity.ActivityAware
@@ -16,6 +18,9 @@ import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.MethodChannel.MethodCallHandler
 import io.flutter.plugin.common.MethodChannel.Result
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import kotlin.collections.component1
 import kotlin.collections.component2
 import kotlin.collections.set
@@ -24,11 +29,48 @@ import kotlin.collections.set
 class CcidPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
     private lateinit var channel: MethodChannel
     private var eventChannel: EventChannel? = null
-    private var eventSink: EventChannel.EventSink? = null
+    @Volatile private var eventSink: EventChannel.EventSink? = null
     private lateinit var context: Context
     private lateinit var usbManager: UsbManager
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var usbExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private var readers = mutableMapOf<String, Reader>()
-    private var readerATR = mutableMapOf<Int, String>()
+    private var readerATR = mutableMapOf<String, String>()
+
+    private fun postSuccess(result: Result, value: Any?) {
+        mainHandler.post { result.success(value) }
+    }
+
+    private fun postError(result: Result, code: String, message: String?, details: Any? = null) {
+        mainHandler.post { result.error(code, message, details) }
+    }
+
+    private fun postEvent(payload: Any) {
+        mainHandler.post { eventSink?.success(payload) }
+    }
+
+    private fun createUsbPermissionPendingIntent(readerName: String): PendingIntent {
+        val intent = Intent(ACTION_USB_PERMISSION).setPackage(context.packageName)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            intent.identifier = readerName
+        }
+        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        } else {
+            PendingIntent.FLAG_UPDATE_CURRENT
+        }
+        return PendingIntent.getBroadcast(context, readerName.hashCode(), intent, flags)
+    }
+
+    private fun runOnUsbExecutor(result: Result?, block: () -> Unit) {
+        try {
+            usbExecutor.execute(block)
+        } catch (_: RejectedExecutionException) {
+            if (result != null) {
+                postError(result, "CCID_DETACHED", "CCID plugin is detached")
+            }
+        }
+    }
 
     private fun findReaderForUsbIntent(intent: Intent, device: UsbDevice?): Reader? {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -44,52 +86,64 @@ class CcidPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
 
     private val usbReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            if (intent.action == ACTION_USB_PERMISSION) {
-                val device: UsbDevice? = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
-                if (intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)) {
-                    device?.apply {
-                        val reader = findReaderForUsbIntent(intent, this)
-                        if (reader == null) {
-                            Log.e(TAG, "Reader not found")
-                            return
-                        }
-                        val pendingResult = reader.result
-                        if (reader.permissionOnly || pendingResult == null) {
-                            readers[reader.name] = reader.copy(result = null, permissionOnly = false)
-                            eventSink?.success(mapOf("type" to "permission_granted", "reader" to reader.name))
-                            pendingResult?.success(null)
-                            return
-                        }
-                        val _ccid = try {
-                            connectToInterface(device, reader.interfaceIdx)
-                        } catch (e: Exception) {
-                            readers[reader.name] = reader.copy(result = null, permissionOnly = false)
-                            pendingResult.error(
-                                "CCID_READER_CONNECT_ERROR",
-                                e.message ?: "Failed to connect [r]",
-                                null
-                            )
-                            return
-                        }
-                        if (_ccid != null) {
-                            readers[reader.name] = reader.copy(ccid = _ccid.first, result = null, permissionOnly = false)
-                            eventSink?.success(mapOf("type" to "permission_granted", "reader" to reader.name))
-                            pendingResult.success(_ccid.second)
-                        } else {
-                            readers[reader.name] = reader.copy(result = null, permissionOnly = false)
-                            pendingResult.error(
-                                "CCID_READER_CONNECT_ERROR",
-                                "Failed to connect [r]",
-                                null
-                            )
-                        }
+            if (intent.action != ACTION_USB_PERMISSION) return
+            @Suppress("DEPRECATION")
+            val device: UsbDevice? = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+            val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
+            runOnUsbExecutor(null) {
+                val reader = findReaderForUsbIntent(intent, device)
+                if (granted) {
+                    if (reader == null) {
+                        Log.e(TAG, "Reader not found")
+                        return@runOnUsbExecutor
+                    }
+                    val pendingResult = reader.result
+                    if (reader.permissionOnly || pendingResult == null) {
+                        readers[reader.name] = reader.copy(result = null, permissionOnly = false)
+                        postEvent(mapOf("type" to "permission_granted", "reader" to reader.name))
+                        if (pendingResult != null) postSuccess(pendingResult, null)
+                        return@runOnUsbExecutor
+                    }
+                    val targetDevice = device
+                        ?: usbManager.deviceList[reader.deviceName]
+                    if (targetDevice == null) {
+                        readers[reader.name] = reader.copy(result = null, permissionOnly = false)
+                        postError(
+                            pendingResult,
+                            "CCID_READER_CONNECT_ERROR",
+                            "USB device unavailable after permission grant",
+                        )
+                        return@runOnUsbExecutor
+                    }
+                    val _ccid = try {
+                        connectToInterface(targetDevice, reader.interfaceIdx)
+                    } catch (e: Exception) {
+                        readers[reader.name] = reader.copy(result = null, permissionOnly = false)
+                        postError(
+                            pendingResult,
+                            "CCID_READER_CONNECT_ERROR",
+                            e.message ?: "Failed to connect [r]",
+                        )
+                        return@runOnUsbExecutor
+                    }
+                    if (_ccid != null) {
+                        readers[reader.name] = reader.copy(ccid = _ccid.first, result = null, permissionOnly = false)
+                        postEvent(mapOf("type" to "permission_granted", "reader" to reader.name))
+                        postSuccess(pendingResult, _ccid.second)
+                    } else {
+                        readers[reader.name] = reader.copy(result = null, permissionOnly = false)
+                        postError(
+                            pendingResult,
+                            "CCID_READER_CONNECT_ERROR",
+                            "Failed to connect [r]",
+                        )
                     }
                 } else {
                     Log.d(TAG, "permission denied for device $device")
-                    val reader = findReaderForUsbIntent(intent, device)
                     if (reader != null && reader.result != null) {
-                        reader.result.error("CCID_PERMISSION_DENIED", "USB permission denied", null)
+                        val pendingResult = reader.result
                         readers[reader.name] = reader.copy(result = null, permissionOnly = false)
+                        postError(pendingResult, "CCID_PERMISSION_DENIED", "USB permission denied")
                     }
                 }
             }
@@ -99,6 +153,9 @@ class CcidPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
     override fun onAttachedToEngine(flutterPluginBinding: FlutterPlugin.FlutterPluginBinding) {
         context = flutterPluginBinding.applicationContext
         usbManager = context.getSystemService(Context.USB_SERVICE) as UsbManager
+        if (usbExecutor.isShutdown) {
+            usbExecutor = Executors.newSingleThreadExecutor()
+        }
         channel = MethodChannel(flutterPluginBinding.binaryMessenger, "ccid")
         channel.setMethodCallHandler(this)
 
@@ -126,11 +183,17 @@ class CcidPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
         eventChannel = null
         eventSink = null
         runCatching { context.unregisterReceiver(usbReceiver) }
-        for (name in readers.keys.toList()) {
-            val reader = readers[name] ?: continue
-            closeReaderConnection(reader)
-            readers[name] = reader.copy(ccid = null, result = null, permissionOnly = false)
+        val executorToShutdown = usbExecutor
+        runCatching {
+            executorToShutdown.execute {
+                for (name in readers.keys.toList()) {
+                    val reader = readers[name] ?: continue
+                    closeReaderConnection(reader)
+                    readers[name] = reader.copy(ccid = null, result = null, permissionOnly = false)
+                }
+            }
         }
+        executorToShutdown.shutdown()
     }
 
     /** Releases the USB resources a reader holds, tolerating a closed handle. */
@@ -147,14 +210,22 @@ class CcidPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
     override fun onMethodCall(call: MethodCall, result: Result) {
         when (call.method) {
             "listReaders" -> {
-                result.success(listReaders())
+                runOnUsbExecutor(result) {
+                    try {
+                        postSuccess(result, listReaders())
+                    } catch (e: Exception) {
+                        postError(result, "CCID_LIST_ERROR", e.message)
+                    }
+                }
             }
 
             "listReaderATRs" -> {
-                try {
-                    result.success(listReadersWithATR())
-                } catch (e: Exception) {
-                    result.error("CCID_LIST_ERROR", e.message, null)
+                runOnUsbExecutor(result) {
+                    try {
+                        postSuccess(result, listReadersWithATR())
+                    } catch (e: Exception) {
+                        postError(result, "CCID_LIST_ERROR", e.message)
+                    }
                 }
             }
 
@@ -164,7 +235,9 @@ class CcidPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
                     result.error("INVALID_ARGUMENTS", "Reader name required", null)
                     return
                 }
-                connect(name, result)
+                runOnUsbExecutor(result) {
+                    connect(name, result)
+                }
             }
 
             "requestPermission" -> {
@@ -173,7 +246,9 @@ class CcidPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
                     result.error("INVALID_ARGUMENTS", "Reader name required", null)
                     return
                 }
-                requestPermission(name, result)
+                runOnUsbExecutor(result) {
+                    requestPermission(name, result)
+                }
             }
 
             "transceive" -> {
@@ -183,21 +258,29 @@ class CcidPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
                     result.error("INVALID_ARGUMENTS", "reader and capdu required", null)
                     return
                 }
-                val reader = readers[name]
-                if (reader == null) {
-                    result.error("CCID_READER_NOT_FOUND", "Reader not found", null)
-                    return
-                }
-                val ccid = reader.ccid
-                if (ccid == null) {
-                    result.error("CCID_READER_NOT_CONNECTED", "Reader not connected", null)
-                    return
-                }
-                try {
-                    val resp = ccid.xfrBlock(capdu.hexToByteArray())
-                    result.success(resp.toHexString())
+                val apduBytes = try {
+                    capdu.hexToByteArray()
                 } catch (e: Exception) {
-                    result.error("CCID_TRANSCEIVE_ERROR", e.message, null)
+                    result.error("INVALID_ARGUMENTS", e.message ?: "Invalid hex APDU", null)
+                    return
+                }
+                runOnUsbExecutor(result) {
+                    val reader = readers[name]
+                    if (reader == null) {
+                        postError(result, "CCID_READER_NOT_FOUND", "Reader not found")
+                        return@runOnUsbExecutor
+                    }
+                    val ccid = reader.ccid
+                    if (ccid == null) {
+                        postError(result, "CCID_READER_NOT_CONNECTED", "Reader not connected")
+                        return@runOnUsbExecutor
+                    }
+                    try {
+                        val resp = ccid.xfrBlock(apduBytes)
+                        postSuccess(result, resp.toHexString())
+                    } catch (e: Exception) {
+                        postError(result, "CCID_TRANSCEIVE_ERROR", e.message)
+                    }
                 }
             }
 
@@ -207,42 +290,44 @@ class CcidPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
                     result.error("INVALID_ARGUMENTS", "Reader name required", null)
                     return
                 }
-                val reader = readers[name]
-                if (reader == null) {
-                    result.error("CCID_READER_NOT_FOUND", "Reader not found", null)
-                    return
-                }
-                val ccid = reader.ccid
-                if (ccid == null) {
-                    result.error("CCID_READER_NOT_CONNECTED", "Reader not connected", null)
-                    return
-                }
-                try {
-                    Log.d(TAG, "Powering off: $reader")
-                    ccid.iccPowerOff()
-                } catch (e: Exception) {
-                    Log.d(TAG, "Powering off failed ($e), attempting power on")
-                }
-                Log.d(TAG, "Powering on: $reader")
-                var atr: String? = null
-                var lastError: Exception? = null
-                for (i in 0..10) {
-                    try {
-                        atr = ccid.iccPowerOn().toHexString()
-                        break
-                    } catch (e: Exception) {
-                        lastError = e
-                        Log.d(TAG, "Powering on: $reader failed ($e). retrying")
+                runOnUsbExecutor(result) {
+                    val reader = readers[name]
+                    if (reader == null) {
+                        postError(result, "CCID_READER_NOT_FOUND", "Reader not found")
+                        return@runOnUsbExecutor
                     }
-                }
-                if (atr != null) {
-                    result.success(atr)
-                } else {
-                    result.error(
-                        "CCID_POWER_CYCLE_ERROR",
-                        "Failed to power on card: ${lastError?.message}",
-                        null
-                    )
+                    val ccid = reader.ccid
+                    if (ccid == null) {
+                        postError(result, "CCID_READER_NOT_CONNECTED", "Reader not connected")
+                        return@runOnUsbExecutor
+                    }
+                    try {
+                        Log.d(TAG, "Powering off: $reader")
+                        ccid.iccPowerOff()
+                    } catch (e: Exception) {
+                        Log.d(TAG, "Powering off failed ($e), attempting power on")
+                    }
+                    Log.d(TAG, "Powering on: $reader")
+                    var atr: String? = null
+                    var lastError: Exception? = null
+                    for (i in 0..10) {
+                        try {
+                            atr = ccid.iccPowerOn().toHexString()
+                            break
+                        } catch (e: Exception) {
+                            lastError = e
+                            Log.d(TAG, "Powering on: $reader failed ($e). retrying")
+                        }
+                    }
+                    if (atr != null) {
+                        postSuccess(result, atr)
+                    } else {
+                        postError(
+                            result,
+                            "CCID_POWER_CYCLE_ERROR",
+                            "Failed to power on card: ${lastError?.message}",
+                        )
+                    }
                 }
             }
 
@@ -252,14 +337,16 @@ class CcidPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
                     result.error("INVALID_ARGUMENTS", "Reader name required", null)
                     return
                 }
-                val reader = readers[name]
-                if (reader == null) {
-                    result.error("CCID_READER_NOT_FOUND", "Reader not found", null)
-                    return
+                runOnUsbExecutor(result) {
+                    val reader = readers[name]
+                    if (reader == null) {
+                        postError(result, "CCID_READER_NOT_FOUND", "Reader not found")
+                        return@runOnUsbExecutor
+                    }
+                    closeReaderConnection(reader)
+                    readers[name] = reader.copy(ccid = null)
+                    postSuccess(result, null)
                 }
-                closeReaderConnection(reader)
-                readers[name] = reader.copy(ccid = null)
-                result.success(null)
             }
 
             else -> {
@@ -281,8 +368,10 @@ class CcidPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
 
     private fun listReaders(): List<String> {
         val readerTree = mutableMapOf<String, MutableList<Reader>>()
+        val activeDeviceNames = mutableSetOf<String>()
 
         usbManager.deviceList.values.forEach { device ->
+            activeDeviceNames.add(device.deviceName)
             (0 until device.interfaceCount).forEach { i ->
                 val usbInterface = device.getInterface(i)
                 if (usbInterface.interfaceClass == UsbConstants.USB_CLASS_CSCID) {
@@ -293,9 +382,30 @@ class CcidPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
             }
         }
 
+        // Remove readers that were unplugged.
+        val removedNames = readers.keys.filter { it !in readerTree }
+        for (name in removedNames) {
+            val stale = readers.remove(name) ?: continue
+            closeReaderConnection(stale)
+            stale.result?.let {
+                postError(it, "CCID_READER_DISCONNECTED", "USB reader disconnected")
+            }
+        }
+        readerATR.keys.retainAll(activeDeviceNames)
+
+        // Add newly attached readers or refresh entries whose USB device path changed on replug.
         readerTree.forEach { (name, list) ->
-            if (!readers.contains(name))
-                readers[name] = list[0]
+            val candidate = list[0]
+            val existing = readers[name]
+            if (existing == null) {
+                readers[name] = candidate
+            } else if (existing.deviceName != candidate.deviceName || existing.interfaceIdx != candidate.interfaceIdx) {
+                closeReaderConnection(existing)
+                existing.result?.let {
+                    postError(it, "CCID_READER_DISCONNECTED", "USB reader replugged")
+                }
+                readers[name] = candidate
+            }
         }
 
         return readers.keys.toList()
@@ -305,27 +415,21 @@ class CcidPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
         val results = mutableMapOf<String, String>()
         val readerNames = listReaders()
         readerNames.forEach { readerName ->
-            val device = usbManager.deviceList.filter { it.key == readers[readerName]!!.deviceName }.values.firstOrNull()
+            val reader = readers[readerName] ?: return@forEach
+            val device = usbManager.deviceList[reader.deviceName]
             if (device != null) {
                 if (!usbManager.hasPermission(device)) {
-
-
-                    val intent = Intent(ACTION_USB_PERMISSION)
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        intent.identifier = readerName
-                    }
-                    val pendingIntent = PendingIntent.getBroadcast(context, 0, intent, PendingIntent.FLAG_IMMUTABLE)
-                    usbManager.requestPermission(device, pendingIntent)
-                    results.put(readerName, "[NO_PERMISSION]");
-                } else if (readerATR.contains(device.hashCode())){
-                    results.put(readerName, readerATR[device.hashCode()]!!);
+                    usbManager.requestPermission(device, createUsbPermissionPendingIntent(readerName))
+                    results[readerName] = "[NO_PERMISSION]"
+                } else if (readerATR.containsKey(device.deviceName)) {
+                    results[readerName] = readerATR[device.deviceName]!!
                 } else {
                     val resp = runCatching {
-                        connectToInterface(device, readers[readerName]!!.interfaceIdx)
+                        connectToInterface(device, reader.interfaceIdx)
                     }.getOrNull()
-                    results.put(readerName, resp?.second ?: "");
+                    results[readerName] = resp?.second ?: ""
                     if (resp != null) {
-                        readerATR[device.hashCode()] = resp.second
+                        readerATR[device.deviceName] = resp.second
                         // Probing owns this connection; nothing keeps the handle.
                         resp.first.close()
                     }
@@ -336,49 +440,44 @@ class CcidPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
     }
 
     private fun connect(name: String, result: Result) {
-        val reader = readers[name]
+        var reader = readers[name]
         if (reader == null) {
-            result.error("CCID_READER_NOT_FOUND", "Reader not found", null)
+            postError(result, "CCID_READER_NOT_FOUND", "Reader not found")
             return
         }
-        val device =
-            usbManager.deviceList.filter { it.key == reader.deviceName }.values.firstOrNull()
+        val device = usbManager.deviceList[reader.deviceName]
         if (device == null) {
-            result.error("CCID_READER_NOT_FOUND", "Reader not found", null)
+            postError(result, "CCID_READER_NOT_FOUND", "Reader not found")
             return
         }
 
         if (reader.ccid != null) {
             closeReaderConnection(reader)
-            readers[name] = reader.copy(ccid = null)
-//            result.error("CCID_READER_ALREADY_CONNECTED", "Reader already connected", null)
-//            return
+            reader = reader.copy(ccid = null)
+            readers[name] = reader
         }
 
         if (!usbManager.hasPermission(device)) {
-            readers[name] = reader.copy(result = result)
-            val intent = Intent(ACTION_USB_PERMISSION)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                intent.identifier = name
+            reader.result?.let {
+                postError(it, "CCID_REQUEST_SUPERSEDED", "Superseded by a newer connect request")
             }
-            val pendingIntent = PendingIntent.getBroadcast(context, 0, intent, PendingIntent.FLAG_IMMUTABLE)
-            usbManager.requestPermission(device, pendingIntent)
-
+            readers[name] = reader.copy(result = result, permissionOnly = false)
+            usbManager.requestPermission(device, createUsbPermissionPendingIntent(name))
             return
         } else {
             Log.e(TAG, "Permission OK. Connecting")
             try {
                 val _ccid = connectToInterface(device, reader.interfaceIdx)
                 if (_ccid != null) {
-                    readers[name] = reader.copy(ccid = _ccid.first)
-                    result.success(_ccid.second)
+                    readers[name] = reader.copy(ccid = _ccid.first, result = null, permissionOnly = false)
+                    postSuccess(result, _ccid.second)
                 } else {
-                    result.error("CCID_READER_CONNECT_ERROR", "Failed to connect [c]", null)
+                    postError(result, "CCID_READER_CONNECT_ERROR", "Failed to connect [c]")
                 }
             } catch (c: CcidCardNotFoundException) {
-                result.error("CCID_READER_CONNECT_ERROR", "No card in reader", null)
+                postError(result, "CCID_READER_CONNECT_ERROR", "No card in reader")
             } catch (e: Exception) {
-                result.error("CCID_READER_CONNECT_ERROR", e.message ?: "Failed to connect [c]", null)
+                postError(result, "CCID_READER_CONNECT_ERROR", e.message ?: "Failed to connect [c]")
             }
         }
     }
@@ -386,26 +485,23 @@ class CcidPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
     private fun requestPermission(name: String, result: Result) {
         val reader = readers[name]
         if (reader == null) {
-            result.error("CCID_READER_NOT_FOUND", "Reader not found", null)
+            postError(result, "CCID_READER_NOT_FOUND", "Reader not found")
             return
         }
-        val device =
-            usbManager.deviceList.filter { it.key == reader.deviceName }.values.firstOrNull()
+        val device = usbManager.deviceList[reader.deviceName]
         if (device == null) {
-            result.error("CCID_READER_NOT_FOUND", "Reader not found", null)
+            postError(result, "CCID_READER_NOT_FOUND", "Reader not found")
             return
         }
 
         if (usbManager.hasPermission(device)) {
-            result.success(null)
+            postSuccess(result, null)
         } else {
-            readers[name] = reader.copy(result = result, permissionOnly = true)
-            val intent = Intent(ACTION_USB_PERMISSION)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                intent.identifier = name
+            reader.result?.let {
+                postError(it, "CCID_REQUEST_SUPERSEDED", "Superseded by a newer permission request")
             }
-            val pendingIntent = PendingIntent.getBroadcast(context, 0, intent, PendingIntent.FLAG_IMMUTABLE)
-            usbManager.requestPermission(device, pendingIntent)
+            readers[name] = reader.copy(result = result, permissionOnly = true)
+            usbManager.requestPermission(device, createUsbPermissionPendingIntent(name))
         }
     }
 
@@ -425,7 +521,7 @@ class CcidPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
         }
         val ccid = Ccid(usbConnection, endpoints.first, endpoints.second, usbInterface)
         try {
-            val descriptor = ccid.getDescriptor(interfaceIdx)
+            val descriptor = ccid.getDescriptor(usbInterface.id)
             // XfrBlock carries the APDU and the reader's firmware handles T=0 or
             // T=1 itself, so a T=1-only reader is perfectly usable; the old T=0
             // gate rejected every one of them.

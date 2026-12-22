@@ -41,6 +41,12 @@ class NBridgeBackend(private val context: Context) {
     private fun closeAllConnections() {
         omapi.closeAll()
         tmapi.closeAll()
+        runCatching {
+            val access = CallerAccessStore.getInstance(context)
+            synchronized(access.policy) {
+                access.policy.clear()
+            }
+        }
     }
     @Volatile
     private var initialized = false

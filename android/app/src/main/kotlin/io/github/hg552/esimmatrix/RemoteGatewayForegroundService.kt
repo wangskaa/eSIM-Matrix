@@ -6,12 +6,14 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.database.ContentObserver
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -135,16 +137,37 @@ internal class RemoteGatewayForegroundService : Service() {
     private fun seedLatestSmsId() {
         if (!hasReadSmsPermission()) return
         try {
-            contentResolver.query(
-                SMS_INBOX_URI,
-                arrayOf("_id"),
-                null,
-                null,
-                "_id DESC LIMIT 1",
-            )?.use { cursor ->
-                lastObservedSmsId = if (cursor.moveToFirst()) cursor.getLong(0) else 0L
+            val cursor = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val args = Bundle().apply {
+                    putString(ContentResolver.QUERY_ARG_SQL_SORT_ORDER, "_id DESC")
+                    putInt(ContentResolver.QUERY_ARG_LIMIT, 1)
+                }
+                contentResolver.query(SMS_INBOX_URI, arrayOf("_id"), args, null)
+            } else {
+                contentResolver.query(
+                    SMS_INBOX_URI,
+                    arrayOf("_id"),
+                    null,
+                    null,
+                    "_id DESC",
+                )
             }
-        } catch (_: Exception) {}
+            cursor?.use {
+                lastObservedSmsId = if (it.moveToFirst()) it.getLong(0) else 0L
+            }
+        } catch (_: Exception) {
+            runCatching {
+                contentResolver.query(
+                    SMS_INBOX_URI,
+                    arrayOf("_id"),
+                    null,
+                    null,
+                    "_id DESC",
+                )?.use {
+                    lastObservedSmsId = if (it.moveToFirst()) it.getLong(0) else 0L
+                }
+            }
+        }
     }
 
     private fun scanNewInboxSms() {

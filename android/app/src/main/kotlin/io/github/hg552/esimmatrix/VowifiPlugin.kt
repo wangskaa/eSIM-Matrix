@@ -103,15 +103,41 @@ class VowifiPlugin :
                 isDaemon = true
                 start()
             }
-            if (!process.waitFor(timeoutSeconds, TimeUnit.SECONDS)) {
-                process.destroyForcibly()
+            try {
+                val exited = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    process.waitFor(timeoutSeconds, TimeUnit.SECONDS)
+                } else {
+                    val deadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSeconds)
+                    var done = false
+                    while (System.nanoTime() < deadlineNs) {
+                        try {
+                            process.exitValue()
+                            done = true
+                            break
+                        } catch (_: IllegalThreadStateException) {
+                            Thread.sleep(50L)
+                        }
+                    }
+                    done
+                }
+                if (!exited) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        process.destroyForcibly()
+                    } else {
+                        process.destroy()
+                    }
+                    runCatching { process.inputStream.close() }
+                    runCatching { drainThread.join(200L) }
+                    Pair(-1, "timeout")
+                } else {
+                    runCatching { drainThread.join(500L) }
+                    val output = String(captured.toByteArray(), Charsets.UTF_8).trim()
+                    Pair(process.exitValue(), output)
+                }
+            } finally {
                 runCatching { process.inputStream.close() }
-                runCatching { drainThread.join(200L) }
-                Pair(-1, "timeout")
-            } else {
-                runCatching { drainThread.join(500L) }
-                val output = String(captured.toByteArray(), Charsets.UTF_8).trim()
-                Pair(process.exitValue(), output)
+                runCatching { process.errorStream.close() }
+                runCatching { process.outputStream.close() }
             }
         } catch (e: Throwable) {
             Pair(-1, e.message ?: e.javaClass.simpleName)

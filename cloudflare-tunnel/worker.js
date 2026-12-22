@@ -8,8 +8,9 @@
  * - The encryption key never reaches Cloudflare's servers.
  */
 
-// In-memory SSE clients set per channel (POP-local)
-const sseClients = new Map();
+const AUTH_REFRESH_INTERVAL_MS = 86400 * 1000;
+const MAX_STORED_MESSAGES = 35;
+const MAX_KV_METADATA_BYTES = 900;
 
 export default {
   async fetch(request, env, ctx) {
@@ -99,30 +100,69 @@ function isValidCipherField(val, maxLen) {
 }
 
 async function verifyAuth(kv, channelId, token, { allowCreate = true } = {}) {
+  if (!kv) return false;
   if (!channelId || !token) return false;
   if (!/^[a-zA-Z0-9_-]{4,64}$/.test(channelId)) return false;
   if (!/^[a-fA-F0-9]{64}$/.test(token)) return false;
 
-  if (kv) {
-    const authKey = `auth:${channelId}`;
-    const stored = await kv.get(authKey);
-    if (!stored) {
-      if (!allowCreate) return false;
-      // First write registration binds this channel to the token
-      await kv.put(authKey, token.toLowerCase(), { expirationTtl: 86400 * 30 });
-      return true;
-    }
-    const matched = constantTimeEqual(stored, token);
-    if (matched && allowCreate) {
-      // Refresh channel ownership TTL on verified device writes so active channels do not expire.
-      await kv.put(authKey, stored.toLowerCase(), { expirationTtl: 86400 * 30 });
-    }
-    return matched;
+  const authKey = `auth:${channelId}`;
+  let stored = null;
+  let refreshedAt = 0;
+  if (typeof kv.getWithMetadata === 'function') {
+    const res = await kv.getWithMetadata(authKey);
+    stored = res ? res.value : null;
+    refreshedAt = res && res.metadata && typeof res.metadata.refreshedAt === 'number'
+      ? res.metadata.refreshedAt
+      : 0;
+  } else {
+    stored = await kv.get(authKey);
   }
-  return true;
+
+  if (!stored) {
+    if (!allowCreate) return false;
+    // First write registration binds this channel to the token
+    await kv.put(authKey, token.toLowerCase(), {
+      expirationTtl: 86400 * 30,
+      metadata: { refreshedAt: Date.now() },
+    });
+    return true;
+  }
+  const matched = constantTimeEqual(stored, token);
+  if (matched && allowCreate && Date.now() - refreshedAt > AUTH_REFRESH_INTERVAL_MS) {
+    // Refresh channel ownership TTL at most once per 24h to stay well below
+    // Workers KV's 1 write/sec/key limit and Free-tier daily write quotas.
+    await kv.put(authKey, stored.toLowerCase(), {
+      expirationTtl: 86400 * 30,
+      metadata: { refreshedAt: Date.now() },
+    });
+  }
+  return matched;
+}
+
+async function parseJsonObject(request) {
+  try {
+    const parsed = await request.json();
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    return parsed;
+  } catch (_) {
+    return null;
+  }
+}
+
+function makeMessageKvKey(channelId, timestamp, id) {
+  const clamped = Math.max(0, Math.min(9999999999999, Math.floor(timestamp)));
+  const reverseTs = String(9999999999999 - clamped).padStart(13, '0');
+  return `m2:${channelId}:${reverseTs}_${id}`;
 }
 
 async function handlePush(request, kv, corsHeaders) {
+  if (!kv) {
+    return new Response(JSON.stringify({ error: 'storage_unconfigured' }), {
+      status: 503,
+      headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders },
+    });
+  }
+
   const channelId = request.headers.get('X-Channel-Id');
   const token = request.headers.get('X-Channel-Token');
 
@@ -141,7 +181,13 @@ async function handlePush(request, kv, corsHeaders) {
     });
   }
 
-  const body = await request.json();
+  const body = await parseJsonObject(request);
+  if (!body) {
+    return new Response(JSON.stringify({ error: 'invalid_json' }), {
+      status: 400,
+      headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders },
+    });
+  }
   const rawId = typeof body.id === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(body.id)
     ? body.id
     : null;
@@ -150,7 +196,9 @@ async function handlePush(request, kv, corsHeaders) {
     id: id,
     iv: body.iv,
     ciphertext: body.ciphertext,
-    timestamp: typeof body.timestamp === 'number' ? body.timestamp : Date.now(),
+    timestamp: typeof body.timestamp === 'number' && Number.isFinite(body.timestamp)
+      ? body.timestamp
+      : Date.now(),
   };
 
   if (!isValidCipherField(item.iv, 128) || !isValidCipherField(item.ciphertext, 32768)) {
@@ -160,18 +208,16 @@ async function handlePush(request, kv, corsHeaders) {
     });
   }
 
-  if (kv) {
-    // Store the rolling 50-message window in one KV value so /api/poll stays
-    // well below Cloudflare Workers' 50-subrequest limit even with 50 messages.
-    const listKey = `msgs:${channelId}`;
-    let list = await kv.get(listKey, 'json');
-    if (!Array.isArray(list)) list = [];
-    list = [item, ...list.filter((existing) => existing && existing.id !== id)].slice(0, 50);
-    await kv.put(listKey, JSON.stringify(list), { expirationTtl: 86400 * 7 });
+  // Write each SMS to an immutable per-message KV key so bursts (<1s apart)
+  // never collide on KV's 1 write/sec/key limit or lose concurrent updates.
+  // Embed small payloads in KV metadata so /api/poll reads up to 35 SMS in 1 list() call.
+  const serialized = JSON.stringify(item);
+  const kvKey = makeMessageKvKey(channelId, item.timestamp, id);
+  const putOptions = { expirationTtl: 86400 * 7 };
+  if (serialized.length <= MAX_KV_METADATA_BYTES) {
+    putOptions.metadata = { item };
   }
-
-  // Broadcast to local SSE clients
-  broadcastSSE(channelId, { type: 'sms', item });
+  await kv.put(kvKey, serialized, putOptions);
 
   return new Response(JSON.stringify({ success: true, id }), {
     headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders },
@@ -179,6 +225,13 @@ async function handlePush(request, kv, corsHeaders) {
 }
 
 async function handleHeartbeat(request, kv, corsHeaders) {
+  if (!kv) {
+    return new Response(JSON.stringify({ error: 'storage_unconfigured' }), {
+      status: 503,
+      headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders },
+    });
+  }
+
   const channelId = request.headers.get('X-Channel-Id');
   const token = request.headers.get('X-Channel-Token');
 
@@ -197,7 +250,13 @@ async function handleHeartbeat(request, kv, corsHeaders) {
     });
   }
 
-  const payload = await request.json();
+  const payload = await parseJsonObject(request);
+  if (!payload) {
+    return new Response(JSON.stringify({ error: 'invalid_json' }), {
+      status: 400,
+      headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders },
+    });
+  }
   if (!isValidCipherField(payload.iv, 128) || !isValidCipherField(payload.ciphertext, 8192)) {
     return new Response(JSON.stringify({ error: 'invalid_payload' }), {
       status: 400,
@@ -207,14 +266,12 @@ async function handleHeartbeat(request, kv, corsHeaders) {
   const hbData = {
     iv: payload.iv,
     ciphertext: payload.ciphertext,
-    timestamp: typeof payload.timestamp === 'number' ? payload.timestamp : Date.now(),
+    timestamp: typeof payload.timestamp === 'number' && Number.isFinite(payload.timestamp)
+      ? payload.timestamp
+      : Date.now(),
   };
 
-  if (kv) {
-    await kv.put(`hb:${channelId}`, JSON.stringify(hbData), { expirationTtl: 3600 });
-  }
-
-  broadcastSSE(channelId, { type: 'heartbeat', data: hbData });
+  await kv.put(`hb:${channelId}`, JSON.stringify(hbData), { expirationTtl: 3600 });
 
   return new Response(JSON.stringify({ success: true }), {
     headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders },
@@ -222,6 +279,13 @@ async function handleHeartbeat(request, kv, corsHeaders) {
 }
 
 async function handlePoll(request, url, kv, corsHeaders) {
+  if (!kv) {
+    return new Response(JSON.stringify({ error: 'storage_unconfigured' }), {
+      status: 503,
+      headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders },
+    });
+  }
+
   const channelId = url.searchParams.get('channel');
   const token = url.searchParams.get('token');
   const since = parseInt(url.searchParams.get('since') || '0', 10);
@@ -241,31 +305,39 @@ async function handlePoll(request, url, kv, corsHeaders) {
     });
   }
 
-  let items = [];
-  let heartbeat = null;
-
-  if (kv) {
-    const packed = await kv.get(`msgs:${channelId}`, 'json');
-    if (Array.isArray(packed)) {
-      for (const msg of packed) {
-        if (!msg) continue;
-        if (since && msg.timestamp <= since) continue;
-        items.push(msg);
+  const byId = new Map();
+  if (typeof kv.list === 'function') {
+    const listed = await kv.list({
+      prefix: `m2:${channelId}:`,
+      limit: MAX_STORED_MESSAGES,
+    });
+    const keys = listed && Array.isArray(listed.keys) ? listed.keys : [];
+    for (const entry of keys) {
+      let msg = entry && entry.metadata && entry.metadata.item ? entry.metadata.item : null;
+      if (!msg && entry && entry.name) {
+        msg = await kv.get(entry.name, 'json');
       }
-    } else {
-      // Backward-compatible fallback for pre-upgrade channels using idx:/msg: keys
-      // (capped to 40 reads so KV subrequests never exceed the 50-call Worker limit).
-      const idx = (await kv.get(`idx:${channelId}`, 'json')) || [];
-      for (const id of idx.slice(0, 40)) {
-        const msg = await kv.get(`msg:${channelId}:${id}`, 'json');
-        if (msg) {
-          if (since && msg.timestamp <= since) continue;
-          items.push(msg);
-        }
+      if (msg && msg.id) {
+        if (since && msg.timestamp <= since) continue;
+        byId.set(msg.id, msg);
       }
     }
-    heartbeat = await kv.get(`hb:${channelId}`, 'json');
   }
+
+  // Backward-compatible read of pre-upgrade packed array keys (msgs:<channelId>)
+  const packed = await kv.get(`msgs:${channelId}`, 'json');
+  if (Array.isArray(packed)) {
+    for (const msg of packed) {
+      if (!msg || !msg.id || byId.has(msg.id)) continue;
+      if (since && msg.timestamp <= since) continue;
+      byId.set(msg.id, msg);
+    }
+  }
+
+  const items = Array.from(byId.values())
+    .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0))
+    .slice(0, MAX_STORED_MESSAGES);
+  const heartbeat = await kv.get(`hb:${channelId}`, 'json');
 
   return new Response(JSON.stringify({ success: true, items, heartbeat }), {
     headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders },
@@ -273,6 +345,10 @@ async function handlePoll(request, url, kv, corsHeaders) {
 }
 
 async function handleStream(request, url, kv) {
+  if (!kv) {
+    return new Response('storage_unconfigured', { status: 503 });
+  }
+
   const channelId = url.searchParams.get('channel');
   const token = url.searchParams.get('token');
 
@@ -285,39 +361,30 @@ async function handleStream(request, url, kv) {
     return new Response('unauthorized_channel', { status: 403 });
   }
 
-  const { readable, writable } = new TransformStream();
-  const writer = writable.getWriter();
+  // Keep SSE purely within this request's context (Cloudflare Workers forbids
+  // cross-request stream writes); live SMS sync runs via /api/poll.
   const encoder = new TextEncoder();
-
-  // Send initial connected event using JSON.stringify to prevent SSE frame injection.
-  writer.write(encoder.encode(`event: connected\ndata: ${JSON.stringify({ channel: channelId })}\n\n`));
-
-  // Keep-alive ping interval
-  const pingTimer = setInterval(() => {
-    writer.write(encoder.encode(': ping\n\n')).catch(() => clearInterval(pingTimer));
-  }, 25000);
-
-  const client = {
-    writer,
-    encoder,
-    close: () => {
-      clearInterval(pingTimer);
-      try { writer.close(); } catch (_) {}
+  let pingTimer = null;
+  const readable = new ReadableStream({
+    start(controller) {
+      controller.enqueue(
+        encoder.encode(`event: connected\ndata: ${JSON.stringify({ channel: channelId })}\n\n`),
+      );
+      pingTimer = setInterval(() => {
+        try {
+          controller.enqueue(encoder.encode(': ping\n\n'));
+        } catch (_) {
+          if (pingTimer) clearInterval(pingTimer);
+        }
+      }, 25000);
+      request.signal.addEventListener('abort', () => {
+        if (pingTimer) clearInterval(pingTimer);
+        try { controller.close(); } catch (_) {}
+      });
     },
-  };
-
-  if (!sseClients.has(channelId)) {
-    sseClients.set(channelId, new Set());
-  }
-  sseClients.get(channelId).add(client);
-
-  request.signal.addEventListener('abort', () => {
-    client.close();
-    const set = sseClients.get(channelId);
-    if (set) {
-      set.delete(client);
-      if (set.size === 0) sseClients.delete(channelId);
-    }
+    cancel() {
+      if (pingTimer) clearInterval(pingTimer);
+    },
   });
 
   return new Response(readable, {
@@ -328,24 +395,6 @@ async function handleStream(request, url, kv) {
       'Access-Control-Allow-Origin': '*',
     },
   });
-}
-
-function broadcastSSE(channelId, payload) {
-  const set = sseClients.get(channelId);
-  if (!set || set.size === 0) return;
-  const json = JSON.stringify(payload);
-  const data = `data: ${json}\n\n`;
-  for (const client of set) {
-    try {
-      client.writer.write(client.encoder.encode(data)).catch(() => {
-        client.close();
-        set.delete(client);
-      });
-    } catch (_) {
-      client.close();
-      set.delete(client);
-    }
-  }
 }
 
 // -----------------------------------------------------------------------------
@@ -794,8 +843,8 @@ function renderDashboardHtml() {
     // Regular Expression for 4-8 digit OTP
     function extractOtp(body) {
       if (!body) return null;
-      // Keywords check
-      const kw = /(?:验证码|校验码|动态码|code|otp|verification|pin)\b[^0-9]{0,12}([0-9]{4,8})\b/i.exec(body);
+      // Keywords check (apply ASCII word boundary only to Latin keywords; double-escaped inside template literal)
+      const kw = /(?:验证码|校验码|动态码|(?:code|otp|verification|pin)\\b)[^0-9]{0,12}([0-9]{4,8})\\b/i.exec(body);
       if (kw && kw[1]) return kw[1];
       // Standalone numbers
       const stand = /(?<![0-9+-])([0-9]{4,8})(?![0-9])/g;
@@ -971,18 +1020,22 @@ function renderDashboardHtml() {
         if (res.items && Array.isArray(res.items)) {
           // Process in chronological order (oldest first so newest ends on top)
           const sorted = [...res.items].sort((a,b) => a.timestamp - b.timestamp);
+          const notifyNew = Boolean(state.initialPollDone);
           for (const item of sorted) {
-            await processEncryptedItem(item, false);
+            await processEncryptedItem(item, notifyNew);
           }
+          state.initialPollDone = true;
         }
         if (res.heartbeat) {
+          const isFresh = (Date.now() - (res.heartbeat.timestamp || 0)) < 90000;
           try {
             const hb = await decryptPayload(res.heartbeat.iv, res.heartbeat.ciphertext);
-            const isFresh = (Date.now() - (res.heartbeat.timestamp || 0)) < 90000;
             updateDeviceStatus(isFresh, hb);
           } catch (_) {
-            updateDeviceStatus(true, null);
+            updateDeviceStatus(isFresh, null);
           }
+        } else {
+          updateDeviceStatus(false, null);
         }
       } catch (_) {}
     }

@@ -53,6 +53,14 @@ class Ccid(
             0x00, 0x00, 0x00
         )
         sendCcidPcToRdrMessage(command)
+        // USB CCID 1.1 (§6.1.2/§6.2.2): PC_to_RDR_IccPowerOff always produces an
+        // RDR_to_PC_SlotStatus (0x81) reply. Consume it so subsequent commands do
+        // not read a stale header and desynchronize the sequence counter.
+        receiveCcidRdrToPcMessage(
+            expectedSeq = seq,
+            expectedType = MESSAGE_TYPE_RDR_TO_PC_SLOTSTATUS,
+            requireActiveIcc = false,
+        )
     }
 
     fun xfrBlock(apdu: ByteArray): ByteArray {
@@ -139,27 +147,38 @@ class Ccid(
         }
     }
 
-    private fun receiveCcidRdrToPcMessage(expectedSeq: Byte): CcidRdrToPcMessage {
+    private fun receiveCcidRdrToPcMessage(
+        expectedSeq: Byte,
+        expectedType: Byte = MESSAGE_TYPE_RDR_TO_PC_DATABLOCK,
+        requireActiveIcc: Boolean = true,
+    ): CcidRdrToPcMessage {
         var message: CcidRdrToPcMessage
         var wtxCount = 0
         do {
-            message = receiveRawMessage(expectedSeq)
+            message = receiveRawMessage(expectedSeq, expectedType)
             if (message.isStatusTimeoutExtensionRequest && ++wtxCount > MAX_WTX_COUNT) {
                 throw CcidException("CCID timeout extension limit exceeded")
             }
         } while (message.isStatusTimeoutExtensionRequest)
 
-        if (!message.isStatusSuccess) {
-            if (message.iccStatus == 2) {
-                throw CcidCardNotFoundException("Card error: ${message.iccStatus}")
+        if (requireActiveIcc) {
+            if (!message.isStatusSuccess) {
+                if (message.iccStatus == 2) {
+                    throw CcidCardNotFoundException("Card error: ${message.iccStatus}")
+                }
+                throw CcidException("Card error: ${message.iccStatus}")
             }
-            throw CcidException("Card error: ${message.iccStatus}")
+        } else if (message.commandStatus != 0x00) {
+            throw CcidException("Card power-off error: commandStatus=${message.commandStatus}, iccStatus=${message.iccStatus}")
         }
 
         return message
     }
 
-    private fun receiveRawMessage(expectedSeq: Byte): CcidRdrToPcMessage {
+    private fun receiveRawMessage(
+        expectedSeq: Byte,
+        expectedType: Byte = MESSAGE_TYPE_RDR_TO_PC_DATABLOCK,
+    ): CcidRdrToPcMessage {
         var retries = 3
         var bytesRead: Int
         val buffer = ByteArray(maxOf(bulkIn.maxPacketSize, HEADER_SIZE))
@@ -170,7 +189,7 @@ class Ccid(
         if (bytesRead < HEADER_SIZE) {
             throw CcidException("Incorrect header")
         }
-        if (buffer[0] != MESSAGE_TYPE_RDR_TO_PC_DATABLOCK) {
+        if (buffer[0] != expectedType) {
             throw CcidException("Unexpected message type")
         }
         val message = CcidRdrToPcMessage.parseHeader(buffer)
@@ -214,6 +233,7 @@ class Ccid(
         private const val MESSAGE_TYPE_PC_TO_RDR_ICCPOWEROFF = 0x63.toByte()
         private const val MESSAGE_TYPE_PC_TO_RDR_XFRBLOCK = 0x6F.toByte()
         private const val MESSAGE_TYPE_RDR_TO_PC_DATABLOCK = 0x80.toByte()
+        private const val MESSAGE_TYPE_RDR_TO_PC_SLOTSTATUS = 0x81.toByte()
     }
 }
 

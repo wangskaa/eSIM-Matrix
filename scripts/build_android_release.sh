@@ -28,8 +28,12 @@ cd "$ROOT"
 : "${ANDROID_HOME:?ANDROID_HOME must point at the Android SDK}"
 : "${RUSTUP_HOME:?RUSTUP_HOME must point at the rustup home}"
 : "${CARGO_HOME:?CARGO_HOME must point at the cargo home}"
-export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable-x86_64-pc-windows-gnu}"
 export PATH="$CARGO_HOME/bin:$PATH"
+if [ -z "${RUSTUP_TOOLCHAIN:-}" ]; then
+  RUSTUP_TOOLCHAIN="$(rustup show active-toolchain 2>/dev/null | awk '{print $1}' || true)"
+  RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable-x86_64-pc-windows-gnu}"
+fi
+export RUSTUP_TOOLCHAIN
 
 FLUTTER="${FLUTTER:-flutter}"
 APK_OUT="build/app/outputs/flutter-apk/app-m-release.apk"
@@ -41,6 +45,7 @@ UPDATE_FEED_URL="${UPDATE_FEED_URL:-https://esim-cdn.758777.xyz/update_feed.json
 
 # The name shown in the update dialog and the window title.
 APP_DISPLAY_NAME="${APP_DISPLAY_NAME:-eSIM-Matrix}"
+GM_PSK_URL="${GM_PSK_URL:-https://key.9esim.com/psk}"
 
 echo "==> toolchain"
 rustup --version
@@ -56,6 +61,7 @@ echo "==> building"
 "$FLUTTER" build apk --release --no-tree-shake-icons --flavor m \
   --dart-define=APP_VARIANT=multi --dart-define=APP_UPDATE_FEED_URL="$UPDATE_FEED_URL" \
   --dart-define=APP_DISPLAY_NAME="$APP_DISPLAY_NAME" \
+  --dart-define=GM_PSK_URL="$GM_PSK_URL" \
   --target-platform android-arm64 --no-pub
 
 echo "==> verifying native payload"

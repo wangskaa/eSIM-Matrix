@@ -47,6 +47,8 @@ class _SmsRelayPageState extends State<SmsRelayPage>
   int? _lastDeliveryAtMillis;
   String? _lastDeliveryError;
   String? _savedChatId;
+  String? _savedWebhookEndpoint;
+  String? _savedCfEndpoint;
   String? _lastSavedCfKey;
   String? _error;
   List<SmsHistoryEntry> _history = const <SmsHistoryEntry>[];
@@ -237,7 +239,15 @@ class _SmsRelayPageState extends State<SmsRelayPage>
         gwConfig = await _service.loadGatewayConfiguration();
       } catch (_) {}
       if (!mounted) return;
-      _endpointController.text = configuration.endpoint ?? '';
+      _savedWebhookEndpoint = configuration.webhookEndpoint;
+      _savedCfEndpoint = configuration.cfEndpoint;
+      _endpointController.text = switch (configuration.mode) {
+        SmsRelayMode.cfWorker =>
+          configuration.cfEndpoint ?? configuration.endpoint ?? '',
+        SmsRelayMode.webhook =>
+          configuration.webhookEndpoint ?? configuration.endpoint ?? '',
+        _ => configuration.webhookEndpoint ?? configuration.endpoint ?? '',
+      };
       _chatIdController.text = configuration.telegramChatId ?? '';
       _cfChannelController.text = configuration.cfChannelId ?? '';
       _cfTokenConfigured = configuration.cfTokenConfigured;
@@ -352,6 +362,12 @@ class _SmsRelayPageState extends State<SmsRelayPage>
   }
   void _onModeChanged(String? mode) {
     if (mode == null || mode == _mode) return;
+    final currentEndpoint = _endpointController.text.trim();
+    if (_mode == SmsRelayMode.cfWorker && currentEndpoint.isNotEmpty) {
+      _savedCfEndpoint = currentEndpoint;
+    } else if (_mode == SmsRelayMode.webhook && currentEndpoint.isNotEmpty) {
+      _savedWebhookEndpoint = currentEndpoint;
+    }
     _tokenController.clear();
     setState(() {
       _mode = mode;
@@ -361,12 +377,14 @@ class _SmsRelayPageState extends State<SmsRelayPage>
         _ => _webhookTokenConfigured,
       };
       if (mode == SmsRelayMode.cfWorker) {
-        if (_endpointController.text.trim().isEmpty) {
-          _endpointController.text = 'https://sms-kv.758777.xyz';
-        }
+        final nextCf = _savedCfEndpoint?.trim() ?? '';
+        _endpointController.text =
+            nextCf.isNotEmpty ? nextCf : 'https://sms-kv.758777.xyz';
         if (_cfChannelController.text.trim().isEmpty) {
           _generateRandomChannel();
         }
+      } else if (mode == SmsRelayMode.webhook) {
+        _endpointController.text = _savedWebhookEndpoint ?? '';
       }
       _error = null;
     });
@@ -552,7 +570,7 @@ class _SmsRelayPageState extends State<SmsRelayPage>
       if (confirmed != true || !mounted) return;
     }
     if (_enabled && !_permissionGranted) {
-      if (!await _requestPermission()) return;
+      if (!await _requestPermission() || !mounted) return;
     }
 
     setState(() {

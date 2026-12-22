@@ -286,11 +286,25 @@ class ProxyLinkageService {
     return utf8.decode(builder.takeBytes());
   }
 
+  Future<HttpClientResponse> _closeWithTimeout(
+    HttpClientRequest req,
+    Duration timeout,
+  ) async {
+    try {
+      return await req.close().timeout(timeout);
+    } catch (e) {
+      try {
+        req.abort(e);
+      } catch (_) {}
+      rethrow;
+    }
+  }
+
   /// Tests connectivity with the external controller.
   Future<({bool alive, String? version, String? error})> testConnection() async {
     try {
       final req = await _prepareRequest('GET', '/version');
-      final res = await req.close().timeout(_timeout);
+      final res = await _closeWithTimeout(req, _timeout);
       final bodyStr = await _readBoundedUtf8(res, _timeout);
       if (res.statusCode == HttpStatus.ok) {
         try {
@@ -315,7 +329,7 @@ class ProxyLinkageService {
   Future<Map<String, dynamic>?> getProxiesRaw() async {
     try {
       final req = await _prepareRequest('GET', '/proxies');
-      final res = await req.close().timeout(_timeout);
+      final res = await _closeWithTimeout(req, _timeout);
       if (res.statusCode != HttpStatus.ok) {
         await res.drain<void>().timeout(_timeout);
         _log.warning('GET /proxies returned ${res.statusCode}');
@@ -361,7 +375,7 @@ class ProxyLinkageService {
   Future<ProxyGroupInfo?> getGroup(String groupName) async {
     try {
       final req = await _prepareRequest('GET', '/proxies/${_encodeProxySegment(groupName)}');
-      final res = await req.close().timeout(_timeout);
+      final res = await _closeWithTimeout(req, _timeout);
       if (res.statusCode != HttpStatus.ok) {
         await res.drain<void>().timeout(_timeout);
         return null;
@@ -422,7 +436,7 @@ class ProxyLinkageService {
           '?url=${Uri.encodeComponent(url)}'
           '&timeout=${timeout.inMilliseconds}';
       final req = await _prepareRequest('GET', path);
-      final res = await req.close().timeout(timeout + const Duration(seconds: 2));
+      final res = await _closeWithTimeout(req, timeout + const Duration(seconds: 2));
       final bodyStr = await _readBoundedUtf8(res, timeout);
       final json = jsonDecode(bodyStr);
       if (json is Map<String, dynamic> && json['delay'] is num) {
@@ -471,7 +485,7 @@ class ProxyLinkageService {
         '/proxies/${_encodeProxySegment(groupName)}',
         body: payload,
       );
-      final res = await req.close().timeout(_timeout);
+      final res = await _closeWithTimeout(req, _timeout);
       // Clash external controller returns 204 No Content on success
       if (res.statusCode == HttpStatus.noContent || res.statusCode == HttpStatus.ok) {
         await res.drain<void>().catchError((Object _) {});

@@ -303,7 +303,7 @@ internal class SmsRelayReceiver : BroadcastReceiver() {
                             null
                         }
                         SmsRelayMode.CF_WORKER -> {
-                            val endpoint = settings.endpoint
+                            val endpoint = settings.cfEndpoint ?: settings.endpoint
                                 ?: return@runWithRetryBudget "endpoint_missing" to true
                             val channelId = settings.cfChannelId
                                 ?: return@runWithRetryBudget "channel_missing" to true
@@ -499,6 +499,7 @@ internal class CallRelayReceiver : BroadcastReceiver() {
         private const val TAG = "NexusCallRelay"
         private val ringDedupLock = Any()
         @Volatile private var lastRingAtMillis: Long = 0L
+        @Volatile private var lastNumberedRingAtMillis: Long = 0L
         @Volatile private var lastRingCaller: String = ""
         private val workerCounter = AtomicInteger(1)
         private val callExecutor = ThreadPoolExecutor(
@@ -536,7 +537,10 @@ internal class CallRelayReceiver : BroadcastReceiver() {
                 return
             }
             lastRingAtMillis = now
-            if (rawNumber.isNotEmpty()) lastRingCaller = rawNumber
+            if (rawNumber.isNotEmpty()) {
+                lastRingCaller = rawNumber
+                lastNumberedRingAtMillis = now
+            }
         }
         val callerDisplay = rawNumber.ifEmpty { "未知号码 (来电振铃)" }
         val origin = SmsRelayReceiver.readOriginFromIntent(context, intent)
@@ -560,7 +564,7 @@ internal class CallRelayReceiver : BroadcastReceiver() {
                 try {
                     if (rawNumber.isEmpty()) {
                         try { Thread.sleep(500L) } catch (_: InterruptedException) {}
-                        if (lastRingCaller.isNotEmpty() && System.currentTimeMillis() - lastRingAtMillis < 2000L) {
+                        if (lastNumberedRingAtMillis >= now) {
                             return@execute
                         }
                     }
@@ -793,12 +797,17 @@ internal object SmsRelayWebhookClient {
                 output.write(bytes)
                 output.flush()
             }
-            // Only the status line matters; the body is drained by closing.
-            val statusLine = socket.getInputStream()
-                .bufferedReader(StandardCharsets.ISO_8859_1)
-                .readLine()
-                ?: return 0
-            return statusLine.split(' ').getOrNull(1)?.toIntOrNull() ?: 0
+            // Only the status line matters; cap bytes read so a malformed response
+            // without a newline cannot exhaust heap memory.
+            val input = socket.getInputStream()
+            val statusBuf = StringBuilder(64)
+            while (statusBuf.length < 512) {
+                val b = input.read()
+                if (b == -1 || b == '\n'.code) break
+                if (b != '\r'.code) statusBuf.append(b.toChar())
+            }
+            if (statusBuf.isEmpty()) return 0
+            return statusBuf.toString().split(' ').getOrNull(1)?.toIntOrNull() ?: 0
         }
     }
 }
@@ -861,7 +870,10 @@ internal object SmsRelayCfWorkerClient {
             val responseCode = connection.responseCode
             runCatching {
                 val stream = if (responseCode in 200..299) connection.inputStream else connection.errorStream
-                stream?.use { it.readBytes() }
+                stream?.use { s ->
+                    val scratch = ByteArray(4096)
+                    s.read(scratch)
+                }
             }
             if (responseCode in 200..299) null else "http_$responseCode"
         } catch (e: Exception) {

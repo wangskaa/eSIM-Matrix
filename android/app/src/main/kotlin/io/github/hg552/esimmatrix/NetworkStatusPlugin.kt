@@ -269,7 +269,12 @@ class NetworkStatusPlugin :
             }
             simStateReceiver = receiver
             try {
-                context.registerReceiver(receiver, IntentFilter("android.intent.action.SIM_STATE_CHANGED"))
+                val filter = IntentFilter("android.intent.action.SIM_STATE_CHANGED")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+                } else {
+                    context.registerReceiver(receiver, filter)
+                }
             } catch (_: RuntimeException) {
                 simStateReceiver = null
             }

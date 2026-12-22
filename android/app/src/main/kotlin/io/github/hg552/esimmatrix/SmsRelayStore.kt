@@ -27,6 +27,7 @@ internal data class SmsRelaySettings(
     val enabled: Boolean,
     val endpoint: String?,
     val webhookEndpoint: String?,
+    val cfEndpoint: String? = null,
     val telegramChatId: String?,
     val cfChannelId: String?,
     val token: String?,
@@ -131,7 +132,11 @@ internal object SmsRelayStore {
         val cfEndpoint = preferences.getString(KEY_CF_ENDPOINT, null)
             ?: legacyEndpoint?.takeIf { mode == SmsRelayMode.CF_WORKER || it.contains(".workers.dev", ignoreCase = true) }
         val webhookEndpoint = preferences.getString(KEY_WEBHOOK_ENDPOINT, null)
-            ?: legacyEndpoint?.takeIf { mode != SmsRelayMode.CF_WORKER && cfChannelId == null && !it.contains(".workers.dev", ignoreCase = true) }
+            ?: legacyEndpoint?.takeIf {
+                mode != SmsRelayMode.CF_WORKER &&
+                    !it.contains(".workers.dev", ignoreCase = true) &&
+                    it != cfEndpoint
+            }
         val telegramChatId = preferences.getString(KEY_TELEGRAM_CHAT_ID, null)?.let { raw ->
             runCatching { TelegramChatIdValidator.normalize(raw) }.getOrNull()
         }
@@ -188,6 +193,7 @@ internal object SmsRelayStore {
                 else -> legacyEndpoint
             },
             webhookEndpoint = webhookEndpoint,
+            cfEndpoint = cfEndpoint,
             telegramChatId = telegramChatId,
             cfChannelId = cfChannelId,
             token = activeToken,
@@ -217,12 +223,12 @@ internal object SmsRelayStore {
         val endpoint = if (mode == SmsRelayMode.CF_WORKER) {
             val value = rawEndpoint?.trim()?.takeIf(String::isNotEmpty)
                 ?: savedCfEndpoint
-                ?: existing.endpoint.orEmpty()
+                ?: existing.cfEndpoint.orEmpty()
             SmsRelayEndpointValidator.normalize(value)
         } else if (mode == SmsRelayMode.WEBHOOK) {
             val value = rawEndpoint?.trim()?.takeIf(String::isNotEmpty)
                 ?: existing.webhookEndpoint
-                ?: existing.endpoint.orEmpty()
+                ?: existing.endpoint.takeIf { it != existing.cfEndpoint }.orEmpty()
             SmsRelayEndpointValidator.normalize(value)
         } else {
             existing.endpoint

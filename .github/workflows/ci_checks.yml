@@ -45,6 +45,13 @@ jobs:
           node --check scripts/publish_update_feed.mjs
           node --test test/scripts/*.test.mjs
 
+      - name: Vet and test tools/esim-hub (Go)
+        run: |
+          set -euo pipefail
+          cd tools/esim-hub
+          go vet ./...
+          go test -race ./...
+
   dart-tests:
     name: Flutter Analyze & Dart Unit Tests
     runs-on: ubuntu-latest

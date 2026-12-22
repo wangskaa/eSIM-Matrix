@@ -76,6 +76,8 @@ class MockLocationPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
 
     /** Wall clock of the last Shizuku push, so the 1 s tick does not fork a process every second. */
     private var lastShizukuPushAt: Long = 0L
+    /** Monotonic session generation (main thread) preventing stale async shizuku starts after stop/detach. */
+    private var sessionGeneration: Long = 0L
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         appContext = binding.applicationContext
@@ -95,6 +97,7 @@ class MockLocationPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     }
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
+        sessionGeneration++
         stopMockLocationInternal()
         if (active === this) active = null
         channel?.setMethodCallHandler(null)
@@ -109,9 +112,13 @@ class MockLocationPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 "isMockApp" -> result.success(isMockApp())
                 "isShizukuAvailable" -> result.success(isShizukuAvailable())
                 "grantMockViaShizuku" -> {
-                    shizukuExecutor.execute {
-                        val ok = grantMockViaShizuku()
-                        handler.post { result.success(ok) }
+                    try {
+                        shizukuExecutor.execute {
+                            val ok = grantMockViaShizuku()
+                            handler.post { result.success(ok) }
+                        }
+                    } catch (_: java.util.concurrent.RejectedExecutionException) {
+                        result.success(false)
                     }
                 }
                 "startMockLocation" -> {
@@ -121,20 +128,29 @@ class MockLocationPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     val acc = (call.argument<Double>("accuracy") ?: 3.0).toFloat()
                     val alt = call.argument<Double>("altitude") ?: 15.0
                     currentLabel = call.argument<String>("label") ?: ""
+                    val generation = ++sessionGeneration
                     if (mode == "shizuku") {
-                        shizukuExecutor.execute {
-                            grantMockViaShizuku()
-                            runShizukuCmd("cmd", "location", "providers", "add-test-provider", "gps")
-                            runShizukuCmd("cmd", "location", "providers", "set-test-provider-enabled", "gps", "true")
-                            runShizukuCmd("cmd", "location", "providers", "add-test-provider", "network")
-                            runShizukuCmd("cmd", "location", "providers", "set-test-provider-enabled", "network", "true")
-                            handler.post {
-                                try {
-                                    result.success(startMockLocationInternal(mode, lat, lng, acc, alt))
-                                } catch (e: Throwable) {
-                                    result.error("ERROR", e.message, null)
+                        try {
+                            shizukuExecutor.execute {
+                                grantMockViaShizuku()
+                                runShizukuCmd("cmd", "location", "providers", "add-test-provider", "gps")
+                                runShizukuCmd("cmd", "location", "providers", "set-test-provider-enabled", "gps", "true")
+                                runShizukuCmd("cmd", "location", "providers", "add-test-provider", "network")
+                                runShizukuCmd("cmd", "location", "providers", "set-test-provider-enabled", "network", "true")
+                                handler.post {
+                                    if (generation != sessionGeneration || appContext == null) {
+                                        result.success(false)
+                                        return@post
+                                    }
+                                    try {
+                                        result.success(startMockLocationInternal(mode, lat, lng, acc, alt))
+                                    } catch (e: Throwable) {
+                                        result.error("ERROR", e.message, null)
+                                    }
                                 }
                             }
+                        } catch (_: java.util.concurrent.RejectedExecutionException) {
+                            result.success(false)
                         }
                     } else {
                         result.success(startMockLocationInternal(mode, lat, lng, acc, alt))
@@ -397,6 +413,7 @@ class MockLocationPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     }
 
     private fun stopMockLocationInternal(): Boolean {
+        sessionGeneration++
         isMocking.set(false)
         handler.removeCallbacks(periodicPusher)
 

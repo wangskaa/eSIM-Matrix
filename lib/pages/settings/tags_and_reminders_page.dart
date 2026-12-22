@@ -124,8 +124,10 @@ class _TagsAndRemindersPageState extends State<TagsAndRemindersPage> {
   void _startScheduledTest() async {
     if (!_notificationsEnabled && !_permissionCheckFailed) {
       await _requestPermission();
+      if (!mounted) return;
       if (!_notificationsEnabled && !_permissionCheckFailed) return;
     }
+    if (!mounted) return;
 
     setState(() {
       _countdownSeconds = 5;

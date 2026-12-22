@@ -12,6 +12,7 @@ class SmsRelayConfiguration {
     required this.enabled,
     required this.endpoint,
     this.webhookEndpoint,
+    this.cfEndpoint,
     required this.telegramChatId,
     required this.cfChannelId,
     required this.tokenConfigured,
@@ -40,6 +41,7 @@ class SmsRelayConfiguration {
     final map = Map<Object?, Object?>.from(value);
     final endpoint = map['endpoint'];
     final webhookEndpoint = map['webhookEndpoint'];
+    final cfEndpoint = map['cfEndpoint'];
     final telegramChatId = map['telegramChatId'];
     final cfChannelId = map['cfChannelId'];
     final lastDeliveryAtMillis = map['lastDeliveryAtMillis'];
@@ -54,6 +56,7 @@ class SmsRelayConfiguration {
       enabled: map['enabled'] == true,
       endpoint: endpoint is String ? endpoint : null,
       webhookEndpoint: webhookEndpoint is String ? webhookEndpoint : null,
+      cfEndpoint: cfEndpoint is String ? cfEndpoint : null,
       telegramChatId: telegramChatId is String ? telegramChatId : null,
       cfChannelId: cfChannelId is String ? cfChannelId : null,
       tokenConfigured: map['tokenConfigured'] == true,
@@ -71,6 +74,7 @@ class SmsRelayConfiguration {
   final bool enabled;
   final String? endpoint;
   final String? webhookEndpoint;
+  final String? cfEndpoint;
   final String? telegramChatId;
   final String? cfChannelId;
   final bool tokenConfigured;

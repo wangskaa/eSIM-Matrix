@@ -195,6 +195,8 @@ class QrtrPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         runCatching { receiverContext?.unregisterReceiver(simStateReceiver) }
         receiverContext = null
         service = null
+        connecting?.countDown()
+        connecting = null
         worker.shutdown()
     }
 
@@ -301,59 +303,63 @@ class QrtrPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             return
         }
 
-        worker.execute {
-            var attempt = 0
+        try {
+            worker.execute {
+                var attempt = 0
 
-            while (true) {
-                val service = try {
-                    connect()
-                } catch (e: Throwable) {
-                    fail(result, "NO_SERVICE", e)
-                    return@execute
-                }
-
-                try {
-                    if (seHal) applyPendingInvalidations(service)
-                    val value = call(service)
-                    main.post { result.success(value) }
-                    return@execute
-                } catch (e: Throwable) {
-                    Log.w(TAG, "the user service could not answer", e)
-
-                    if (!retrySafe || e !is android.os.DeadObjectException) {
-                        if (switchOperation && e is android.os.DeadObjectException) {
-                            // The service may have sent the switch before its IPC reply was lost.
-                            // Rebind for verification only; never retry this mutation.
-                            forget(service)
-                            fail(result, "HAL_SWITCH_UNCERTAIN", e)
-                        } else {
-                            if (e is android.os.DeadObjectException) forget(service)
-                            fail(result, "SERVICE_ERROR", e)
-                        }
-                        return@execute
-                    }
-
-                    // The binder Shizuku hands over is not always one whose
-                    // process is ready for it: right after a bind, and right
-                    // after the app is reinstalled, calls into it fail even
-                    // though the service is starting correctly. Let that one
-                    // go and ask for a live one.
-                    forget(service)
-
-                    if (++attempt >= MAX_ATTEMPTS) {
+                while (true) {
+                    val service = try {
+                        connect()
+                    } catch (e: Throwable) {
                         fail(result, "NO_SERVICE", e)
                         return@execute
                     }
 
                     try {
-                        Thread.sleep(RETRY_DELAY_MS)
-                    } catch (interrupted: InterruptedException) {
-                        Thread.currentThread().interrupt()
-                        fail(result, "INTERRUPTED", interrupted)
+                        if (seHal) applyPendingInvalidations(service)
+                        val value = call(service)
+                        main.post { result.success(value) }
                         return@execute
+                    } catch (e: Throwable) {
+                        Log.w(TAG, "the user service could not answer", e)
+
+                        if (!retrySafe || e !is android.os.DeadObjectException) {
+                            if (switchOperation && e is android.os.DeadObjectException) {
+                                // The service may have sent the switch before its IPC reply was lost.
+                                // Rebind for verification only; never retry this mutation.
+                                forget(service)
+                                fail(result, "HAL_SWITCH_UNCERTAIN", e)
+                            } else {
+                                if (e is android.os.DeadObjectException) forget(service)
+                                fail(result, "SERVICE_ERROR", e)
+                            }
+                            return@execute
+                        }
+
+                        // The binder Shizuku hands over is not always one whose
+                        // process is ready for it: right after a bind, and right
+                        // after the app is reinstalled, calls into it fail even
+                        // though the service is starting correctly. Let that one
+                        // go and ask for a live one.
+                        forget(service)
+
+                        if (++attempt >= MAX_ATTEMPTS) {
+                            fail(result, "NO_SERVICE", e)
+                            return@execute
+                        }
+
+                        try {
+                            Thread.sleep(RETRY_DELAY_MS)
+                        } catch (interrupted: InterruptedException) {
+                            Thread.currentThread().interrupt()
+                            fail(result, "INTERRUPTED", interrupted)
+                            return@execute
+                        }
                     }
                 }
             }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            result.error("DETACHED", "QRTR plugin is detached", null)
         }
     }
 

@@ -19,11 +19,20 @@ class EstkDatabase {
   EstkDatabase._internal();
 
   Database? _database;
+  Future<Database>? _initFuture;
 
-  Future<Database> get database async {
-    if (_database != null) return _database!;
-    _database = await _initDatabase();
-    return _database!;
+  Future<Database> get database {
+    if (_database != null) return Future.value(_database!);
+    return _initFuture ??= _initDatabase().then(
+      (db) {
+        _database = db;
+        return db;
+      },
+      onError: (Object error, StackTrace stackTrace) {
+        _initFuture = null;
+        Error.throwWithStackTrace(error, stackTrace);
+      },
+    );
   }
 
   Future<Database> _initDatabase() async {

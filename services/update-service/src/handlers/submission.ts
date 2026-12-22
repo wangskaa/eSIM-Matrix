@@ -200,5 +200,7 @@ async function handleManualSubmission(url: URL, body: any, env: Env, appName: st
             updated_at = excluded.updated_at
     `).bind(appName, platform, identifier, dataObj.version || '', dataObj.build || 0, urlValue, JSON.stringify(dataObj), updated_at).run();
 
-    return new Response(JSON.stringify({ success: true, message: `Manual update for ${variant} successful.` }));
+    return new Response(JSON.stringify({ success: true, message: `Manual update for ${variant} successful.` }), {
+        headers: { 'Content-Type': 'application/json' },
+    });
 }

@@ -20,24 +20,17 @@ class _VowifiSmsPageState extends State<VowifiSmsPage> {
   final VowifiSmsService _service = VowifiSmsService();
   final TextEditingController _toController = TextEditingController();
   final TextEditingController _messageController = TextEditingController();
-  Timer? _ticker;
   String? _selectedSessionId;
   bool _formattingRecipient = false;
 
   @override
   void initState() {
     super.initState();
-    _ticker = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (mounted && _service.sessions.isNotEmpty) {
-        setState(() {});
-      }
-    });
     _toController.addListener(_formatRecipientController);
   }
 
   @override
   void dispose() {
-    _ticker?.cancel();
     _toController.removeListener(_formatRecipientController);
     _toController.dispose();
     _messageController.dispose();
@@ -242,8 +235,9 @@ class _VowifiSmsPageState extends State<VowifiSmsPage> {
             Column(
               crossAxisAlignment: CrossAxisAlignment.end,
               children: [
-                Text(
-                  _formatRemaining(session.remaining),
+                _SessionCountdownText(
+                  remainingProvider: () => session.remaining,
+                  formatter: _formatRemaining,
                   style: theme.textTheme.labelMedium?.copyWith(
                     fontWeight: FontWeight.w700,
                   ),
@@ -548,8 +542,9 @@ class _VowifiSmsPageState extends State<VowifiSmsPage> {
                 ],
               ),
               const SizedBox(height: 12),
-              Text(
-                _formatRemaining(session.remaining),
+              _SessionCountdownText(
+                remainingProvider: () => session.remaining,
+                formatter: _formatRemaining,
                 style: theme.textTheme.titleLarge?.copyWith(
                   fontWeight: FontWeight.w800,
                 ),
@@ -1387,5 +1382,52 @@ class _VowifiSmsPageState extends State<VowifiSmsPage> {
       return null;
     }
     return '+$digits';
+  }
+}
+
+class _SessionCountdownText extends StatefulWidget {
+  const _SessionCountdownText({
+    required this.remainingProvider,
+    required this.formatter,
+    this.style,
+  });
+
+  final Duration Function() remainingProvider;
+  final String Function(Duration) formatter;
+  final TextStyle? style;
+
+  @override
+  State<_SessionCountdownText> createState() => _SessionCountdownTextState();
+}
+
+class _SessionCountdownTextState extends State<_SessionCountdownText> {
+  Timer? _timer;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final active = TickerMode.valuesOf(context).enabled;
+    if (active && _timer == null) {
+      _timer = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (mounted) setState(() {});
+      });
+    } else if (!active && _timer != null) {
+      _timer?.cancel();
+      _timer = null;
+    }
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Text(
+      widget.formatter(widget.remainingProvider()),
+      style: widget.style,
+    );
   }
 }

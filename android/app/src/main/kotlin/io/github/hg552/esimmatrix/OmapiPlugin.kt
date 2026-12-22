@@ -789,21 +789,11 @@ class OmapiPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
             channelKey: String,
             error: Exception,
     ) {
-        if (profileSwitchInProgress) {
-            cleanupCoordinator.cleanupChannel(
-                    readerName,
-                    channelKey.uppercase(),
-                    operationMayHaveSucceeded = true,
-            )
-            runOnUiThread { result.error("TRANSMIT_FAILED", error.message, null) }
-            return
-        }
-
         val cleanup =
                 cleanupCoordinator.cleanupChannel(
                         readerName,
                         channelKey.uppercase(),
-                        operationMayHaveSucceeded = false,
+                        operationMayHaveSucceeded = profileSwitchInProgress,
                 )
         if (reportCleanupFailure(result, cleanup)) return
         runOnUiThread { result.error("TRANSMIT_FAILED", error.message, null) }

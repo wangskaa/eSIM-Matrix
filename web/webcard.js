@@ -67,6 +67,13 @@
         // Remember all pending JavaScript Promises.
         self.pendingRequests = new Map();
 
+        const REQUEST_TIMEOUT_MS = 30000;
+        const safeClearTimeout = (timer) => {
+            if (timer !== undefined && typeof clearTimeout === 'function') {
+                clearTimeout(timer);
+            }
+        };
+
         // Command-sending wrapper method.
         self.send = (cmdIdx, otherParams) => {
             if (!self.isReady) {
@@ -76,10 +83,15 @@
 
             return new Promise((resolve, reject) => {
                 let uid = window.crypto.randomUUID();
+                let timer = setTimeout(() => {
+                    if (self.pendingRequests.delete(uid)) {
+                        reject(new Error('WebCard request timed out'));
+                    }
+                }, REQUEST_TIMEOUT_MS);
 
                 self.pendingRequests.set(
                     uid,
-                    { c: cmdIdx, resolve: resolve, reject: reject });
+                    { c: cmdIdx, resolve: resolve, reject: reject, timer: timer });
 
                 try {
                     window.postMessage(
@@ -92,6 +104,7 @@
                         window.location.origin);
                 }
                 catch (error) {
+                    safeClearTimeout(timer);
                     self.pendingRequests.delete(uid);
                     reject();
                 }
@@ -138,9 +151,11 @@
         // Is the latest version of WebCard installed?
         self.getVersions = async () => {
             // Timeout for 2 seconds.
+            let versionTimer;
             const timeout = () =>
-                new Promise((resolve, _) =>
-                    setTimeout(() => resolve(), 2000));
+                new Promise((resolve, _) => {
+                    versionTimer = setTimeout(() => resolve(), 2000);
+                });
 
             let pendingVersionCheck;
 
@@ -152,13 +167,22 @@
 
             // Promises are rejected if the extension is not installed,
             // or the Native App has not been found / was disconnected.
-            const versions = await Promise.race([timeout(), Promise.resolve().then(checkVersion)])
-                .then(msg => [msg?.verExt ?? '?', msg?.verNat ?? '?'])
-                .catch(() => ['EXTENSION DISABLED', 'EXTENSION DISABLED']);
+            let versions;
+            try {
+                versions = await Promise.race([timeout(), Promise.resolve().then(checkVersion)])
+                    .then(msg => [msg?.verExt ?? '?', msg?.verNat ?? '?'])
+                    .catch(() => ['EXTENSION DISABLED', 'EXTENSION DISABLED']);
+            } finally {
+                safeClearTimeout(versionTimer);
+            }
 
             // In case of timeout, remove the [Get version] request.
             if ((typeof pendingVersionCheck !== 'undefined') &&
                 (typeof pendingVersionCheck.uid !== 'undefined')) {
+                const pending = self.pendingRequests.get(pendingVersionCheck.uid);
+                if (pending) {
+                    safeClearTimeout(pending.timer);
+                }
                 self.pendingRequests.delete(pendingVersionCheck.uid);
             }
 
@@ -185,6 +209,7 @@
                     case (-1):
                         {
                             self.pendingRequests.forEach((request) => {
+                                safeClearTimeout(request.timer);
                                 request.reject();
                             });
 
@@ -196,15 +221,19 @@
                     // [Card inserted]
                     case 1:
                         {
-                            _readerList[msg.r].atr = msg.d;
-                            self.cardInserted?.(_readerList[msg.r]);
+                            const reader = _readerList?.[msg.r];
+                            if (!reader) break;
+                            reader.atr = msg.d;
+                            self.cardInserted?.(reader);
                             break;
                         }
 
                     // [Card removed]
                     case 2:
                         {
-                            self.cardRemoved?.(_readerList[msg.r]);
+                            const reader = _readerList?.[msg.r];
+                            if (!reader) break;
+                            self.cardRemoved?.(reader);
                             break;
                         }
 
@@ -290,6 +319,7 @@
                     }
             }
 
+            safeClearTimeout(request.timer);
             self.pendingRequests.delete(msg.i);
         }
     };

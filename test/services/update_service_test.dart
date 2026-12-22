@@ -201,6 +201,44 @@ void main() {
         ),
         isFalse,
       );
+      final cdnInfo = UpdateService().mapToUpdateInfoForTesting(
+        {
+          'version': '1.4.8',
+          'build': 100,
+          'url': 'https://github.com/hg552/eSIM-Matrix/releases/tag/v1.4.8',
+          'download_url':
+              'https://esim-cdn.758777.xyz/releases/download/v1.4.8/eSIM-Matrix-v1.4.8.apk',
+          'sha256':
+              '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+        },
+        isAndroid: true,
+        sourceFeedUrl: 'https://esim-cdn.758777.xyz/update_feed.json',
+      );
+      expect(cdnInfo, isNotNull);
+      expect(
+        cdnInfo!.fallbackDownloadUrl,
+        'https://github.com/hg552/eSIM-Matrix/releases/download/v1.4.8/eSIM-Matrix-v1.4.8.apk',
+      );
+      expect(cdnInfo.fallbackFeedUrl, UpdateService.fallbackGithubFeedUrl);
+
+      final unrewrittenGithubInfo = UpdateService().mapToUpdateInfoForTesting(
+        {
+          'version': '1.4.8',
+          'build': 100,
+          'url': 'https://github.com/hg552/eSIM-Matrix/releases/tag/v1.4.8',
+          'download_url':
+              'https://github.com/hg552/eSIM-Matrix/releases/download/v1.4.8/eSIM-Matrix-v1.4.8.apk',
+          'sha256':
+              '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+        },
+        isAndroid: true,
+        sourceFeedUrl: 'https://esim-cdn.758777.xyz/update_feed.json',
+      );
+      expect(unrewrittenGithubInfo, isNotNull);
+      expect(
+        unrewrittenGithubInfo!.sourceFeedUrl,
+        UpdateService.fallbackGithubFeedUrl,
+      );
     });
   });
 }

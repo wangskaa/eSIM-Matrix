@@ -7,7 +7,11 @@ import 'ts43_entitlement_http.dart';
 /// reverse proxy the SM-DP+ client uses to work around browser CORS; cookies
 /// are managed by the browser, so per-cookie tracking is best-effort.
 class _WebTransport implements Ts43Transport {
+  _WebTransport({Duration? timeout})
+      : _timeout = timeout ?? const Duration(seconds: 30);
+
   final http.Client _client = http.Client();
+  final Duration _timeout;
 
   String _proxied(String url) {
     final uri = Uri.parse(url);
@@ -24,8 +28,10 @@ class _WebTransport implements Ts43Transport {
       headers['cookie'] = request.cookies.join('; ');
     }
     final resp = request.method == Ts43Method.post
-        ? await _client.post(uri, headers: headers, body: request.body)
-        : await _client.get(uri, headers: headers);
+        ? await _client
+              .post(uri, headers: headers, body: request.body)
+              .timeout(_timeout)
+        : await _client.get(uri, headers: headers).timeout(_timeout);
 
     final cookies = <String>[];
     final setCookie = resp.headers['set-cookie'];
@@ -45,4 +51,5 @@ class _WebTransport implements Ts43Transport {
   void close() => _client.close();
 }
 
-Ts43Transport createTransport({Duration? timeout}) => _WebTransport();
+Ts43Transport createTransport({Duration? timeout}) =>
+    _WebTransport(timeout: timeout);

@@ -24,8 +24,8 @@ export async function handleGitRecord(request: Request, body: any, env: Env, app
         return new Response(JSON.stringify({ success: true, message: 'Git relation recorded.' }), {
             headers: { 'Content-Type': 'application/json' },
         });
-    } catch (err: any) {
-        return new Response(JSON.stringify({ error: err.message }), {
+    } catch (_) {
+        return new Response(JSON.stringify({ error: 'internal_error' }), {
             status: 500,
             headers: { 'Content-Type': 'application/json' },
         });

@@ -1348,12 +1348,15 @@ class _ProfilesScreenState extends State<ProfilesScreen>
               r.eid = persistedEid;
               // Background check for capabilities if we don't have them yet
               if (!r.isEstkMax) {
-                Future.wait(
-                  BuildPluginRegistry.createSessionPlugins().map(
-                    (p) => p.probeReaderCapabilities(persistedEid, null),
-                  ),
-                ).then((results) {
-                  if (mounted) {
+                unawaited(
+                  Future.wait(
+                    BuildPluginRegistry.createSessionPlugins().map(
+                      (p) => p
+                          .probeReaderCapabilities(persistedEid, null)
+                          .catchError((Object _) => null),
+                    ),
+                  ).then((results) {
+                    if (!mounted) return;
                     bool changed = false;
                     for (var result in results) {
                       if (result != null &&
@@ -1364,15 +1367,14 @@ class _ProfilesScreenState extends State<ProfilesScreen>
                       }
                     }
                     if (changed) {
-                      setState(() {
-                        // If this was the selected reader, update state too
-                        if (_selectedReader?.id == r.id) {
-                          _selectReader(r);
-                        }
-                      });
+                      setState(() {});
+                      // If this was the selected reader, update state too
+                      if (_selectedReader?.id == r.id) {
+                        unawaited(_selectReader(r));
+                      }
                     }
-                  }
-                });
+                  }).catchError((Object _) {}),
+                );
               }
             }
             return r;

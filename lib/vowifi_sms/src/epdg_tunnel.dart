@@ -986,6 +986,7 @@ class _DatagramInbox {
     _sub = socket.listen(_onEvent);
   }
 
+  static const int _maxQueuedIkeMessages = 32;
   final RawDatagramSocket socket;
   final List<Uint8List> _queue = <Uint8List>[];
   final List<Completer<Uint8List>> _waiters = <Completer<Uint8List>>[];
@@ -1009,7 +1010,10 @@ class _DatagramInbox {
       }
       if (_waiters.isNotEmpty) {
         _waiters.removeAt(0).complete(raw);
-      } else {
+      } else if (packetHandler == null) {
+        if (_queue.length >= _maxQueuedIkeMessages) {
+          _queue.removeAt(0);
+        }
         _queue.add(raw);
       }
     }

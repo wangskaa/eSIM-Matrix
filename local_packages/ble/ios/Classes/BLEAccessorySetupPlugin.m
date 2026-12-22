@@ -5,6 +5,7 @@
 #import <UIKit/UIKit.h>
 
 @interface BLEAccessorySetupPlugin ()
+@property(nonatomic, strong) FlutterMethodChannel *channel;
 @property(nonatomic, strong) ASAccessorySession *session API_AVAILABLE(ios(18.0));
 @property(nonatomic) BOOL activated;
 @property(nonatomic, copy) FlutterResult pendingResult;
@@ -15,11 +16,18 @@
 
 @implementation BLEAccessorySetupPlugin
 
-+ (void)registerWithRegistrar:(NSObject<FlutterPluginRegistrar> *)registrar {
++ (instancetype)registerAndReturnWithRegistrar:(NSObject<FlutterPluginRegistrar> *)registrar {
   FlutterMethodChannel *channel =
       [FlutterMethodChannel methodChannelWithName:@"ble/accessory_setup"
                                  binaryMessenger:registrar.messenger];
-  [registrar addMethodCallDelegate:[BLEAccessorySetupPlugin new] channel:channel];
+  BLEAccessorySetupPlugin *instance = [BLEAccessorySetupPlugin new];
+  instance.channel = channel;
+  [registrar addMethodCallDelegate:instance channel:channel];
+  return instance;
+}
+
++ (void)registerWithRegistrar:(NSObject<FlutterPluginRegistrar> *)registrar {
+  [self registerAndReturnWithRegistrar:registrar];
 }
 
 - (BOOL)isSupported {
@@ -209,6 +217,8 @@
 }
 
 - (void)detachFromEngineForRegistrar:(NSObject<FlutterPluginRegistrar> *)registrar {
+  [self.channel setMethodCallHandler:nil];
+  self.channel = nil;
   [self finish:[FlutterError errorWithCode:@"detached" message:@"Flutter engine detached." details:nil]];
   if (@available(iOS 18.0, *)) [self.session invalidate];
 }

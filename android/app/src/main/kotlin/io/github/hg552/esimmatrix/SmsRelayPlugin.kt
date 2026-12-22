@@ -203,6 +203,7 @@ class SmsRelayPlugin :
                     "enabled" to settings.enabled,
                     "endpoint" to settings.endpoint,
                     "webhookEndpoint" to settings.webhookEndpoint,
+                    "cfEndpoint" to settings.cfEndpoint,
                     "telegramChatId" to settings.telegramChatId,
                     "cfChannelId" to settings.cfChannelId,
                     "cfTokenConfigured" to !settings.cfToken.isNullOrBlank(),
@@ -238,7 +239,11 @@ class SmsRelayPlugin :
                 val hasWebhookControl = !updatedSms.webhookEndpoint.isNullOrBlank() &&
                     !updatedSms.webhookToken.isNullOrBlank()
                 if (enabled || hasTelegramControl || hasWebhookControl) {
-                    RemoteGatewayForegroundService.start(appContext!!)
+                    GatewayAlarmPolicy.startRecoverySafely(
+                        startForegroundRecovery = {
+                            RemoteGatewayForegroundService.start(appContext!!)
+                        },
+                    )
                 } else if (!SmsRelayStore.loadGateway(appContext!!).enabled) {
                     RemoteGatewayForegroundService.stop(appContext!!)
                 }
@@ -427,7 +432,7 @@ class SmsRelayPlugin :
             result.error("unsupported", "Remote control is not included in this app variant", null)
             return
         }
-        val deadline = call.argument<Long>("deadlineEpochMillis")
+        val deadline = call.argument<Number>("deadlineEpochMillis")?.toLong()
         if (deadline == null || deadline <= System.currentTimeMillis()) {
             result.error("invalid_deadline", "Revert deadline must be in the future", null)
             return
@@ -533,7 +538,7 @@ class SmsRelayPlugin :
             result.error("settings_unavailable", "SMS relay settings could not be read", null)
             return
         }
-        val endpoint = settings.endpoint
+        val endpoint = settings.cfEndpoint ?: settings.endpoint
         val channelId = settings.cfChannelId
         val token = settings.cfToken
         if (endpoint.isNullOrBlank() || channelId.isNullOrBlank() || token.isNullOrBlank()) {

@@ -20,7 +20,7 @@ extension type WebCardReader._(JSObject _) implements JSObject {
   external String get atr;
 
   // The API documentation suggests connect/disconnect/transceive are on the reader object itself
-  external JSPromise<JSString> connect([bool exclusive]);
+  external JSPromise<JSString> connect([bool shared]);
   external JSPromise<JSAny?> disconnect();
 
   @JS('transceive')

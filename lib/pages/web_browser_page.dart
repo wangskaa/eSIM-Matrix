@@ -49,6 +49,7 @@ class _WebBrowserPageState extends State<WebBrowserPage> {
     // Feedback comes from the DeepLink listener in main app
 
     // Optional: Show snackbar
+    if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(
         content: Text('LPA Code detected. Check pending installation.'),
@@ -341,10 +342,12 @@ class _WebBrowserPageState extends State<WebBrowserPage> {
       // Fallback
       await _controller.setUserAgent(AppSettings().userAgent);
     }
+    if (!mounted) return;
     await _controller.loadRequest(
       Uri.parse(widget.initialUrl),
       headers: {'Referer': widget.initialUrl},
     );
+    if (!mounted) return;
     _injectSignBridge();
   }
 

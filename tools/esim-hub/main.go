@@ -130,6 +130,9 @@ type HubServer struct {
 	mu              sync.RWMutex
 	saveMu          sync.Mutex
 	saveDirty       chan struct{}
+	saveStop        chan struct{}
+	saveDone        chan struct{}
+	closeOnce       sync.Once
 	statePath       string
 	config          HubConfig
 	events          []WebhookEvent
@@ -193,6 +196,8 @@ func NewHubServer(statePath string) *HubServer {
 	s := &HubServer{
 		statePath:    statePath,
 		saveDirty:    make(chan struct{}, 1),
+		saveStop:     make(chan struct{}),
+		saveDone:     make(chan struct{}),
 		sseClients:   make(map[chan []byte]struct{}),
 		otpWaiters:   make(map[*otpWaiter]struct{}),
 		readyWaiters: make(map[*readyWaiter]struct{}),
@@ -269,15 +274,38 @@ func (s *HubServer) markDirty() {
 }
 
 func (s *HubServer) runSaver() {
-	for range s.saveDirty {
-		time.Sleep(120 * time.Millisecond)
-		// Collapse anything queued while we slept.
+	defer close(s.saveDone)
+	for {
 		select {
 		case <-s.saveDirty:
-		default:
+			select {
+			case <-time.After(120 * time.Millisecond):
+			case <-s.saveStop:
+				s.saveState()
+				return
+			}
+			// Collapse anything queued while we slept.
+			select {
+			case <-s.saveDirty:
+			default:
+			}
+			s.saveState()
+		case <-s.saveStop:
+			select {
+			case <-s.saveDirty:
+				s.saveState()
+			default:
+			}
+			return
 		}
-		s.saveState()
 	}
+}
+
+func (s *HubServer) Close() {
+	s.closeOnce.Do(func() {
+		close(s.saveStop)
+		<-s.saveDone
+	})
 }
 
 func (s *HubServer) saveState() {
@@ -841,6 +869,7 @@ func (s *HubServer) discoverPhoneGateway(ctx context.Context) string {
 			if resp.StatusCode == http.StatusOK {
 				select {
 				case found <- base:
+					cancel()
 				default:
 				}
 			}
@@ -1339,7 +1368,6 @@ func (s *HubServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("Access-Control-Allow-Origin", "*")
 
 	ch := make(chan []byte, 32)
 	s.sseMu.Lock()
@@ -1515,12 +1543,21 @@ func copyToWindowsClipboard(text string) error {
 	return cmd.Run()
 }
 
+var winNotifySem = make(chan struct{}, 2)
+
 func notifyWindowsDesktop(title, message string, sound bool) {
 	if runtime.GOOS != "windows" {
 		return
 	}
 	if sound {
 		playNativeBeep()
+	}
+	select {
+	case winNotifySem <- struct{}{}:
+		defer func() { <-winNotifySem }()
+	default:
+		// Avoid spawning unbounded powershell.exe processes during SMS bursts.
+		return
 	}
 	sanitize := func(s string, maxLen int) string {
 		s = strings.ReplaceAll(s, "\x00", "")
@@ -1621,7 +1658,12 @@ func (s *HubServer) sendToFanoutTarget(t FanoutTarget, ev WebhookEvent) error {
 			"group": "eSIM-Matrix",
 		})
 	case "command":
-		cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-Command", t.Endpoint)
+		var cmd *exec.Cmd
+		if runtime.GOOS == "windows" {
+			cmd = exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-Command", t.Endpoint)
+		} else {
+			cmd = exec.CommandContext(ctx, "/bin/sh", "-c", t.Endpoint)
+		}
 		cmd.Env = append(os.Environ(),
 			"ESIM_EVENT="+ev.Event,
 			"ESIM_SENDER="+ev.Sender,
@@ -1673,11 +1715,17 @@ func (s *HubServer) findADBExecutable() string {
 	if p, err := exec.LookPath("adb"); err == nil {
 		return p
 	}
-	localAppData := os.Getenv("LOCALAPPDATA")
-	candidates := []string{
-		filepath.Join(localAppData, "Android", "Sdk", "platform-tools", "adb.exe"),
-		`C:\Users\chao\AppData\Local\Android\Sdk\platform-tools\adb.exe`,
-		`C:\Android\platform-tools\adb.exe`,
+	var candidates []string
+	if runtime.GOOS == "windows" {
+		if localAppData := os.Getenv("LOCALAPPDATA"); localAppData != "" {
+			candidates = append(candidates, filepath.Join(localAppData, "Android", "Sdk", "platform-tools", "adb.exe"))
+		}
+		candidates = append(candidates, `C:\Android\platform-tools\adb.exe`)
+	} else if home, err := os.UserHomeDir(); err == nil && home != "" {
+		if runtime.GOOS == "darwin" {
+			candidates = append(candidates, filepath.Join(home, "Library", "Android", "sdk", "platform-tools", "adb"))
+		}
+		candidates = append(candidates, filepath.Join(home, "Android", "Sdk", "platform-tools", "adb"))
 	}
 	for _, c := range candidates {
 		if _, err := os.Stat(c); err == nil {
@@ -1929,6 +1977,10 @@ func (s *HubServer) handleADBLogcat(w http.ResponseWriter, r *http.Request) {
 // --- Toolbox: LPA Parser, Clipboard, Toast, Simulate SMS, Fanout Test ---
 
 func (s *HubServer) handleLPAParse(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	var req struct {
 		Code string `json:"code"`
 	}
@@ -1945,6 +1997,10 @@ func (s *HubServer) handleLPAVoucherSVG(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *HubServer) handleClipboardCopy(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	var req struct {
 		Text string `json:"text"`
 	}
@@ -1958,6 +2014,10 @@ func (s *HubServer) handleClipboardCopy(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *HubServer) handleSimulateSMS(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	var req struct {
 		Sender  string `json:"sender"`
 		Body    string `json:"body"`
@@ -1994,6 +2054,10 @@ func (s *HubServer) handleSimulateSMS(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *HubServer) handleFanoutTest(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	slot := 1
 	ev := WebhookEvent{
 		Event:                 "sms.received",
@@ -2008,6 +2072,44 @@ func (s *HubServer) handleFanoutTest(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+func isLoopbackRemote(remoteAddr string) bool {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.IsLoopback()
+}
+
+func (s *HubServer) guardAdmin(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+			if parsed, err := url.Parse(origin); err != nil || !strings.EqualFold(parsed.Host, r.Host) {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "cross_origin_forbidden"})
+				return
+			}
+		}
+		if !isLoopbackRemote(r.RemoteAddr) {
+			s.mu.RLock()
+			requireAuth := s.config.RequireAuth
+			expectedToken := s.config.WebhookToken
+			s.mu.RUnlock()
+			if requireAuth && expectedToken != "" {
+				authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
+				supplied := ""
+				if lower := strings.ToLower(authHeader); strings.HasPrefix(lower, "bearer ") {
+					supplied = strings.TrimSpace(authHeader[len("bearer "):])
+				}
+				if !constantTimeEquals(supplied, expectedToken) {
+					writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+					return
+				}
+			}
+		}
+		next(w, r)
+	}
+}
+
 func (s *HubServer) routes() http.Handler {
 	mux := http.NewServeMux()
 
@@ -2017,26 +2119,26 @@ func (s *HubServer) routes() http.Handler {
 	mux.HandleFunc("/api/v1/webhook", s.handleWebhook)
 
 	// Local Hub APIs
-	mux.HandleFunc("/api/local/state", s.handleLocalState)
-	mux.HandleFunc("/api/local/config", s.handleSaveConfig)
-	mux.HandleFunc("/api/local/clear", s.handleClearEvents)
-	mux.HandleFunc("/api/local/events", s.handleSSE)
-	mux.HandleFunc("/api/local/bot", s.handleLocalBot)
-	mux.HandleFunc("/api/local/otp/latest", s.handleLatestOTP)
-	mux.HandleFunc("/api/local/switch-and-wait-otp", s.handleSwitchAndWaitOTP)
+	mux.HandleFunc("/api/local/state", s.guardAdmin(s.handleLocalState))
+	mux.HandleFunc("/api/local/config", s.guardAdmin(s.handleSaveConfig))
+	mux.HandleFunc("/api/local/clear", s.guardAdmin(s.handleClearEvents))
+	mux.HandleFunc("/api/local/events", s.guardAdmin(s.handleSSE))
+	mux.HandleFunc("/api/local/bot", s.guardAdmin(s.handleLocalBot))
+	mux.HandleFunc("/api/local/otp/latest", s.guardAdmin(s.handleLatestOTP))
+	mux.HandleFunc("/api/local/switch-and-wait-otp", s.guardAdmin(s.handleSwitchAndWaitOTP))
 
 	// Toolbox APIs
-	mux.HandleFunc("/api/tools/adb/status", s.handleADBStatus)
-	mux.HandleFunc("/api/tools/adb/bridge", s.handleADBBridge)
-	mux.HandleFunc("/api/tools/adb/logcat", s.handleADBLogcat)
-	mux.HandleFunc("/api/tools/lpa/parse", s.handleLPAParse)
-	mux.HandleFunc("/api/tools/lpa/voucher.svg", s.handleLPAVoucherSVG)
-	mux.HandleFunc("/api/tools/clipboard", s.handleClipboardCopy)
-	mux.HandleFunc("/api/tools/simulate-sms", s.handleSimulateSMS)
-	mux.HandleFunc("/api/tools/fanout/test", s.handleFanoutTest)
+	mux.HandleFunc("/api/tools/adb/status", s.guardAdmin(s.handleADBStatus))
+	mux.HandleFunc("/api/tools/adb/bridge", s.guardAdmin(s.handleADBBridge))
+	mux.HandleFunc("/api/tools/adb/logcat", s.guardAdmin(s.handleADBLogcat))
+	mux.HandleFunc("/api/tools/lpa/parse", s.guardAdmin(s.handleLPAParse))
+	mux.HandleFunc("/api/tools/lpa/voucher.svg", s.guardAdmin(s.handleLPAVoucherSVG))
+	mux.HandleFunc("/api/tools/clipboard", s.guardAdmin(s.handleClipboardCopy))
+	mux.HandleFunc("/api/tools/simulate-sms", s.guardAdmin(s.handleSimulateSMS))
+	mux.HandleFunc("/api/tools/fanout/test", s.guardAdmin(s.handleFanoutTest))
 
 	// Transparent Phone Gateway Proxy (/api/phone/* -> <PhoneGatewayURL>/api/v1/*)
-	mux.HandleFunc("/api/phone/", s.handlePhoneProxy)
+	mux.HandleFunc("/api/phone/", s.guardAdmin(s.handlePhoneProxy))
 
 	// Embedded Single-Page Web Console
 	webFS, _ := fs.Sub(embeddedWeb, "web")
@@ -2076,8 +2178,13 @@ func truncateText(s string, maxLen int) string {
 }
 
 func openBrowser(url string) {
-	if runtime.GOOS == "windows" {
+	switch runtime.GOOS {
+	case "windows":
 		_ = exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start()
+	case "darwin":
+		_ = exec.Command("open", url).Start()
+	default:
+		_ = exec.Command("xdg-open", url).Start()
 	}
 }
 
@@ -2100,6 +2207,9 @@ func runCLICommand(hubURL string, args []string) int {
 				sender = rest[i+1]
 				i++
 			}
+		}
+		if waitSec+30 > 130 {
+			client.Timeout = time.Duration(waitSec+30) * time.Second
 		}
 		u := fmt.Sprintf("%s/api/local/otp/latest?wait=%d&sender=%s", hubURL, waitSec, url.QueryEscape(sender))
 		resp, err := client.Get(u)
@@ -2132,6 +2242,9 @@ func runCLICommand(hubURL string, args []string) int {
 				i++
 			}
 		}
+		if timeoutSec+30 > 130 {
+			client.Timeout = time.Duration(timeoutSec+30) * time.Second
+		}
 		payload, _ := json.Marshal(map[string]any{
 			"profile":        profile,
 			"timeoutSeconds": timeoutSec,
@@ -2160,6 +2273,9 @@ func runCLICommand(hubURL string, args []string) int {
 		defer resp.Body.Close()
 		b, _ := io.ReadAll(resp.Body)
 		fmt.Println(string(b))
+		if resp.StatusCode >= 400 {
+			return 1
+		}
 		return 0
 
 	default:
@@ -2194,9 +2310,15 @@ func runCLICommand(hubURL string, args []string) int {
 					fmt.Println(strings.Join(labels, "  "))
 				}
 			}
+			if resp.StatusCode >= 400 || !out.OK {
+				return 1
+			}
 			return 0
 		}
 		fmt.Println(string(b))
+		if resp.StatusCode >= 400 {
+			return 1
+		}
 		return 0
 	}
 }
@@ -2212,7 +2334,11 @@ func main() {
 			printCLIHelp()
 			return
 		}
-		os.Exit(runCLICommand(fmt.Sprintf("http://127.0.0.1:%d", defaultPort), args))
+		cliHubURL := strings.TrimRight(strings.TrimSpace(os.Getenv("ESIM_HUB_URL")), "/")
+		if cliHubURL == "" {
+			cliHubURL = fmt.Sprintf("http://127.0.0.1:%d", defaultPort)
+		}
+		os.Exit(runCLICommand(cliHubURL, args))
 	}
 
 	for _, a := range args {
@@ -2241,6 +2367,7 @@ func main() {
 	}
 
 	hub := NewHubServer(stateFile)
+	defer hub.Close()
 	hub.mu.Lock()
 	if *listenFlag != "" {
 		hub.config.ListenAddr = *listenFlag
@@ -2265,6 +2392,8 @@ func main() {
 		Addr:              listenAddr,
 		Handler:           hub.routes(),
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 
 	ln, listenErr := net.Listen("tcp", listenAddr)

@@ -124,13 +124,21 @@ Future<void> showUpdateDialog(BuildContext context, UpdateInfo update) async {
                       }
                       setDialogState(() => downloading = true);
                       try {
+                        final args = <String, Object?>{
+                          'downloadUrl': downloadUrl,
+                          'sha256': expectedSha256.toLowerCase(),
+                          'feedUrl':
+                              update.sourceFeedUrl ?? UpdateService.configUrl,
+                          if (update.fallbackDownloadUrl != null &&
+                              update.fallbackDownloadUrl!.isNotEmpty) ...{
+                            'fallbackDownloadUrl': update.fallbackDownloadUrl,
+                            'fallbackFeedUrl':
+                                update.fallbackFeedUrl ??
+                                UpdateService.fallbackGithubFeedUrl,
+                          },
+                        };
                         final outcome = await _installerChannel
-                            .invokeMethod<String>('installAppUpdate', {
-                              'downloadUrl': downloadUrl,
-                              'sha256': expectedSha256.toLowerCase(),
-                              'feedUrl':
-                                  update.sourceFeedUrl ?? UpdateService.configUrl,
-                            });
+                            .invokeMethod<String>('installAppUpdate', args);
                         if (!dialogContext.mounted) return;
                         if (outcome == 'settings_opened') {
                           setDialogState(() => downloading = false);
