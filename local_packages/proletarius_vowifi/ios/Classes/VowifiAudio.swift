@@ -312,6 +312,7 @@ final class VowifiAudio {
 
     private func convert(_ input: AVAudioPCMBuffer, using converter: AVAudioConverter,
                          to format: AVAudioFormat) throws -> AVAudioPCMBuffer? {
+        guard input.frameLength > 0, input.format.sampleRate > 0, format.sampleRate > 0 else { return nil }
         let capacity = AVAudioFrameCount(ceil(Double(input.frameLength) * format.sampleRate / input.format.sampleRate)) + 64
         guard let result = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else { return nil }
         var supplied = false

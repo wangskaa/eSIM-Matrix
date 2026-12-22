@@ -165,7 +165,7 @@ class _AramInfoPageState extends State<AramInfoPage> {
                   ),
                 ),
               ),
-              if (!isLoading && hash != "Unavailable")
+              if (!isLoading && hash != AppLocalizations.of(context)!.unavailable)
                 Material(
                   color: Colors.transparent,
                   child: InkWell(

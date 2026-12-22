@@ -16,6 +16,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -281,10 +282,12 @@ func (s *HubServer) runSaver() {
 
 func (s *HubServer) saveState() {
 	s.mu.RLock()
+	cfg := s.config
+	cfg.FanoutTargets = append([]FanoutTarget(nil), s.config.FanoutTargets...)
 	st := PersistedState{
-		Config:  s.config,
-		Events:  s.events,
-		ChatLog: s.chatLog,
+		Config:  cfg,
+		Events:  append([]WebhookEvent(nil), s.events...),
+		ChatLog: append([]ChatEntry(nil), s.chatLog...),
 	}
 	s.mu.RUnlock()
 	data, err := json.MarshalIndent(st, "", "  ")
@@ -639,12 +642,18 @@ func (s *HubServer) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		s.recordEvent(ev)
 	}
 
-	// Drain and return any queued reverse commands so the phone executes them immediately!
+	// Drain up to 10 queued reverse commands per webhook response to match the
+	// phone gateway's per-batch execution limit without silently dropping overflow.
 	s.mu.Lock()
 	var pending []PendingCommand
-	if !simulated {
-		pending = s.pendingCommands
-		s.pendingCommands = nil
+	if !simulated && len(s.pendingCommands) > 0 {
+		const maxDrainBatch = 10
+		n := len(s.pendingCommands)
+		if n > maxDrainBatch {
+			n = maxDrainBatch
+		}
+		pending = append([]PendingCommand(nil), s.pendingCommands[:n]...)
+		s.pendingCommands = append([]PendingCommand(nil), s.pendingCommands[n:]...)
 	}
 	s.mu.Unlock()
 
@@ -718,7 +727,14 @@ func (s *HubServer) callPhoneAPI(ctx context.Context, method, apiPath string, pa
 	if err != nil && strings.Contains(s.getPhoneGatewayURL(), "127.0.0.1:18787") {
 		// Auto-heal ADB forward tunnel if USB was re-plugged.
 		adb := s.findADBExecutable()
-		_ = exec.CommandContext(ctx, adb, "forward", "tcp:18787", "tcp:8787").Run()
+		s.mu.RLock()
+		adbSerial := s.adbBridgeDevice
+		s.mu.RUnlock()
+		if adbSerial != "" {
+			_ = exec.CommandContext(ctx, adb, "-s", adbSerial, "forward", "tcp:18787", "tcp:8787").Run()
+		} else {
+			_ = exec.CommandContext(ctx, adb, "forward", "tcp:18787", "tcp:8787").Run()
+		}
 		code, respBytes, err = s.doCallPhoneAPIOnce(ctx, s.getPhoneGatewayURL(), method, apiPath, payload)
 	}
 	if err != nil {
@@ -762,13 +778,11 @@ func (s *HubServer) callPhoneAPI(ctx context.Context, method, apiPath string, pa
 // The scan is capped hard: it runs on the request path, so a phone that is
 // simply off must not stall every console call for the length of a full sweep.
 func (s *HubServer) discoverPhoneGateway(ctx context.Context) string {
-	s.mu.RLock()
-	last := s.lastDiscoveryAt
-	s.mu.RUnlock()
-	if time.Since(last) < 30*time.Second {
+	s.mu.Lock()
+	if time.Since(s.lastDiscoveryAt) < 30*time.Second {
+		s.mu.Unlock()
 		return ""
 	}
-	s.mu.Lock()
 	s.lastDiscoveryAt = time.Now()
 	s.mu.Unlock()
 
@@ -1019,7 +1033,11 @@ func (s *HubServer) handleLocalBot(w http.ResponseWriter, r *http.Request) {
 		CreatedAt:    time.Now().UnixMilli(),
 	}
 	s.mu.Lock()
+	const maxPendingCommands = 50
 	s.pendingCommands = append(s.pendingCommands, cmd)
+	if len(s.pendingCommands) > maxPendingCommands {
+		s.pendingCommands = append([]PendingCommand(nil), s.pendingCommands[len(s.pendingCommands)-maxPendingCommands:]...)
+	}
 	s.mu.Unlock()
 
 	errMsg := "手机当前未开启直连网关，指令已加入反向心跳队列（手机下次推送 Webhook 或心跳时将自动执行）"
@@ -1099,8 +1117,9 @@ func (s *HubServer) executeBotCommandViaREST(ctx context.Context, text, callback
 			dur = 5
 		}
 		_, b, err := s.callPhoneAPI(ctx, http.MethodPost, "/api/v1/switch", map[string]any{
-			"profile":         arg,
-			"durationMinutes": dur,
+			"profile":          arg,
+			"temporaryMinutes": dur,
+			"durationMinutes":  dur,
 		})
 		if err != nil {
 			return ChatEntry{}, err
@@ -1356,8 +1375,9 @@ func (s *HubServer) handleLocalState(w http.ResponseWriter, r *http.Request) {
 	localIPs := listLocalIPv4s()
 	s.mu.RLock()
 	cfg := s.config
-	events := s.events
-	chatLog := s.chatLog
+	cfg.FanoutTargets = append([]FanoutTarget(nil), s.config.FanoutTargets...)
+	events := append([]WebhookEvent(nil), s.events...)
+	chatLog := append([]ChatEntry(nil), s.chatLog...)
 	lastSeen := s.phoneLastSeen
 	reachable := s.phoneReachable
 	adbActive := s.adbBridgeActive
@@ -1502,27 +1522,34 @@ func notifyWindowsDesktop(title, message string, sound bool) {
 	if sound {
 		playNativeBeep()
 	}
-	cleanTitle := strings.ReplaceAll(strings.ReplaceAll(title, "'", " "), "\r\n", " ")
-	cleanMsg := strings.ReplaceAll(strings.ReplaceAll(message, "'", " "), "\r\n", " ")
-	cleanMsg = strings.ReplaceAll(cleanMsg, "\n", " ")
-	cleanMsg = truncateText(cleanMsg, 180)
+	sanitize := func(s string, maxLen int) string {
+		s = strings.ReplaceAll(s, "\x00", "")
+		s = strings.ReplaceAll(s, "\r\n", " ")
+		s = strings.ReplaceAll(s, "\r", " ")
+		s = strings.ReplaceAll(s, "\n", " ")
+		return truncateText(s, maxLen)
+	}
+	cleanTitle := sanitize(title, 120)
+	cleanMsg := sanitize(message, 180)
 
-	psScript := fmt.Sprintf(`
+	const psScript = `
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 $n = New-Object System.Windows.Forms.NotifyIcon
 $n.Icon = [System.Drawing.SystemIcons]::Information
 $n.BalloonTipIcon = [System.Windows.Forms.ToolTipIcon]::Info
-$n.BalloonTipTitle = '%s'
-$n.BalloonTipText = '%s'
+$n.BalloonTipTitle = $env:ESIM_NOTIFY_TITLE
+$n.BalloonTipText = $env:ESIM_NOTIFY_MSG
 $n.Visible = $true
 $n.ShowBalloonTip(4500)
 Start-Sleep -Milliseconds 4700
 $n.Dispose()
-`, cleanTitle, cleanMsg)
+`
 	ctx, cancel := context.WithTimeout(context.Background(), 7*time.Second)
 	defer cancel()
-	_ = exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-Command", psScript).Run()
+	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-Command", psScript)
+	cmd.Env = append(os.Environ(), "ESIM_NOTIFY_TITLE="+cleanTitle, "ESIM_NOTIFY_MSG="+cleanMsg)
+	_ = cmd.Run()
 }
 
 // --- Multi-Channel Fan-out Relay (Feishu / DingTalk / WeCom / Bark / Discord / Custom) ---
@@ -1625,7 +1652,7 @@ func (s *HubServer) postJSON(ctx context.Context, urlStr, bearer string, payload
 		return err
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, resp.Body)
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
 	if resp.StatusCode >= 400 {
 		return fmt.Errorf("http_%d", resp.StatusCode)
 	}
@@ -1848,7 +1875,28 @@ func (s *HubServer) handleADBLogcat(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "未连接 ADB 设备"})
 		return
 	}
-	serial := devs[0].Serial
+	s.mu.RLock()
+	preferredSerial := s.adbBridgeDevice
+	s.mu.RUnlock()
+	serial := ""
+	for _, d := range devs {
+		if d.State == "device" && preferredSerial != "" && d.Serial == preferredSerial {
+			serial = d.Serial
+			break
+		}
+	}
+	if serial == "" {
+		for _, d := range devs {
+			if d.State == "device" {
+				serial = d.Serial
+				break
+			}
+		}
+	}
+	if serial == "" {
+		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": "ADB 设备未就绪（请确认手机已允许 USB 调试）"})
+		return
+	}
 	out, err := exec.CommandContext(ctx, adb, "-s", serial, "logcat", "-d", "-t", "200").CombinedOutput()
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
@@ -2053,7 +2101,7 @@ func runCLICommand(hubURL string, args []string) int {
 				i++
 			}
 		}
-		u := fmt.Sprintf("%s/api/local/otp/latest?wait=%d&sender=%s", hubURL, waitSec, sender)
+		u := fmt.Sprintf("%s/api/local/otp/latest?wait=%d&sender=%s", hubURL, waitSec, url.QueryEscape(sender))
 		resp, err := client.Get(u)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)

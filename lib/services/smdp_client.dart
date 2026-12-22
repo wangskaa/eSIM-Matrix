@@ -100,9 +100,12 @@ class SmdpClient {
       if (response.statusCode >= 200 && response.statusCode < 300) {
         if (response.body.isEmpty) return {};
         final data = jsonDecode(response.body);
-        if (data is Map<String, dynamic>) {
-          _log.info("SM-DP+ RESPONSE $endpoint keys: ${data.keys.join(', ')}");
+        if (data is! Map<String, dynamic>) {
+          throw Exception(
+            'SM-DP+ returned unexpected response format on $endpoint',
+          );
         }
+        _log.info("SM-DP+ RESPONSE $endpoint keys: ${data.keys.join(', ')}");
         if (checkStatus) {
           _checkResponse(data, response.statusCode);
         }
@@ -221,21 +224,20 @@ class SmdpClient {
   }
 
   static void _checkResponse(Map<String, dynamic> data, int httpStatus) {
-    if (data.containsKey('header')) {
-      final header = data['header'];
-      if (header.containsKey('functionExecutionStatus')) {
-        final status = header['functionExecutionStatus'];
-        if (status['status'] == 'Failed') {
-          final codeData = status['statusCodeData'] ?? {};
-          throw SmdpException(
-            subjectCode: codeData['subjectCode'] ?? 'N/A',
-            reasonCode: codeData['reasonCode'] ?? 'N/A',
-            subjectIdentifier: codeData['subjectIdentifier'] ?? 'N/A',
-            message: codeData['message'] ?? 'Unknown SM-DP+ Error',
-            statusCode: httpStatus,
-          );
-        }
-      }
+    final header = data['header'];
+    if (header is! Map) return;
+    final status = header['functionExecutionStatus'];
+    if (status is! Map) return;
+    if (status['status'] == 'Failed') {
+      final rawCodeData = status['statusCodeData'];
+      final codeData = rawCodeData is Map ? rawCodeData : const <String, dynamic>{};
+      throw SmdpException(
+        subjectCode: codeData['subjectCode']?.toString() ?? 'N/A',
+        reasonCode: codeData['reasonCode']?.toString() ?? 'N/A',
+        subjectIdentifier: codeData['subjectIdentifier']?.toString() ?? 'N/A',
+        message: codeData['message']?.toString() ?? 'Unknown SM-DP+ Error',
+        statusCode: httpStatus,
+      );
     }
   }
 }

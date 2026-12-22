@@ -1,14 +1,5 @@
 name: Crowdin Sync
 on:
-  push:
-    branches: [main]
-    paths:
-      - l10n/app_en.arb
-      - scripts/crowdin_sync.py
-      - scripts/check_l10n.py
-      - .github/workflows/crowdin_sync.yml
-  schedule:
-    - cron: '17 3 * * 1'
   workflow_dispatch:
     inputs:
       upload_source:

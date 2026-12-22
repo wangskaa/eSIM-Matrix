@@ -262,6 +262,7 @@ class RemoteGatewayService {
   HttpServer? _server;
   HttpServer? _loopbackServer;
   String? _serverAddress;
+  bool _refreshingServer = false;
   Timer? _serverRefreshTimer;
   Timer? _revertTimer;
   Timer? _basebandPollTimer;
@@ -1784,9 +1785,11 @@ class RemoteGatewayService {
       final subId = session.guardSubscriptionId;
       if (subId == null || subId < 0) return;
       final states = await _dataGuard.status();
+      if (!_running || !identical(_session, session)) return;
       final state = states.where((s) => s.subscriptionId == subId).firstOrNull;
       if (state == null || state.dataEnabled != true) return;
       final again = await _dataGuard.lockdown(subId);
+      if (!_running || !identical(_session, session)) return;
       if (again.enforced) {
         _lastGuardResult = again;
         _log.info('Data guard re-asserted on sub=$subId after card reset');
@@ -1804,11 +1807,14 @@ class RemoteGatewayService {
     if (target == null || target.subscriptionId < 0) {
       _log.fine('Data guard skipped: no subscription for slot $preferredSlot yet');
       _lastGuardResult = DataGuardResult.skipped(-1);
-      await _saveSession(session.copyWith(guardEnforced: false));
+      if (_running && identical(_session, session)) {
+        await _saveSession(session.copyWith(guardEnforced: false));
+      }
       return;
     }
 
     final result = await _dataGuard.lockdown(target.subscriptionId);
+    if (!_running || !identical(_session, session)) return;
     _lastGuardResult = result;
     _session = session.copyWith(
       guardSubscriptionId: target.subscriptionId,
@@ -2409,47 +2415,78 @@ class RemoteGatewayService {
   }
 
   Future<void> _refreshHttpServer() async {
-    if (!_running) return;
-    final address = _bindAddressOverride ?? await _findGatewayAddress();
-    // The loopback listener exists so `adb forward` and a local tunnel can reach
-    // the gateway while the primary socket sits on a LAN address. Test files run
-    // in parallel against the same fixed port, so a shared loopback socket there
-    // silently routes one file's requests into another's service.
-    final isTestProcess = Platform.environment['FLUTTER_TEST'] == 'true';
-    if (!isTestProcess &&
-        _bindAddressOverride == null &&
-        _loopbackServer == null &&
-        address?.address != InternetAddress.loopbackIPv4.address) {
+    if (!_running || _refreshingServer) return;
+    _refreshingServer = true;
+    try {
+      final address = _bindAddressOverride ?? await _findGatewayAddress();
+      if (!_running) return;
+      // The loopback listener exists so `adb forward` and a local tunnel can reach
+      // the gateway while the primary socket sits on a LAN address. Test files run
+      // in parallel against the same fixed port, so a shared loopback socket there
+      // silently routes one file's requests into another's service.
+      final isTestProcess = Platform.environment['FLUTTER_TEST'] == 'true';
+      final isLoopbackTarget =
+          address?.address == InternetAddress.loopbackIPv4.address;
+
+      // _serverAddress holds the textual form; comparing an InternetAddress to it
+      // never matched, so the listener was torn down and rebound every refresh.
+      final primaryUnchanged =
+          address?.address == _serverAddress && _server != null;
+
+      if (!primaryUnchanged) {
+        await _server?.close(force: true);
+        _server = null;
+        _serverAddress = null;
+        if (!_running) return;
+      }
+
+      if (isLoopbackTarget) {
+        // When the primary target IS loopback, promote an existing loopback
+        // listener instead of colliding on 127.0.0.1:port.
+        if (_server == null && _loopbackServer != null) {
+          _server = _loopbackServer;
+          _loopbackServer = null;
+          _serverAddress = address!.address;
+        }
+      } else if (!isTestProcess &&
+          _bindAddressOverride == null &&
+          _loopbackServer == null) {
+        try {
+          final lo = await HttpServer.bind(
+            InternetAddress.loopbackIPv4,
+            port,
+            shared: false,
+          );
+          if (!_running) {
+            await lo.close(force: true);
+            return;
+          }
+          _loopbackServer = lo;
+          lo.listen(
+            (request) => unawaited(_handleHttpRequest(request)),
+            onError: (Object _) {},
+          );
+        } catch (_) {}
+      }
+
+      if (address == null || _server != null) return;
       try {
-        final lo = await HttpServer.bind(
-          InternetAddress.loopbackIPv4,
-          port,
-          shared: false,
-        );
-        _loopbackServer = lo;
-        lo.listen(
+        final server = await HttpServer.bind(address, port, shared: false);
+        if (!_running) {
+          await server.close(force: true);
+          return;
+        }
+        _server = server;
+        _serverAddress = address.address;
+        server.listen(
           (request) => unawaited(_handleHttpRequest(request)),
           onError: (Object _) {},
         );
-      } catch (_) {}
-    }
-    // _serverAddress holds the textual form; comparing an InternetAddress to it
-    // never matched, so the listener was torn down and rebound every refresh.
-    if (address?.address == _serverAddress && _server != null) return;
-    await _server?.close(force: true);
-    _server = null;
-    _serverAddress = null;
-    if (address == null) return;
-    try {
-      final server = await HttpServer.bind(address, port, shared: false);
-      _server = server;
-      _serverAddress = address.address;
-      server.listen(
-        (request) => unawaited(_handleHttpRequest(request)),
-        onError: (Object _) {},
-      );
-    } catch (_) {
-      _log.warning('REST listener could not bind to ${address.address}');
+      } catch (_) {
+        _log.warning('REST listener could not bind to ${address.address}');
+      }
+    } finally {
+      _refreshingServer = false;
     }
   }
 
@@ -2726,6 +2763,10 @@ class RemoteGatewayService {
         );
         final currentNode = await _proxyLinkage.getCurrentNode(settings.proxyTargetGroup);
         final groups = await _proxyLinkage.getSelectorGroups();
+        final targetGroupInfo = groups
+            .where((g) => g.name == settings.proxyTargetGroup)
+            .firstOrNull ??
+            (groups.isNotEmpty ? groups.first : null);
         await _writeJson(request.response, HttpStatus.ok, {
           'enabled': settings.proxyLinkageEnabled,
           'controllerUrl': settings.proxyControllerUrl,
@@ -2735,6 +2776,13 @@ class RemoteGatewayService {
           'lastLinkedNode': _lastLinkedProxyNode,
           'snapshotNode': _proxySnapshot?.node,
           'selectorGroups': groups.map((g) => g.name).toList(),
+          if (targetGroupInfo != null)
+            'group': {
+              'name': targetGroupInfo.name,
+              'type': targetGroupInfo.type,
+              'now': targetGroupInfo.now,
+              'all': targetGroupInfo.all,
+            },
           'customRules': _redactHttpProxyRules(settings.proxyCustomRules),
         });
       } else if (request.method == 'POST' && path == '/api/v1/proxy/test') {
@@ -2899,22 +2947,32 @@ class RemoteGatewayService {
         await _writeJson(request.response, HttpStatus.ok, {'status': 'saved'});
       } else if (request.method == 'POST' && path == '/api/v1/proxy/switch') {
         final body = await _readJsonBody(request);
+        final settings = AppSettings();
+        _proxyLinkage.updateConfig(
+          controllerUrl: settings.proxyControllerUrl,
+          secret: settings.proxySecret,
+        );
         final group = _optionalStringField(
               body,
               'group',
               errorCode: 'invalid_target_group',
             ) ??
-            AppSettings().proxyTargetGroup;
+            settings.proxyTargetGroup;
         final node = body['node'];
         if (node is! String) throw const RemoteGatewayException('node_required');
         final res = await _proxyLinkage.selectNode(group, node);
+        if (res.success) {
+          _lastLinkedProxyNode = node;
+        }
         await _writeJson(request.response, HttpStatus.ok, res.toJson());
       } else if (request.method == 'GET' && path == '/api/v1/location') {
         await _writeJson(request.response, HttpStatus.ok, await locationStatus());
       } else if (request.method == 'POST' && path == '/api/v1/location') {
         final body = await _readJsonBody(request);
-        final latitude = (body['latitude'] as num?)?.toDouble();
-        final longitude = (body['longitude'] as num?)?.toDouble();
+        final rawLat = body['latitude'];
+        final rawLng = body['longitude'];
+        final latitude = rawLat is num ? rawLat.toDouble() : null;
+        final longitude = rawLng is num ? rawLng.toDouble() : null;
         if (latitude == null ||
             longitude == null ||
             !latitude.isFinite ||
@@ -3014,7 +3072,11 @@ class RemoteGatewayService {
         });
       } else if (request.method == 'POST' && path == '/api/v1/dataguard/apply') {
         final body = await _readJsonBody(request);
-        final requested = (body['subscriptionId'] as num?)?.toInt();
+        final rawSub = body['subscriptionId'];
+        if (rawSub != null && rawSub is! num) {
+          throw const RemoteGatewayException('invalid_subscription_id');
+        }
+        final requested = rawSub is num ? rawSub.toInt() : null;
         final subId = requested ?? _session?.guardSubscriptionId ??
             (_networkStatus?.subscriptions ?? const <NetworkStatusSubscription>[])
                 .map((s) => s.subscriptionId)
@@ -3105,7 +3167,9 @@ class RemoteGatewayService {
           'detail': _redactSensitiveText(error.toString()),
         });
       } catch (_) {
-        await request.response.close();
+        try {
+          await request.response.close();
+        } catch (_) {}
       }
     }
   }
@@ -3222,9 +3286,28 @@ class RemoteGatewayService {
       }
       bytes.addAll(chunk);
     }
-    final decoded = jsonDecode(utf8.decode(bytes));
+    final Object? decoded;
+    try {
+      decoded = jsonDecode(utf8.decode(bytes));
+    } on FormatException {
+      throw const RemoteGatewayException('invalid_json');
+    }
     if (decoded is! Map) throw const RemoteGatewayException('invalid_json');
     return Map<String, Object?>.from(decoded);
+  }
+
+  Future<HttpClientResponse> _closeRequestWithTimeout(
+    HttpClientRequest request,
+    Duration timeout,
+  ) async {
+    try {
+      return await request.close().timeout(timeout);
+    } catch (_) {
+      try {
+        request.abort();
+      } catch (_) {}
+      rethrow;
+    }
   }
 
   Future<void> _writeJson(
@@ -3320,7 +3403,7 @@ class RemoteGatewayService {
         ],
       }),
     );
-    final response = await request.close().timeout(const Duration(seconds: 10));
+    final response = await _closeRequestWithTimeout(request, const Duration(seconds: 10));
     await response.drain<void>().timeout(const Duration(seconds: 10));
   }
 
@@ -3339,7 +3422,7 @@ class RemoteGatewayService {
         if (text != null && text.isNotEmpty) 'text': text,
       }),
     );
-    final response = await request.close().timeout(const Duration(seconds: 8));
+    final response = await _closeRequestWithTimeout(request, const Duration(seconds: 8));
     await response.drain<void>().timeout(const Duration(seconds: 8));
   }
 
@@ -3358,7 +3441,7 @@ class RemoteGatewayService {
     });
     final request = await _telegramHttpClient.getUrl(uri).timeout(const Duration(seconds: 10));
     request.followRedirects = false;
-    final response = await request.close().timeout(const Duration(seconds: 35));
+    final response = await _closeRequestWithTimeout(request, const Duration(seconds: 35));
     if (response.statusCode < 200 || response.statusCode >= 300) {
       await response
           .drain<void>()
@@ -3697,7 +3780,7 @@ class RemoteGatewayService {
     });
     final req = await _telegramHttpClient.getUrl(getFileUri).timeout(const Duration(seconds: 10));
     req.followRedirects = false;
-    final resp = await req.close().timeout(const Duration(seconds: 15));
+    final resp = await _closeRequestWithTimeout(req, const Duration(seconds: 15));
     if (resp.statusCode < 200 || resp.statusCode >= 300) {
       await resp
           .drain<void>()
@@ -3740,7 +3823,7 @@ class RemoteGatewayService {
     final fileUri = Uri.https('api.telegram.org', '/file/bot$token/$filePath');
     final fileReq = await _telegramHttpClient.getUrl(fileUri).timeout(const Duration(seconds: 10));
     fileReq.followRedirects = false;
-    final fileResp = await fileReq.close().timeout(const Duration(seconds: 25));
+    final fileResp = await _closeRequestWithTimeout(fileReq, const Duration(seconds: 25));
     if (fileResp.statusCode < 200 || fileResp.statusCode >= 300) {
       await fileResp.drain<void>().timeout(const Duration(seconds: 10)).catchError((Object _) {});
       throw const RemoteGatewayException('telegram_file_download_failed');
@@ -3886,8 +3969,8 @@ class RemoteGatewayService {
       final active = p['enabled'] == true;
       final alias = '${p['alias'] ?? ''}';
       final suffix = '${p['iccidSuffix'] ?? ''}';
-      final isDefault = savedDefault != null &&
-          (raw.iccid == savedDefault.iccid || alias == savedDefault.alias);
+      final isDefault =
+          savedDefault != null && raw.iccid == savedDefault.iccid;
       final kaRule = rules.where((r) => r.iccid == raw.iccid).firstOrNull;
       final icon = active ? '🟢 [当前激活]' : '⚪';
       final defBadge = isDefault ? ' 🏠[主卡]' : '';
@@ -5197,7 +5280,7 @@ class RemoteGatewayService {
     request.followRedirects = false;
     request.headers.contentType = ContentType.json;
     request.write(jsonEncode({'chat_id': chatId, 'text': text}));
-    final response = await request.close().timeout(const Duration(seconds: 10));
+    final response = await _closeRequestWithTimeout(request, const Duration(seconds: 10));
     final body = await _readBoundedHttpResponseUtf8(
       response,
       maxBytes: _maxTelegramReplyResponseBytes,
@@ -5364,7 +5447,7 @@ class RemoteGatewayService {
       ..contentType = ContentType.json
       ..set(HttpHeaders.authorizationHeader, 'Bearer $whToken');
     request.write(jsonEncode(fullPayload));
-    final response = await request.close().timeout(const Duration(seconds: 6));
+    final response = await _closeRequestWithTimeout(request, const Duration(seconds: 6));
     final body = await _readBoundedHttpResponseUtf8(
       response,
       maxBytes: _maxWebhookResponseBytes,
@@ -5502,7 +5585,7 @@ class RemoteGatewayService {
     request.followRedirects = false;
     request.headers.contentType = ContentType.json;
     request.write(jsonEncode(reply.toPayload(chatId)));
-    final response = await request.close().timeout(const Duration(seconds: 10));
+    final response = await _closeRequestWithTimeout(request, const Duration(seconds: 10));
     final body = await _readBoundedHttpResponseUtf8(
       response,
       maxBytes: _maxTelegramReplyResponseBytes,
@@ -6043,7 +6126,7 @@ async function refresh(quiet){
     render();
   }catch(e){
     if(!quiet)toast('刷新失败：'+e.message,true);
-    if(/401|unauthorized|invalid_token/i.test(e.message)){$('#login').classList.remove('hide');$('#app').classList.add('hide')}
+    if(/401|unauthorized|invalid_token/i.test(e.message)){if(S.timer){clearInterval(S.timer);S.timer=null}$('#login').classList.remove('hide');$('#app').classList.add('hide')}
   }finally{S.busy=false}
 }
 

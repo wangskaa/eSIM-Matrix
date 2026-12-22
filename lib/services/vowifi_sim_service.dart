@@ -214,6 +214,7 @@ class VowifiSimService {
           ),
           refreshFlag: false,
         );
+        final encodedRequest = request.encode();
         final result = await _transmitEuicc(
           adapter,
           Uint8List.fromList(<int>[
@@ -221,7 +222,8 @@ class VowifiSimService {
             0xE2,
             0x91,
             0x00,
-            ...request.encode(),
+            encodedRequest.length,
+            ...encodedRequest,
           ]),
         );
         if (result.data.isNotEmpty) {
@@ -613,7 +615,11 @@ class VowifiSimService {
       break;
     }
     final data = BytesBuilder(copy: false);
+    var responseChunks = 0;
     while (_sw(response) >> 8 == 0x61) {
+      if (++responseChunks > 256) {
+        throw StateError('APDU GET RESPONSE exceeded maximum chunk limit');
+      }
       data.add(response.sublist(0, response.length - 2));
       final getResponse = Uint8List.fromList(<int>[
         0x00,
@@ -662,7 +668,11 @@ class VowifiSimService {
       break;
     }
     final data = BytesBuilder(copy: false);
+    var responseChunks = 0;
     while (_sw(response) >> 8 == 0x61) {
+      if (++responseChunks > 256) {
+        throw StateError('APDU GET RESPONSE exceeded maximum chunk limit');
+      }
       data.add(response.sublist(0, response.length - 2));
       final getResponse = Uint8List.fromList(<int>[
         0x00,

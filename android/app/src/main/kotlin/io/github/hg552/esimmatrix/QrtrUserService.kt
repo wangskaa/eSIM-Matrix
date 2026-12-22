@@ -54,6 +54,7 @@ class QrtrUserService : IQrtrService.Stub() {
         exitProcess(0)
     }
 
+    @Synchronized
     override fun prepare(libraryDir: String, apkPath: String, abi: String) {
         if (loaded) return
 

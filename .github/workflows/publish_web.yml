@@ -1,14 +1,6 @@
 name: Publish web release
 
 on:
-  release:
-    types: [published]
-  # Releases created with GITHUB_TOKEN do not emit another release workflow.
-  # Successful completion of the public build covers that publishing path.
-  workflow_run:
-    workflows: [Build NekokoLPA2]
-    types: [completed]
-    branches: [release]
   workflow_dispatch:
     inputs:
       release_tag:

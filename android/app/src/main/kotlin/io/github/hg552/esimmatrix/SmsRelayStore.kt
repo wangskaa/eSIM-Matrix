@@ -98,6 +98,7 @@ internal object SmsRelayStore {
     private const val KEY_MODE = "mode"
     private const val KEY_ENDPOINT = "endpoint"
     private const val KEY_WEBHOOK_ENDPOINT = "webhook_endpoint"
+    private const val KEY_CF_ENDPOINT = "cf_endpoint"
     private const val KEY_TELEGRAM_CHAT_ID = "telegram_chat_id"
     private const val KEY_WEBHOOK_TOKEN_IV = "token_iv"
     private const val KEY_WEBHOOK_TOKEN_CIPHERTEXT = "token_ciphertext"
@@ -125,13 +126,15 @@ internal object SmsRelayStore {
             SmsRelayMode.CF_WORKER -> SmsRelayMode.CF_WORKER
             else -> SmsRelayMode.TELEGRAM
         }
-        val endpoint = preferences.getString(KEY_ENDPOINT, null)
+        val legacyEndpoint = preferences.getString(KEY_ENDPOINT, null)
+        val cfChannelId = preferences.getString(KEY_CF_CHANNEL_ID, null)?.trim()?.takeIf(String::isNotEmpty)
+        val cfEndpoint = preferences.getString(KEY_CF_ENDPOINT, null)
+            ?: legacyEndpoint?.takeIf { mode == SmsRelayMode.CF_WORKER || it.contains(".workers.dev", ignoreCase = true) }
         val webhookEndpoint = preferences.getString(KEY_WEBHOOK_ENDPOINT, null)
-            ?: endpoint?.takeIf { mode != SmsRelayMode.CF_WORKER && !it.contains(".workers.dev", ignoreCase = true) }
+            ?: legacyEndpoint?.takeIf { mode != SmsRelayMode.CF_WORKER && cfChannelId == null && !it.contains(".workers.dev", ignoreCase = true) }
         val telegramChatId = preferences.getString(KEY_TELEGRAM_CHAT_ID, null)?.let { raw ->
             runCatching { TelegramChatIdValidator.normalize(raw) }.getOrNull()
         }
-        val cfChannelId = preferences.getString(KEY_CF_CHANNEL_ID, null)?.trim()?.takeIf(String::isNotEmpty)
         val webhookToken = try {
             decryptToken(
                 preferences.getString(KEY_WEBHOOK_TOKEN_IV, null),
@@ -164,7 +167,7 @@ internal object SmsRelayStore {
         }
         val hasTelegram = !telegramChatId.isNullOrBlank() && !telegramToken.isNullOrBlank()
         val hasWebhook = !webhookEndpoint.isNullOrBlank() && !webhookToken.isNullOrBlank()
-        val hasCf = !endpoint.isNullOrBlank() && !cfChannelId.isNullOrBlank() && !cfToken.isNullOrBlank()
+        val hasCf = !cfEndpoint.isNullOrBlank() && !cfChannelId.isNullOrBlank() && !cfToken.isNullOrBlank()
         val configured = when (mode) {
             SmsRelayMode.TELEGRAM -> hasTelegram || hasWebhook
             SmsRelayMode.CF_WORKER -> hasCf || hasWebhook
@@ -179,7 +182,11 @@ internal object SmsRelayStore {
         return SmsRelaySettings(
             mode = mode,
             enabled = enabled,
-            endpoint = if (mode == SmsRelayMode.WEBHOOK) (webhookEndpoint ?: endpoint) else endpoint,
+            endpoint = when (mode) {
+                SmsRelayMode.WEBHOOK -> webhookEndpoint ?: legacyEndpoint
+                SmsRelayMode.CF_WORKER -> cfEndpoint
+                else -> legacyEndpoint
+            },
             webhookEndpoint = webhookEndpoint,
             telegramChatId = telegramChatId,
             cfChannelId = cfChannelId,
@@ -206,8 +213,16 @@ internal object SmsRelayStore {
         val mode = rawMode.trim()
         require(mode == SmsRelayMode.WEBHOOK || mode == SmsRelayMode.TELEGRAM || mode == SmsRelayMode.CF_WORKER) { "invalid_mode" }
         val existing = load(context)
-        val endpoint = if (mode == SmsRelayMode.WEBHOOK || mode == SmsRelayMode.CF_WORKER) {
-            val value = rawEndpoint?.trim()?.takeIf(String::isNotEmpty) ?: existing.endpoint.orEmpty()
+        val savedCfEndpoint = preferences(context).getString(KEY_CF_ENDPOINT, null)
+        val endpoint = if (mode == SmsRelayMode.CF_WORKER) {
+            val value = rawEndpoint?.trim()?.takeIf(String::isNotEmpty)
+                ?: savedCfEndpoint
+                ?: existing.endpoint.orEmpty()
+            SmsRelayEndpointValidator.normalize(value)
+        } else if (mode == SmsRelayMode.WEBHOOK) {
+            val value = rawEndpoint?.trim()?.takeIf(String::isNotEmpty)
+                ?: existing.webhookEndpoint
+                ?: existing.endpoint.orEmpty()
             SmsRelayEndpointValidator.normalize(value)
         } else {
             existing.endpoint
@@ -244,7 +259,7 @@ internal object SmsRelayStore {
             .putBoolean(KEY_ENABLED, enabled)
             .remove(KEY_LAST_ERROR)
         if (mode == SmsRelayMode.CF_WORKER) {
-            editor.putString(KEY_ENDPOINT, endpoint)
+            editor.putString(KEY_CF_ENDPOINT, endpoint)
             editor.putString(KEY_CF_CHANNEL_ID, cfChannelId)
         } else if (mode == SmsRelayMode.WEBHOOK) {
             editor.putString(KEY_ENDPOINT, endpoint)

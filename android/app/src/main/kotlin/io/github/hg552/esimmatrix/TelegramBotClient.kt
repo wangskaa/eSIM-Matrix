@@ -61,7 +61,10 @@ internal object TelegramBotClient {
     ) {
         val token = normalizeToken(rawToken)
         val chatId = TelegramChatIdValidator.normalize(rawChatId).toLong()
-        val safeCaller = escapeHtml(caller.replace('\n', ' ').replace('\r', ' ').take(128))
+        val singleLineCaller = caller.replace('\n', ' ').replace('\r', ' ')
+        val safeCaller = escapeHtml(
+            singleLineCaller.substring(0, safeChunkEnd(singleLineCaller, 0, 128)),
+        )
         val html = buildString {
             append("<b>").append(escapeHtml(origin.label)).append("</b>\n")
             append("📞 <b>收到呼入来电提醒</b>\n")
@@ -103,23 +106,60 @@ internal object TelegramBotClient {
         body: String,
         origin: SmsRelayOrigin = SmsRelayOrigin(),
     ): List<String> {
-        val plainChunks = smsMessages(sender, body, origin)
         val otp = extractOtp(body)
         val singleLineSender = sender.replace('\n', ' ').replace('\r', ' ')
         val safeSender = singleLineSender.substring(0, safeChunkEnd(singleLineSender, 0, 256))
-        return plainChunks.mapIndexed { idx, chunk ->
-            val rawBodyPart = chunk.substringAfter("\n\n", "")
-            buildString {
-                append("<b>").append(escapeHtml(origin.label)).append("</b>\n")
-                append("📩 <b>来自：</b><code>").append(escapeHtml(safeSender)).append("</code>")
-                if (idx > 0) append(" <i>(续)</i>")
-                if (idx == 0 && otp != null) {
-                    append("\n🔑 <b>验证码 (点击复制)：</b><code>").append(escapeHtml(otp)).append("</code>")
-                }
-                append("\n\n")
-                append(escapeHtml(rawBodyPart))
+        val escapedLabel = escapeHtml(origin.label)
+        val escapedSender = escapeHtml(safeSender)
+        val firstHeader = buildString {
+            append("<b>").append(escapedLabel).append("</b>\n")
+            append("📩 <b>来自：</b><code>").append(escapedSender).append("</code>")
+            if (otp != null) {
+                append("\n🔑 <b>验证码 (点击复制)：</b><code>").append(escapeHtml(otp)).append("</code>")
             }
+            append("\n\n")
         }
+        val contHeader = buildString {
+            append("<b>").append(escapedLabel).append("</b>\n")
+            append("📩 <b>来自：</b><code>").append(escapedSender).append("</code> <i>(续)</i>\n\n")
+        }
+        if (body.isEmpty()) return listOf(firstHeader)
+
+        val messages = mutableListOf<String>()
+        var offset = 0
+        while (offset < body.length) {
+            val header = if (messages.isEmpty()) firstHeader else contHeader
+            val budget = MAX_MESSAGE_UTF16_UNITS - header.length
+            if (budget <= 0) throw TelegramBotException("message_too_large")
+            val chunk = StringBuilder(minOf(budget, (body.length - offset) + 16))
+            val startOffset = offset
+            while (offset < body.length) {
+                val ch = body[offset]
+                val nextIndex = if (Character.isHighSurrogate(ch) &&
+                    offset + 1 < body.length &&
+                    Character.isLowSurrogate(body[offset + 1])
+                ) {
+                    offset + 2
+                } else {
+                    offset + 1
+                }
+                val piece = when {
+                    nextIndex - offset == 2 -> body.substring(offset, nextIndex)
+                    ch == '&' -> "&amp;"
+                    ch == '<' -> "&lt;"
+                    ch == '>' -> "&gt;"
+                    else -> ch.toString()
+                }
+                if (chunk.length + piece.length > budget) {
+                    if (offset == startOffset) throw TelegramBotException("message_too_large")
+                    break
+                }
+                chunk.append(piece)
+                offset = nextIndex
+            }
+            messages += header + chunk.toString()
+        }
+        return messages
     }
     fun sendTestMessage(rawToken: String, rawChatId: String) {
         val token = normalizeToken(rawToken)

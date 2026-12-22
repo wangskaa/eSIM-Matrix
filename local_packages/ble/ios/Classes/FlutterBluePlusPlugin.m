@@ -98,6 +98,14 @@ typedef NS_ENUM(NSUInteger, LogLevel) {
 // ██       ██   ██  ██       ██
 //  ██████  ██   ██  ███████  ███████
 
+- (void)detachFromEngineForRegistrar:(NSObject<FlutterPluginRegistrar> *)registrar {
+  if (self.checkForMtuChangesTimer != nil) {
+    [self.checkForMtuChangesTimer invalidate];
+    self.checkForMtuChangesTimer = nil;
+  }
+  self.centralManager.delegate = nil;
+}
+
 - (void)handleMethodCall:(FlutterMethodCall *)call
                   result:(FlutterResult)result {
   @try {
@@ -204,14 +212,21 @@ typedef NS_ENUM(NSUInteger, LogLevel) {
       return;
     } else if ([@"isSupported" isEqualToString:call.method]) {
       result(self.centralManager != nil ? @(YES) : @(NO));
+      return;
     } else if ([@"getPeripheralName" isEqualToString:call.method]) {
-      NSUUID *identifier = [[NSUUID alloc] initWithUUIDString:call.arguments[@"remote_id"]];
+      id remoteId = [call.arguments isKindOfClass:[NSDictionary class]]
+                        ? call.arguments[@"remote_id"]
+                        : nil;
+      NSUUID *identifier = [remoteId isKindOfClass:[NSString class]]
+                               ? [[NSUUID alloc] initWithUUIDString:remoteId]
+                               : nil;
       if (!identifier) {
         result([FlutterError errorWithCode:@"invalid_identifier" message:@"Invalid peripheral UUID." details:nil]);
         return;
       }
       CBPeripheral *peripheral = [self.centralManager retrievePeripheralsWithIdentifiers:@[identifier]].firstObject;
       result(peripheral.name);
+      return;
     } else if ([@"getAdapterName" isEqualToString:call.method]) {
 #if TARGET_OS_IOS
       result([[UIDevice currentDevice] name]);
@@ -219,8 +234,8 @@ typedef NS_ENUM(NSUInteger, LogLevel) {
       // TODO: support this via hostname?
       result(@"Mac Bluetooth Adapter");
 #endif
-    }
-    if ([@"getAdapterState" isEqualToString:call.method]) {
+      return;
+    } else if ([@"getAdapterState" isEqualToString:call.method]) {
       // get state
       int adapterState = 0; // BmAdapterStateEnum.unknown
       if (self.centralManager) {
@@ -2160,6 +2175,9 @@ typedef NS_ENUM(NSUInteger, LogLevel) {
     // mask
     if (mask.length == 0 && data.length > 0) {
       uint8_t *bytes = malloc(data.length);
+      if (bytes == NULL) {
+        continue;
+      }
       memset(bytes, 1, data.length);
       mask = [NSData dataWithBytesNoCopy:bytes
                                   length:data.length
@@ -2196,6 +2214,9 @@ typedef NS_ENUM(NSUInteger, LogLevel) {
     // mask
     if (mask.length == 0 && data.length > 0) {
       uint8_t *bytes = malloc(data.length);
+      if (bytes == NULL) {
+        continue;
+      }
       memset(bytes, 1, data.length);
       mask = [NSData dataWithBytesNoCopy:bytes
                                   length:data.length
@@ -2216,8 +2237,8 @@ typedef NS_ENUM(NSUInteger, LogLevel) {
 }
 
 - (BOOL)findData:(NSData *)find inData:(NSData *)data usingMask:(NSData *)mask {
-  // Ensure find & mask are same length
-  if ([find length] != [mask length]) {
+  // Ensure find & mask are same length and data is at least as long as find
+  if ([find length] != [mask length] || [data length] < [find length]) {
     return NO;
   }
 

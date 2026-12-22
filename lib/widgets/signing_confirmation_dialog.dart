@@ -7,6 +7,7 @@ import 'profiles_screen/reader_dropdown.dart';
 class SigningConfirmationDialog extends StatefulWidget {
   final String smdpAddress;
   final String matchingId;
+  final String? callbackHost;
   final List<Reader> readers;
   final Future<String?> Function(
     Reader reader,
@@ -21,6 +22,7 @@ class SigningConfirmationDialog extends StatefulWidget {
     super.key,
     required this.smdpAddress,
     required this.matchingId,
+    this.callbackHost,
     required this.readers,
     required this.onSign,
     this.tac,
@@ -77,6 +79,11 @@ class _SigningConfirmationDialogState extends State<SigningConfirmationDialog> {
                   _buildInfoRow(context, l10n.smdpAddress, widget.smdpAddress),
                   const SizedBox(height: 12),
                   _buildInfoRow(context, l10n.message, widget.matchingId),
+                  if (widget.callbackHost != null &&
+                      widget.callbackHost!.isNotEmpty) ...[
+                    const SizedBox(height: 12),
+                    _buildInfoRow(context, 'Callback', widget.callbackHost!),
+                  ],
 
                   if (widget.tac != null ||
                       widget.imeiHigh != null ||

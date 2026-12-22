@@ -9,6 +9,7 @@ import '../services/es9plus_service.dart';
 import '../widgets/signing_confirmation_dialog.dart';
 import '../main.dart';
 import '../settings/app_settings.dart';
+import '../utils/foreground_card_session.dart';
 import '../utils/imei_codec.dart';
 import 'package:logging/logging.dart';
 
@@ -18,6 +19,7 @@ class SigningLogic {
   static Future<String?> sign({
     required String smdpAddress,
     required String matchingId,
+    String? callbackHost,
     int? tac,
     int? imeiHigh,
     int? imeiLow,
@@ -72,6 +74,7 @@ class SigningLogic {
       builder: (context) => SigningConfirmationDialog(
         smdpAddress: smdpAddress,
         matchingId: matchingId,
+        callbackHost: callbackHost,
         readers: readers,
         tac: displayTac,
         imeiHigh: displayImeiHigh,
@@ -106,61 +109,75 @@ class SigningLogic {
       profileManager.addSessionPlugin(plugin);
     }
 
+    ForegroundCardSession.begin();
     try {
-      updateStatus("Connecting...");
-      await adapter.connect(reader);
-      final channel = await profileManager.openSession();
-      try {
-        updateStatus("Getting eUICC info...");
-        final challenge = await profileManager.getEuiccChallenge(
-          useChannel: channel,
-        );
-        final info1 = await profileManager.getEuiccInfo1(useChannel: channel);
-
-        updateStatus("Authenticating with SM-DP+...");
-        final initAuthResp = await Es9PlusService().initiateAuthentication(
-          smdpAddress: smdpAddress,
-          euiccChallenge: base64Encode(challenge),
-          euiccInfo1: base64Encode(info1),
-          clientTransactionId: "sign_0",
-        );
-
-        if (initAuthResp['serverSigned1'] == null) {
-          _log.severe(
-            "SM-DP+ initiateAuthentication failed: ${initAuthResp['errorCode'] ?? 'Unknown error'}",
+      return await adapter.runExclusive(() async {
+        updateStatus("Connecting...");
+        await adapter.connect(reader);
+        final channel = await profileManager.openSession();
+        try {
+          updateStatus("Getting eUICC info...");
+          final challenge = await profileManager.getEuiccChallenge(
+            useChannel: channel,
           );
-          throw Exception(
-            "Server failed to initiate authentication: ${initAuthResp['errorCode'] ?? ''}",
+          final info1 = await profileManager.getEuiccInfo1(useChannel: channel);
+
+          updateStatus("Authenticating with SM-DP+...");
+          final initAuthResp = await Es9PlusService().initiateAuthentication(
+            smdpAddress: smdpAddress,
+            euiccChallenge: base64Encode(challenge),
+            euiccInfo1: base64Encode(info1),
+            clientTransactionId: "sign_0",
           );
+
+          final serverSigned1Raw = initAuthResp['serverSigned1'];
+          final serverSignature1Raw = initAuthResp['serverSignature1'];
+          final euiccCiPKIdRaw = initAuthResp['euiccCiPKIdToBeUsed'];
+          final serverCertRaw = initAuthResp['serverCertificate'];
+          if (serverSigned1Raw is! String ||
+              serverSignature1Raw is! String ||
+              euiccCiPKIdRaw is! String ||
+              serverCertRaw is! String) {
+            _log.severe(
+              "SM-DP+ initiateAuthentication failed: ${initAuthResp['errorCode'] ?? 'Missing required fields'}",
+            );
+            throw Exception(
+              "Server failed to initiate authentication: ${initAuthResp['errorCode'] ?? 'Incomplete response'}",
+            );
+          }
+
+          final serverSigned1 = base64Decode(serverSigned1Raw);
+          final serverSignature1 = base64Decode(serverSignature1Raw);
+          final euiccCiPKId = base64Decode(euiccCiPKIdRaw);
+          final serverCert = base64Decode(serverCertRaw);
+
+          updateStatus("Signing...");
+          final authResp = await profileManager.authenticateServer(
+            serverSigned1: serverSigned1,
+            serverSignature1: serverSignature1,
+            euiccCiPKIdToBeUsed: euiccCiPKId,
+            serverCertificate: serverCert,
+            matchingId: matchingId,
+            tac: tac,
+            imei: imei,
+            useChannel: channel,
+          );
+
+          final responseData = authResp.encode();
+
+          _log.info("Signing successful, returning authenticateServerResponse.");
+          return base64Encode(responseData);
+        } finally {
+          try {
+            await channel.close();
+          } catch (_) {}
         }
-
-        final serverSigned1 = base64Decode(initAuthResp['serverSigned1']);
-        final serverSignature1 = base64Decode(initAuthResp['serverSignature1']);
-        final euiccCiPKId = base64Decode(initAuthResp['euiccCiPKIdToBeUsed']);
-        final serverCert = base64Decode(initAuthResp['serverCertificate']);
-
-        updateStatus("Signing...");
-        final authResp = await profileManager.authenticateServer(
-          serverSigned1: serverSigned1,
-          serverSignature1: serverSignature1,
-          euiccCiPKIdToBeUsed: euiccCiPKId,
-          serverCertificate: serverCert,
-          matchingId: matchingId,
-          tac: tac,
-          imei: imei,
-          useChannel: channel,
-        );
-
-        final responseData = authResp.encode();
-
-        _log.info("Signing successful, returning authenticateServerResponse.");
-        return base64Encode(responseData);
-      } finally {
-        await channel.close();
-      }
+      });
     } catch (e, stack) {
       _log.severe("Signing flow failed: $e", e, stack);
       rethrow;
+    } finally {
+      ForegroundCardSession.end();
     }
   }
 

@@ -20,6 +20,7 @@ class DeepLinkService {
 
   final _appLinks = AppLinks();
   StreamSubscription<Uri>? _linkSubscription;
+  StreamSubscription<String>? _stringLinkSubscription;
 
   final _linkController = StreamController<String>.broadcast();
   Stream<String> get linkStream => _linkController.stream;
@@ -42,7 +43,7 @@ class DeepLinkService {
       },
     );
 
-    _appLinks.stringLinkStream.listen(
+    _stringLinkSubscription = _appLinks.stringLinkStream.listen(
       (link) {
         _handleString(link);
       },
@@ -98,13 +99,21 @@ class DeepLinkService {
     }
   }
 
+  static bool _matchesAllowedHost(String host, String allowedDomain) {
+    final normalized = host.toLowerCase();
+    return normalized == allowedDomain ||
+        normalized.endsWith('.$allowedDomain');
+  }
+
   void _handleString(String link) {
-    _log.info('Handling link string: $link');
+    _log.info('Handling link string (len=${link.length})');
     try {
       final uri = Uri.parse(link);
       handleUri(uri);
     } catch (e) {
-      _log.warning('Failed to parse link string as URI: $link, error: $e');
+      _log.warning(
+        'Failed to parse link string as URI (len=${link.length}), error: $e',
+      );
       // Even if parsing fails, we can try some heuristic
       if (link.startsWith('LPA:') || link.startsWith('lpa:')) {
         handleUri(Uri(scheme: 'lpa', path: link.substring(4)));
@@ -135,10 +144,10 @@ class DeepLinkService {
       }
       // lpa:1$smdp$code
       code = uri.toString();
-    } else if (uri.host.endsWith('install.lpa.ee') ||
-        uri.host.endsWith('esimsetup.lpa.ee') ||
-        uri.host.endsWith('esimsetup.apple.com') ||
-        uri.host.endsWith('esimsetup.android.com')) {
+    } else if (_matchesAllowedHost(uri.host, 'install.lpa.ee') ||
+        _matchesAllowedHost(uri.host, 'esimsetup.lpa.ee') ||
+        _matchesAllowedHost(uri.host, 'esimsetup.apple.com') ||
+        _matchesAllowedHost(uri.host, 'esimsetup.android.com')) {
       final path = uri.path;
       if (uri.queryParameters.containsKey('carddata')) {
         code = uri.queryParameters['carddata'];
@@ -166,7 +175,7 @@ class DeepLinkService {
         }
       }
 
-      _log.info('LPA code extracted: $code');
+      _log.info('LPA code extracted (len=${code.length})');
       _linkController.add(code);
       setPendingLpa(code);
     }
@@ -199,7 +208,16 @@ class DeepLinkService {
     final message = uri.queryParameters['message'];
     final callback = uri.queryParameters['callback'];
     if (message == null || callback == null) {
-      _log.warning("Signing link missing message or callback: $uri");
+      _log.warning('Signing link missing message or callback');
+      return;
+    }
+
+    final callbackUri = Uri.tryParse(callback);
+    if (callbackUri == null ||
+        callbackUri.scheme.toLowerCase() != 'https' ||
+        !callbackUri.hasAuthority ||
+        callbackUri.host.isEmpty) {
+      _log.warning('Rejected signing link with unsafe callback URI');
       return;
     }
 
@@ -263,6 +281,7 @@ class DeepLinkService {
       final result = await SigningLogic.sign(
         smdpAddress: smdp,
         matchingId: matchingId,
+        callbackHost: callbackUri.host,
         tac: tac,
         imeiHigh: imeiHigh,
         imeiLow: imeiLow,
@@ -270,7 +289,6 @@ class DeepLinkService {
       );
 
       if (result != null) {
-        final callbackUri = Uri.parse(callback);
         final Map<String, String> newParams = Map.from(
           callbackUri.queryParameters,
         );
@@ -283,8 +301,9 @@ class DeepLinkService {
       }
     } catch (e) {
       _log.severe("Deep link signing failed: $e");
-      if (navigatorKey.currentContext != null) {
-        ScaffoldMessenger.of(navigatorKey.currentContext!).showSnackBar(
+      final navContext = navigatorKey.currentContext;
+      if (navContext != null && navContext.mounted) {
+        ScaffoldMessenger.maybeOf(navContext)?.showSnackBar(
           SnackBar(
             content: Text("Signing failed: $e"),
             backgroundColor: Colors.redAccent,
@@ -338,7 +357,7 @@ class DeepLinkService {
     try {
       for (final arg in Platform.executableArguments) {
         if (arg.startsWith('lpa:') || arg.contains('1\$')) {
-          _log.info('Found potential link in args: $arg');
+          _log.info('Found potential link in args (len=${arg.length})');
           _handleString(arg);
         }
       }
@@ -349,6 +368,7 @@ class DeepLinkService {
 
   void dispose() {
     _linkSubscription?.cancel();
+    _stringLinkSubscription?.cancel();
     _linkController.close();
   }
 }

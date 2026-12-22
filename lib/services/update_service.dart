@@ -107,9 +107,6 @@ class UpdateService {
       return !forAndroidApk || path.endsWith('.apk');
     }
 
-    if (!forAndroidApk && host == 'updates.lpa.ee') {
-      return true;
-    }
     return false;
   }
 
@@ -155,7 +152,7 @@ class UpdateService {
         host == configuredFeedHost) {
       return true;
     }
-    return host == 'updates.lpa.ee';
+    return false;
   }
 
   Future<String?> _fetchFeedBody(Uri uri) async {

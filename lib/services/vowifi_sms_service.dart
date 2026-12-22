@@ -98,12 +98,12 @@ class VowifiSmsService extends ChangeNotifier {
   final VowifiSmsClientFactory? _clientFactory;
   final Map<String, VowifiSessionInfo> _sessions =
       <String, VowifiSessionInfo>{};
-  bool _busy = false;
+  int _busyCount = 0;
   int _operationEpoch = 0;
   String? _lastInfo;
   String? _lastError;
 
-  bool get busy => _busy;
+  bool get busy => _busyCount > 0;
   String? get lastInfo => _lastInfo;
   String? get lastError => _lastError;
   List<VowifiSessionInfo> get sessions =>
@@ -439,7 +439,7 @@ class VowifiSmsService extends ChangeNotifier {
   }
 
   Future<T> _runBusy<T>(Future<T> Function() action) async {
-    _busy = true;
+    _busyCount++;
     notifyListeners();
     try {
       return await action();
@@ -449,7 +449,7 @@ class VowifiSmsService extends ChangeNotifier {
       notifyListeners();
       rethrow;
     } finally {
-      _busy = false;
+      if (_busyCount > 0) _busyCount--;
       notifyListeners();
     }
   }
@@ -546,8 +546,8 @@ class VowifiSmsService extends ChangeNotifier {
     }
     String mcc = profile?.mcc?.trim() ?? '';
     String mnc = profile?.mnc?.trim() ?? '';
-    if ((mcc.isEmpty || mnc.isEmpty) && info.imsi.length >= 5) {
-      final mncLength = info.mncLength == 3 ? 3 : 2;
+    final mncLength = info.mncLength == 3 ? 3 : 2;
+    if ((mcc.isEmpty || mnc.isEmpty) && info.imsi.length >= 3 + mncLength) {
       mcc = info.imsi.substring(0, 3);
       mnc = info.imsi.substring(3, 3 + mncLength);
     }

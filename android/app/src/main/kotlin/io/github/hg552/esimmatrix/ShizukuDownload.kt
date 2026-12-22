@@ -210,7 +210,7 @@ internal object ShizukuDownload {
 
     /** The first downloadable `.apk` asset in a release body, or null. */
     fun apkUrlFromReleaseJson(body: String): String? {
-        val assets = JSONObject(body).optJSONArray("assets") ?: return null
+        val assets = runCatching { JSONObject(body) }.getOrNull()?.optJSONArray("assets") ?: return null
         for (index in 0 until assets.length()) {
             val asset = assets.optJSONObject(index) ?: continue
             if (!asset.optString("name").endsWith(".apk")) continue

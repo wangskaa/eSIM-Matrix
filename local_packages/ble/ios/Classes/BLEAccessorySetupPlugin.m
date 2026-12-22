@@ -148,8 +148,8 @@
     if ([descriptor.bluetoothServiceUUID isEqual:[CBUUID UUIDWithString:filter[@"serviceUuid"]]] &&
         [descriptor.bluetoothNameSubstring isEqualToString:filter[@"nameSubstring"]]) {
       return @{@"id": accessory.bluetoothIdentifier.UUIDString,
-               @"name": accessory.displayName,
-               @"type": filter[@"type"]};
+               @"name": accessory.displayName ?: @"",
+               @"type": filter[@"type"] ?: @""};
     }
   }
   return nil;
@@ -171,6 +171,9 @@
   UIImage *image = [[UIImage systemImageNamed:@"simcard" withConfiguration:
       [UIImageSymbolConfiguration configurationWithPointSize:180]]
       imageWithTintColor:UIColor.systemBlueColor renderingMode:UIImageRenderingModeAlwaysOriginal];
+  if (!image) {
+    image = [UIImage new];
+  }
   for (NSDictionary *filter in self.filters) {
     ASDiscoveryDescriptor *descriptor = [ASDiscoveryDescriptor new];
     descriptor.bluetoothServiceUUID = [CBUUID UUIDWithString:filter[@"serviceUuid"]];
@@ -185,14 +188,16 @@
   }
   __weak BLEAccessorySetupPlugin *weakSelf = self;
   [self.session showPickerForDisplayItems:items completionHandler:^(NSError *error) {
-    if ([error.domain isEqualToString:ASErrorDomain] && error.code == ASErrorCodeUserCancelled) {
-      [weakSelf finish:nil];
-      return;
-    }
-    if (error) {
-      [weakSelf finish:[FlutterError errorWithCode:@"picker_failed"
-                                          message:error.localizedDescription details:nil]];
-    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+      if ([error.domain isEqualToString:ASErrorDomain] && error.code == ASErrorCodeUserCancelled) {
+        [weakSelf finish:nil];
+        return;
+      }
+      if (error) {
+        [weakSelf finish:[FlutterError errorWithCode:@"picker_failed"
+                                            message:error.localizedDescription details:nil]];
+      }
+    });
   }];
 }
 

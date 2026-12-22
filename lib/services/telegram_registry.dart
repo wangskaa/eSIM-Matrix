@@ -95,19 +95,38 @@ class TelegramRegistryState {
 
   int get count => _subscribers.length;
 
+  static const int _maxSubscribers = 256;
+  static const int _maxDisplayNameLength = 128;
+
   /// Remembers a chat, keeping the time it was first seen.
   void record(String chatId, String displayName, {int? now}) {
     if (chatId.isEmpty) return;
     final timestamp = now ?? DateTime.now().millisecondsSinceEpoch;
     final existing = _subscribers[chatId];
+    final safeName = displayName.length > _maxDisplayNameLength
+        ? displayName.substring(0, _maxDisplayNameLength)
+        : displayName;
     _subscribers[chatId] = TelegramSubscriber(
       chatId: chatId,
-      displayName: displayName.isNotEmpty
-          ? displayName
+      displayName: safeName.isNotEmpty
+          ? safeName
           : (existing?.displayName ?? ''),
       firstSeenAt: existing?.firstSeenAt ?? timestamp,
       lastSeenAt: timestamp,
     );
+    while (_subscribers.length > _maxSubscribers) {
+      String? oldestKey;
+      int? oldestSeen;
+      for (final entry in _subscribers.entries) {
+        if (entry.key == chatId) continue;
+        if (oldestSeen == null || entry.value.lastSeenAt < oldestSeen) {
+          oldestSeen = entry.value.lastSeenAt;
+          oldestKey = entry.key;
+        }
+      }
+      if (oldestKey == null) break;
+      _subscribers.remove(oldestKey);
+    }
   }
 
   bool remove(String chatId) => _subscribers.remove(chatId) != null;
@@ -144,10 +163,23 @@ class TelegramRegistry {
   static const String _prefsKey = 'telegram_registry.v1';
 
   TelegramRegistryState? _cache;
+  Future<TelegramRegistryState>? _loadFuture;
 
-  Future<TelegramRegistryState> load() async {
+  Future<TelegramRegistryState> load() {
     final cached = _cache;
-    if (cached != null) return cached;
+    if (cached != null) return Future<TelegramRegistryState>.value(cached);
+    final inflight = _loadFuture;
+    if (inflight != null) return inflight;
+    final future = _loadFromPrefs();
+    _loadFuture = future;
+    return future.whenComplete(() {
+      if (identical(_loadFuture, future)) {
+        _loadFuture = null;
+      }
+    });
+  }
+
+  Future<TelegramRegistryState> _loadFromPrefs() async {
     final prefs = await SharedPreferences.getInstance();
     final raw = prefs.getString(_prefsKey);
     TelegramRegistryState state;

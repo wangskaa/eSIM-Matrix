@@ -118,7 +118,10 @@ class NetworkStatusService {
           .receiveBroadcastStream()
           .map(NetworkStatusUpdate.fromPlatform)
           .asBroadcastStream(
-            onCancel: (subscription) => subscription.cancel(),
+            onCancel: (subscription) {
+              _sharedUpdates = null;
+              subscription.cancel();
+            },
           );
 
   /// Re-reads the live state and returns it.

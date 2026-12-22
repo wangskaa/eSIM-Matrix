@@ -25,28 +25,32 @@ private fun ByteArray.toHex(): String =
         joinToString(separator = "") { eachByte -> "%02X".format(eachByte) }
 
 private fun hexStringToByteArray(hex: String): ByteArray {
-    val cleanHex = hex.replace(" ", "").replace("\n", "")
+    val cleanHex = hex.replace(" ", "").replace("\n", "").replace("\r", "").replace("\t", "")
     require(cleanHex.length % 2 == 0) { "Hex string must have an even length" }
     return ByteArray(cleanHex.length / 2) { i ->
-        val index = i * 2
-        cleanHex.substring(index, index + 2).toInt(16).toByte()
+        val hi = Character.digit(cleanHex[i * 2], 16)
+        val lo = Character.digit(cleanHex[i * 2 + 1], 16)
+        require(hi >= 0 && lo >= 0) { "Invalid hex character" }
+        ((hi shl 4) or lo).toByte()
     }
 }
 
 class TelephonyPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
     private var methodChannel: MethodChannel? = null
     private var eventChannel: EventChannel? = null
-    private var eventSink: EventChannel.EventSink? = null
-    private var context: Context? = null
-    private var telephonyManager: TelephonyManager? = null
+    @Volatile private var eventSink: EventChannel.EventSink? = null
+    @Volatile private var context: Context? = null
+    @Volatile private var telephonyManager: TelephonyManager? = null
     // The receiver is registered against the application context in
     // onAttachedToEngine; keep that reference separate so detaching an activity
     // (which nulls `context`) cannot leak the receiver.
-    private var receiverContext: Context? = null
+    @Volatile private var receiverContext: Context? = null
+
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     // Dedicated background thread for hardware operations
-    private var backgroundHandler: android.os.Handler? = null
-    private var backgroundThread: android.os.HandlerThread? = null
+    @Volatile private var backgroundHandler: android.os.Handler? = null
+    @Volatile private var backgroundThread: android.os.HandlerThread? = null
 
     private val simStateReceiver =
             object : BroadcastReceiver() {
@@ -59,7 +63,7 @@ class TelephonyPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
                     ) {
                         val state = intent.getStringExtra("ss") ?: "UNKNOWN"
                         Log.d(TAG, "SIM state changed event: ${intent.action}, state: $state")
-                        Handler(Looper.getMainLooper()).post {
+                        mainHandler.post {
                             eventSink?.success(
                                     mapOf(
                                             "type" to "sim_state_changed",
@@ -433,7 +437,11 @@ class TelephonyPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
         val filter = IntentFilter("android.intent.action.SIM_STATE_CHANGED")
         filter.addAction("android.telephony.action.SIM_CARD_STATE_CHANGED")
         filter.addAction("android.telephony.action.SIM_APPLICATION_STATE_CHANGED")
-        context?.registerReceiver(simStateReceiver, filter)
+        if (Build.VERSION.SDK_INT >= 33) {
+            context?.registerReceiver(simStateReceiver, filter, Context.RECEIVER_EXPORTED)
+        } else {
+            context?.registerReceiver(simStateReceiver, filter)
+        }
     }
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
@@ -493,7 +501,7 @@ class TelephonyPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
     }
 
     override fun onMethodCall(call: MethodCall, result: Result) {
-        backgroundHandler?.post {
+        val posted = backgroundHandler?.post {
             try {
                 when (call.method) {
                     "hasPrivilegedPermission" -> handleHasPrivilegedPermission(result)
@@ -509,8 +517,10 @@ class TelephonyPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
                 Log.e(TAG, "Error in background method: ${call.method}", e)
                 runOnUiThread { result.error("ERROR", e.message, e.stackTraceToString()) }
             }
+        } ?: false
+        if (!posted) {
+            result.error("ERROR", "Background thread not available", null)
         }
-                ?: run { result.error("ERROR", "Background thread not available", null) }
     }
 
     private fun handleHasPrivilegedPermission(result: Result) {
@@ -541,7 +551,7 @@ class TelephonyPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
     }
 
     private fun runOnUiThread(action: () -> Unit) {
-        android.os.Handler(android.os.Looper.getMainLooper()).post(action)
+        mainHandler.post(action)
     }
 
     private fun handleListSlots(result: Result) {
@@ -898,11 +908,18 @@ class TelephonyPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
     }
 
     private fun Throwable.rootCause(): Throwable {
-        return if (this is InvocationTargetException && targetException != null) {
-            targetException.rootCause()
-        } else {
-            cause?.takeIf { it !== this }?.rootCause() ?: this
+        var current: Throwable = this
+        val seen = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Throwable, Boolean>())
+        while (seen.add(current)) {
+            val next = if (current is InvocationTargetException && current.targetException != null) {
+                current.targetException
+            } else {
+                current.cause
+            }
+            if (next == null || next === current) break
+            current = next
         }
+        return current
     }
 
     private fun Throwable.readableMessage(): String {

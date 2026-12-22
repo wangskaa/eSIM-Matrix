@@ -202,18 +202,26 @@ public final class ProletariusVowifiPlugin: NSObject, FlutterPlugin {
     private var recovery = VowifiRecoveryPolicy()
     private var recoveryWork: DispatchWorkItem?
     private var recoveryScheduledTicket: VowifiRecoveryPolicy.Ticket?
-    private lazy var audio: VowifiAudio = VowifiAudio { [weak self] error in
-        guard let self = self else { return }
-        self.emit(["type": "native_error", "source": "audio", "error": error.localizedDescription])
-        if self.calls.hasCall {
-            self.execute(["action": "hangup"]) { _ in }
-            self.calls.endAll()
+    private var audioInitialized = false
+    private var callsInitialized = false
+    private lazy var audio: VowifiAudio = {
+        audioInitialized = true
+        return VowifiAudio { [weak self] error in
+            guard let self = self else { return }
+            self.emit(["type": "native_error", "source": "audio", "error": error.localizedDescription])
+            if self.callsInitialized && self.calls.hasCall {
+                self.execute(["action": "hangup"]) { _ in }
+                self.calls.endAll()
+            }
         }
-    }
-    private lazy var calls: VowifiCalls = VowifiCalls(audio: audio, execute: { [weak self] command, completion in
-        guard let self = self else { completion(.failure(bridgeError("VoWiFi plugin detached."))); return }
-        self.execute(command, completion: completion)
-    }, event: { [weak self] in self?.emit($0) })
+    }()
+    private lazy var calls: VowifiCalls = {
+        callsInitialized = true
+        return VowifiCalls(audio: audio, execute: { [weak self] command, completion in
+            guard let self = self else { completion(.failure(bridgeError("VoWiFi plugin detached."))); return }
+            self.execute(command, completion: completion)
+        }, event: { [weak self] in self?.emit($0) })
+    }()
 
     public static func register(with registrar: FlutterPluginRegistrar) {
         let channel = FlutterMethodChannel(name: "proletarius/vowifi", binaryMessenger: registrar.messenger())
@@ -270,8 +278,12 @@ public final class ProletariusVowifiPlugin: NSObject, FlutterPlugin {
 
     public func detachFromEngine(for registrar: FlutterPluginRegistrar) {
         sessionLock.lock(); detached = true; sessionLock.unlock()
+        recoveryWork?.cancel()
         pathMonitor.cancel()
+        observers.forEach(NotificationCenter.default.removeObserver)
+        observers.removeAll()
         stop(phase: "stopped", completion: nil)
+        if callsInitialized { calls.invalidate() }
     }
 
     private func isCurrentRun(_ expected: VowifiRun) -> Bool {
@@ -484,7 +496,11 @@ public final class ProletariusVowifiPlugin: NSObject, FlutterPlugin {
             defer { current.operations.leave() }
             let response: Result<String, Error>
             do {
-                guard let engine = MobilecoreNewEngine(current.host), current.attach(engine) else {
+                guard let engine = MobilecoreNewEngine(current.host) else {
+                    throw bridgeError("Failed to create SIM session.")
+                }
+                guard current.attach(engine) else {
+                    try? engine.stop()
                     throw bridgeError("SIM session was cancelled.")
                 }
                 response = .success(try VowifiGoBridge.command(engine, request: jsonString(command)))
@@ -561,8 +577,8 @@ public final class ProletariusVowifiPlugin: NSObject, FlutterPlugin {
         retiringRun = current
         stopping = current != nil
         current?.cancel()
-        audio.stop()
-        calls.endAll()
+        if audioInitialized { audio.stop() }
+        if callsInitialized { calls.endAll() }
         emitStatus(phase: phase, generation: current?.generation ?? 0)
         guard let current = current else {
             let waiters = stopWaiters; stopWaiters.removeAll()

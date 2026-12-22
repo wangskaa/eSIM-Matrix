@@ -43,6 +43,10 @@ final class VowifiCalls: NSObject, CXProviderDelegate {
 
     deinit { provider.invalidate() }
 
+    func invalidate() {
+        provider.invalidate()
+    }
+
     func submit(_ command: [String: Any], completion: @escaping Completion) {
         dispatchPrecondition(condition: .onQueue(.main))
         let name = command["action"] as? String ?? ""
@@ -185,8 +189,14 @@ final class VowifiCalls: NSObject, CXProviderDelegate {
     }
 
     private func perform(_ action: CXCallAction, fallback: String) {
-        guard action.callUUID == callUUID else { Self.complete(action, succeeded: false); return }
-        guard Self.isPending(action) else { return }
+        guard action.callUUID == callUUID else {
+            pending.removeValue(forKey: action.uuid)?.1(.failure(Self.error("The call is no longer active.")))
+            Self.complete(action, succeeded: false); return
+        }
+        guard Self.isPending(action) else {
+            pending.removeValue(forKey: action.uuid)?.1(.failure(Self.error("The call action is no longer pending.")))
+            return
+        }
         let queued = pending.removeValue(forKey: action.uuid)
         let command = queued?.0 ?? ["action": fallback, "generation": generation]
         let started = action is CXStartCallAction
@@ -235,13 +245,14 @@ final class VowifiCalls: NSObject, CXProviderDelegate {
     func provider(_ provider: CXProvider, perform action: CXStartCallAction) {
         do { try VowifiAudio.configureSession() } catch {
             pending.removeValue(forKey: action.uuid)?.1(.failure(error))
-            action.fail(); finish(reason: .failed); return
+            Self.complete(action, succeeded: false); finish(reason: .failed); return
         }
         perform(action, fallback: "dial")
     }
 
     func provider(_ provider: CXProvider, perform action: CXAnswerCallAction) {
         guard action.callUUID == callUUID, direction == "incoming", state == "incoming" else {
+            pending.removeValue(forKey: action.uuid)?.1(.failure(Self.error("No incoming call to answer.")))
             Self.complete(action, succeeded: false); return
         }
         let answeringGeneration = generation
@@ -252,9 +263,13 @@ final class VowifiCalls: NSObject, CXProviderDelegate {
                 // while the sheet is visible, then another call can arrive.
                 // Never reject or answer that newer dialog on this callback.
                 guard self.callUUID == action.callUUID, self.generation == answeringGeneration else {
+                    self.pending.removeValue(forKey: action.uuid)?.1(.failure(Self.error("The incoming call ended before answering.")))
                     Self.complete(action, succeeded: false); return
                 }
-                guard Self.isPending(action) else { return }
+                guard Self.isPending(action) else {
+                    self.pending.removeValue(forKey: action.uuid)?.1(.failure(Self.error("The answer action is no longer pending.")))
+                    return
+                }
                 guard granted else {
                     let error = Self.error("Microphone permission is required to answer.")
                     self.pending.removeValue(forKey: action.uuid)?.1(.failure(error))

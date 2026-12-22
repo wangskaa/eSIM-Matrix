@@ -189,7 +189,9 @@ impl LocalQrtrSocket for DartQrtrSocket {
         buffer: &mut [u8],
         timeout: Duration,
     ) -> Result<Option<(usize, QrtrAddress)>, Self::Error> {
-        let milliseconds = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
+        let milliseconds = u32::try_from(timeout.as_millis())
+            .unwrap_or(i32::MAX as u32)
+            .min(i32::MAX as u32);
 
         let Some(datagram) = (self.receive.0)(milliseconds)
             .await

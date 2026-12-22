@@ -136,7 +136,7 @@ class QrtrPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             Log.i(TAG, "permission answer: granted=$granted")
             pendingPermission?.let { result ->
                 pendingPermission = null
-                result.success(granted)
+                main.post { result.success(granted) }
             }
         }
 
@@ -188,7 +188,11 @@ class QrtrPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             Log.w(TAG, "could not let the user service go", e)
         }
 
-        receiverContext?.unregisterReceiver(simStateReceiver)
+        pendingPermission?.let { result ->
+            pendingPermission = null
+            main.post { result.success(false) }
+        }
+        runCatching { receiverContext?.unregisterReceiver(simStateReceiver) }
         receiverContext = null
         service = null
         worker.shutdown()
@@ -323,6 +327,7 @@ class QrtrPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                             forget(service)
                             fail(result, "HAL_SWITCH_UNCERTAIN", e)
                         } else {
+                            if (e is android.os.DeadObjectException) forget(service)
                             fail(result, "SERVICE_ERROR", e)
                         }
                         return@execute
@@ -340,7 +345,13 @@ class QrtrPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                         return@execute
                     }
 
-                    Thread.sleep(RETRY_DELAY_MS)
+                    try {
+                        Thread.sleep(RETRY_DELAY_MS)
+                    } catch (interrupted: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        fail(result, "INTERRUPTED", interrupted)
+                        return@execute
+                    }
                 }
             }
         }

@@ -201,11 +201,13 @@ class AdbBridgeStarter {
                 return providerInterface.getMethod("call", *parameterTypes)
                     .invoke(provider, *arguments) as Bundle?
             } finally {
-                activityManagerInterface.getMethod(
-                    "removeContentProviderExternal",
-                    String::class.java,
-                    IBinder::class.java,
-                ).invoke(activityManager, authority, null)
+                runCatching {
+                    activityManagerInterface.getMethod(
+                        "removeContentProviderExternal",
+                        String::class.java,
+                        IBinder::class.java,
+                    ).invoke(activityManager, authority, null)
+                }
             }
         }
 

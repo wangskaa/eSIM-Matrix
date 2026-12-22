@@ -71,9 +71,13 @@ class Ccid(
         )
         val data = command + apdu
 
+        val maxPacket = bulkOut.maxPacketSize
+        if (maxPacket <= 0) {
+            throw CcidException("Invalid bulkOut maxPacketSize: $maxPacket")
+        }
         var bytesSent = 0
         while (bytesSent < data.size) {
-            val chunkSize = minOf(data.size - bytesSent, bulkOut.maxPacketSize)
+            val chunkSize = minOf(data.size - bytesSent, maxPacket)
             val chunk = data.copyOfRange(bytesSent, bytesSent + chunkSize)
             sendCcidPcToRdrMessage(chunk)
             bytesSent += chunkSize
@@ -84,20 +88,23 @@ class Ccid(
 
 
     fun getDescriptor(interfaceIdx: Int): CcidDescriptor? {
-        val rawDescriptors = usbDeviceConnection.rawDescriptors
+        val rawDescriptors = usbDeviceConnection.rawDescriptors ?: return null
         var byteIndex = 0
         var currInterfaceNumber = 0
 
-        while (byteIndex < rawDescriptors.size) {
+        while (byteIndex + 2 <= rawDescriptors.size) {
             val descriptorLength = rawDescriptors[byteIndex].toInt() and 0xff
+            if (descriptorLength < 2 || byteIndex + descriptorLength > rawDescriptors.size) {
+                break
+            }
             val descriptorType = rawDescriptors[byteIndex + 1].toInt() and 0xff
 
             // Check if it's an interface descriptor
-            if (descriptorType == 0x04) {
+            if (descriptorType == 0x04 && descriptorLength >= 3) {
                 currInterfaceNumber = rawDescriptors[byteIndex + 2].toInt() and 0xff
             }
             // Check if it's a CCID class descriptor and the interface number matches
-            else if (descriptorType == 0x21 && currInterfaceNumber == interfaceIdx) {
+            else if (descriptorType == 0x21 && descriptorLength >= 44 && currInterfaceNumber == interfaceIdx) {
                 val dwProtocols = (rawDescriptors[byteIndex + 6].toInt() and 0xff) or
                         ((rawDescriptors[byteIndex + 7].toInt() and 0xff) shl 8) or
                         ((rawDescriptors[byteIndex + 8].toInt() and 0xff) shl 16) or
@@ -134,8 +141,12 @@ class Ccid(
 
     private fun receiveCcidRdrToPcMessage(expectedSeq: Byte): CcidRdrToPcMessage {
         var message: CcidRdrToPcMessage
+        var wtxCount = 0
         do {
             message = receiveRawMessage(expectedSeq)
+            if (message.isStatusTimeoutExtensionRequest && ++wtxCount > MAX_WTX_COUNT) {
+                throw CcidException("CCID timeout extension limit exceeded")
+            }
         } while (message.isStatusTimeoutExtensionRequest)
 
         if (!message.isStatusSuccess) {
@@ -151,7 +162,7 @@ class Ccid(
     private fun receiveRawMessage(expectedSeq: Byte): CcidRdrToPcMessage {
         var retries = 3
         var bytesRead: Int
-        val buffer = ByteArray(bulkIn.maxPacketSize)
+        val buffer = ByteArray(maxOf(bulkIn.maxPacketSize, HEADER_SIZE))
         do {
             bytesRead = usbDeviceConnection.bulkTransfer(bulkIn, buffer, buffer.size, USB_TIMEOUT)
         } while (bytesRead <= 0 && retries-- > 0)
@@ -165,6 +176,9 @@ class Ccid(
         val message = CcidRdrToPcMessage.parseHeader(buffer)
         if (message.seq != expectedSeq) {
             throw CcidException("Unexpected sequence number ${message.seq}, expected $expectedSeq")
+        }
+        if (message.length < 0 || message.length > MAX_MESSAGE_BYTES) {
+            throw CcidException("Invalid CCID payload length: ${message.length}")
         }
 
         val dataBuffer = ByteArray(message.length)
@@ -193,6 +207,8 @@ class Ccid(
     companion object {
         private const val HEADER_SIZE = 10
         private const val USB_TIMEOUT = 5000
+        private const val MAX_MESSAGE_BYTES = 262_144
+        private const val MAX_WTX_COUNT = 60
 
         private const val MESSAGE_TYPE_PC_TO_RDR_ICCPOWERON = 0x62.toByte()
         private const val MESSAGE_TYPE_PC_TO_RDR_ICCPOWEROFF = 0x63.toByte()

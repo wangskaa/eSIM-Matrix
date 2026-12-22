@@ -259,7 +259,7 @@ class AppSettings extends ChangeNotifier {
   bool _forceDeviceDropdown = false;
   bool get forceDeviceDropdown => _forceDeviceDropdown;
 
-  bool _enableNekokoStats = true;
+  bool _enableNekokoStats = false;
   bool get enableNekokoStats => _enableNekokoStats;
 
   bool _estimateProfileSize = true;
@@ -863,10 +863,8 @@ class AppSettings extends ChangeNotifier {
     _lastSelectedReader = _prefs?.getString('lastSelectedReader');
     _remoCardPassword = _prefs?.getString('remoCardPassword');
     _forceDeviceDropdown = _prefs?.getBool('forceDeviceDropdown') ?? false;
-    _enableNekokoStats = _prefs?.getBool('enableNekokoStats') ?? true;
+    _enableNekokoStats = _prefs?.getBool('enableNekokoStats') ?? false;
     _estimateProfileSize = _prefs?.getBool('estimateProfileSize') ?? true;
-    _enableProfileStatusEnhancer =
-        _prefs?.getBool('enableProfileStatusEnhancer') ?? true;
     _enableProfileStatusEnhancer =
         _prefs?.getBool('enableProfileStatusEnhancer') ?? true;
     _enableScheduledNotifications =

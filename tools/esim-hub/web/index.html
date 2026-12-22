@@ -1368,10 +1368,11 @@ async function openReaderModal() {
   if (!readers.length) list.innerHTML = '<div class="empty">没有可用读卡器</div>';
   readers.forEach(r => {
     const id = r.id || r.name || String(r);
+    const isSelected = r.selected === true || (selected && id === selected);
     const b = document.createElement('button');
-    b.className = id === selected ? 'primary' : '';
+    b.className = isSelected ? 'primary' : '';
     b.style.justifyContent = 'flex-start';
-    b.textContent = (id === selected ? '● ' : '○ ') + (r.name || id) + '（' + id + '）';
+    b.textContent = (isSelected ? '● ' : '○ ') + (r.name || id) + '（' + id + '）';
     b.onclick = async () => {
       dismissModal(mask);
       showToast('正在切换读卡器…');
@@ -1401,7 +1402,8 @@ async function retryFailedSms() {
   showToast('正在请求手机补发…');
   const res = await fetch('/api/phone/sms/retry', {method: 'POST', body: '{}'});
   const data = await res.json().catch(() => ({}));
-  showToast('补发完成，成功 ' + (data.delivered != null ? data.delivered : 0) + ' 条');
+  const count = data.deliveredCount != null ? data.deliveredCount : (data.delivered != null ? data.delivered : 0);
+  showToast('补发完成，成功 ' + count + ' 条');
 }
 
 async function downloadSpeedtestCard() {
@@ -1505,10 +1507,12 @@ function copyLatestOtp() {
 
 function exportSmsJson() {
   const blob = new Blob([JSON.stringify((hubState && hubState.events) || [], null, 2)], {type: 'application/json'});
+  const objectUrl = URL.createObjectURL(blob);
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
+  a.href = objectUrl;
   a.download = 'esim-hub-events.json';
   a.click();
+  setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
 }
 
 async function clearAllHistory() {
@@ -1602,22 +1606,37 @@ async function loadKeepAliveRules() {
     if (!rules.length) { box.innerHTML = '<div class="empty">当前没有保号规则</div>'; return; }
     box.innerHTML = '';
     rules.forEach(r => {
+      const pid = r.profileId || r.iccid || r.alias || '';
+      const suffix = r.iccidSuffix ? (' (尾号 ' + r.iccidSuffix + ')') : '';
       const item = document.createElement('div');
       item.className = 'list-item';
       item.innerHTML =
         '<div class="list-main">' +
-          '<div class="list-title">' + escapeHtml(r.alias || r.iccid) + '</div>' +
+          '<div class="list-title">' + escapeHtml((r.alias || pid) + suffix) + '</div>' +
           '<div class="list-sub">每 ' + r.intervalDays + ' 天驻留 ' + Math.round((r.dwellSeconds || 300) / 60) + ' 分钟</div>' +
         '</div>' +
         '<div class="actions" style="margin:0;">' +
-          '<button class="sm primary" data-run="' + escapeAttr(r.iccid) + '">立即执行</button>' +
-          '<button class="sm danger" data-del="' + escapeAttr(r.iccid) + '">删除</button>' +
+          '<button class="sm primary" data-run="' + escapeAttr(pid) + '">立即执行</button>' +
+          '<button class="sm danger" data-del="' + escapeAttr(pid) + '">删除</button>' +
         '</div>';
-      item.querySelector('[data-run]').onclick = () => sendBotCallback('ka_run:' + r.iccid);
-      item.querySelector('[data-del]').onclick = () => deleteKeepAliveRule(r.iccid);
+      item.querySelector('[data-run]').onclick = () => runKeepAliveRuleNow(pid);
+      item.querySelector('[data-del]').onclick = () => deleteKeepAliveRule(pid);
       box.appendChild(item);
     });
   } catch (e) { box.innerHTML = '<div class="empty">读取失败：' + escapeHtml(String(e)) + '</div>'; }
+}
+
+async function runKeepAliveRuleNow(profile) {
+  if (!profile) return;
+  showToast('正在执行保号切卡…');
+  const res = await fetch('/api/phone/keepalive', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({profile, runNow: true})
+  });
+  if (res.ok) showToast('已触发立即保号');
+  else showToast('保号执行失败：HTTP ' + res.status);
+  loadKeepAliveRules();
 }
 
 async function saveKeepAliveRule() {
@@ -1635,10 +1654,11 @@ async function saveKeepAliveRule() {
 }
 
 async function deleteKeepAliveRule(profile) {
+  if (!profile) return;
   await fetch('/api/phone/keepalive', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({profile, enabled: false})
+    body: JSON.stringify({profile, intervalDays: 0, enabled: false})
   });
   loadKeepAliveRules();
 }
@@ -1683,22 +1703,28 @@ async function decodeQrFile(file) {
     return;
   }
 
-  // Native detector is faster, but Windows WebView2 does not ship it.
-  if ('BarcodeDetector' in window) {
-    try {
-      const codes = await new BarcodeDetector({formats: ['qr_code']}).detect(bitmap);
-      if (codes.length && codes[0].rawValue) {
-        applyDecodedCode(codes[0].rawValue);
-        return;
-      }
-    } catch (_) {}
-  }
+  try {
+    // Native detector is faster, but Windows WebView2 does not ship it.
+    if ('BarcodeDetector' in window) {
+      try {
+        const codes = await new BarcodeDetector({formats: ['qr_code']}).detect(bitmap);
+        if (codes.length && codes[0].rawValue) {
+          applyDecodedCode(codes[0].rawValue);
+          return;
+        }
+      } catch (_) {}
+    }
 
-  const text = decodeWithJsQr(bitmap, 1400) || decodeWithJsQr(bitmap, 0);
-  if (text) {
-    applyDecodedCode(text);
-  } else {
-    showToast('没能识别出二维码，换一张更清晰、完整的图片试试');
+    const text = decodeWithJsQr(bitmap, 1400) || decodeWithJsQr(bitmap, 0);
+    if (text) {
+      applyDecodedCode(text);
+    } else {
+      showToast('没能识别出二维码，换一张更清晰、完整的图片试试');
+    }
+  } finally {
+    if (bitmap && typeof bitmap.close === 'function') {
+      bitmap.close();
+    }
   }
 }
 

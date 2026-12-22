@@ -81,7 +81,10 @@ class DiagnosticsService {
   static final RegExp _botTokenRegex = RegExp(
     r'(?:(?<=bot)|(?<![A-Za-z0-9_]))\d{8,11}:[A-Za-z0-9_-]{30,}\b',
   );
-  static final RegExp _lpaCodeRegex = RegExp(r'LPA:1\$[^\s\x27"]+');
+  static final RegExp _lpaCodeRegex = RegExp(
+    r'LPA:1\$[^\s\x27"]+',
+    caseSensitive: false,
+  );
   static final RegExp _bearerTokenRegex = RegExp(
     r'(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}',
     caseSensitive: false,

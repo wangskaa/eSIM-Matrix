@@ -525,10 +525,20 @@ class _WebBrowserPageState extends State<WebBrowserPage> {
       imeiLow = int.tryParse(imei2Str);
     }
 
+    final callbackUri = Uri.tryParse(callback);
+    if (callbackUri == null ||
+        callbackUri.scheme.toLowerCase() != 'https' ||
+        !callbackUri.hasAuthority ||
+        callbackUri.host.isEmpty) {
+      _log.warning('Rejected WebView signing link with unsafe callback URI');
+      return;
+    }
+
     try {
       final result = await SigningLogic.sign(
         smdpAddress: smdp,
         matchingId: matchingId,
+        callbackHost: callbackUri.host,
         tac: tac,
         imeiHigh: imeiHigh,
         imeiLow: imeiLow,
@@ -536,7 +546,6 @@ class _WebBrowserPageState extends State<WebBrowserPage> {
       );
 
       if (result != null) {
-        final callbackUri = Uri.parse(callback);
         final Map<String, String> newParams = Map.from(
           callbackUri.queryParameters,
         );

@@ -35,6 +35,7 @@ public class CcidPlugin: NSObject, FlutterPlugin {
     // Retain SELECT/AUTHENTICATE state for the duration of a VoWiFi lease.
     private var retainedSessions: Set<String> = []
     private var busyReaders: Set<String> = []
+    private var pendingEndSessions: Set<String> = []
 
     public static func register(with registrar: FlutterPluginRegistrar) {
         let channel = FlutterMethodChannel(name: "ccid", binaryMessenger: registrar.messenger())
@@ -96,8 +97,15 @@ public class CcidPlugin: NSObject, FlutterPlugin {
 
         case "beginSession":
             guard let reader = call.arguments as? String,
-                let card = cards[reader], card.isValid
+                let card = cards[reader]
             else {
+                result(FlutterError(code: "DISCONNECTED", message: "USB 读卡器未连接", details: nil))
+                return
+            }
+            guard card.isValid else {
+                cards.removeValue(forKey: reader)
+                retainedSessions.remove(reader)
+                pendingEndSessions.remove(reader)
                 result(FlutterError(code: "DISCONNECTED", message: "USB 读卡器未连接", details: nil))
                 return
             }
@@ -105,10 +113,12 @@ public class CcidPlugin: NSObject, FlutterPlugin {
                 result(FlutterError(code: "READER_BUSY", message: "读卡器正忙", details: nil))
                 return
             }
+            pendingEndSessions.remove(reader)
             busyReaders.insert(reader)
             card.beginSession { success, error in
                 DispatchQueue.main.async {
                     self.busyReaders.remove(reader)
+                    let endRequested = self.pendingEndSessions.remove(reader) != nil
                     guard success else {
                         result(self.mapTKError(error, defaultCode: "BEGIN_SESSION_ERROR"))
                         return
@@ -116,6 +126,11 @@ public class CcidPlugin: NSObject, FlutterPlugin {
                     guard self.cards[reader] === card else {
                         card.endSession()
                         result(FlutterError(code: "DISCONNECTED", message: "USB 读卡器已断开", details: nil))
+                        return
+                    }
+                    if endRequested {
+                        card.endSession()
+                        result(nil)
                         return
                     }
                     self.retainedSessions.insert(reader)
@@ -127,6 +142,9 @@ public class CcidPlugin: NSObject, FlutterPlugin {
             guard let reader = call.arguments as? String else {
                 result(FlutterError(code: "INVALID_ARGUMENT", message: "无效的读卡器名称", details: nil))
                 return
+            }
+            if busyReaders.contains(reader) {
+                pendingEndSessions.insert(reader)
             }
             if retainedSessions.remove(reader) != nil, !busyReaders.contains(reader) {
                 cards[reader]?.endSession()
@@ -147,11 +165,11 @@ public class CcidPlugin: NSObject, FlutterPlugin {
                 return
             }
 
-            if cards[reader] == nil {
+            guard let card = cards[reader] else {
                 result(FlutterError(code: "DISCONNECTED", message: "USB 读卡器未连接", details: nil))
-            } else {
-                let card = cards[reader]!
-                if card.isValid {
+                return
+            }
+            if card.isValid {
                     busyReaders.insert(reader)
                     if retainedSessions.contains(reader) {
                         transmitRetained(card, reader: reader, data: capduData, result: result)
@@ -189,16 +207,17 @@ public class CcidPlugin: NSObject, FlutterPlugin {
                     }
                 } else {
                     if retainedSessions.remove(reader) != nil { card.endSession() }
+                    pendingEndSessions.remove(reader)
                     cards.removeValue(forKey: reader)
                     result(FlutterError(code: "DISCONNECTED", message: "USB 卡片已失效，请重新连接", details: nil))
                 }
-            }
 
         case "disconnect":
             guard let reader = call.arguments as? String else {
                 result(FlutterError(code: "INVALID_ARGUMENT", message: "无效的读卡器名称", details: nil))
                 return
             }
+            pendingEndSessions.remove(reader)
             if retainedSessions.remove(reader) != nil, !busyReaders.contains(reader) {
                 cards[reader]?.endSession()
             }
@@ -216,6 +235,7 @@ public class CcidPlugin: NSObject, FlutterPlugin {
         card.transmit(data) { response, error in
             DispatchQueue.main.async {
                 self.busyReaders.remove(reader)
+                self.pendingEndSessions.remove(reader)
                 if !self.retainedSessions.contains(reader) { card.endSession() }
                 guard self.cards[reader] === card else {
                     result(FlutterError(code: "DISCONNECTED", message: "USB 读卡器已断开", details: nil))

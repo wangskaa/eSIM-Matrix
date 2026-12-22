@@ -105,43 +105,47 @@ internal class SharedPreferencesOmapiSafetyStore(context: Context) : OmapiSafety
     override val processScopeKey: Any = "${appContext.packageName}:$PREFERENCES_NAME"
 
     override fun load(): PersistedOmapiSafetyState? {
-        if (!preferences.getBoolean(KEY_PRESENT, false)) return null
-        val schemaVersion = preferences.getInt(KEY_SCHEMA_VERSION, 0)
-        if (schemaVersion == LEGACY_POISON_SCHEMA_VERSION) return loadLegacyPoison()
-        if (schemaVersion != SCHEMA_VERSION) {
-            return unreadablePersistedState("Unsupported persisted OMAPI safety schema")
-        }
+        return try {
+            if (!preferences.getBoolean(KEY_PRESENT, false)) return null
+            val schemaVersion = preferences.getInt(KEY_SCHEMA_VERSION, 0)
+            if (schemaVersion == LEGACY_POISON_SCHEMA_VERSION) return loadLegacyPoison()
+            if (schemaVersion != SCHEMA_VERSION) {
+                return unreadablePersistedState("Unsupported persisted OMAPI safety schema")
+            }
 
-        val kind =
-                try {
-                    PersistedOmapiSafetyKind.valueOf(
-                            preferences.getString(KEY_KIND, null)
-                                    ?: return unreadablePersistedState(
-                                            "Persisted OMAPI safety state has no kind"
-                                    )
-                    )
-                } catch (_: IllegalArgumentException) {
-                    return unreadablePersistedState("Unknown persisted OMAPI safety state")
-                }
-        val bootCount =
-                if (preferences.contains(KEY_BOOT_COUNT)) {
-                    preferences.getLong(KEY_BOOT_COUNT, 0L)
-                } else {
-                    null
-                }
-        val kernelBootId = preferences.getString(KEY_KERNEL_BOOT_ID, null)
-        val identity = OmapiBootIdentity(bootCount, kernelBootId).takeIf { it.isUsable }
-        val info = if (kind == PersistedOmapiSafetyKind.POISONED) loadPoisonInfo() else null
-        if (kind == PersistedOmapiSafetyKind.POISONED && info == null) {
-            return unreadablePersistedState("Persisted OMAPI poison state is incomplete")
-        }
+            val kind =
+                    try {
+                        PersistedOmapiSafetyKind.valueOf(
+                                preferences.getString(KEY_KIND, null)
+                                        ?: return unreadablePersistedState(
+                                                "Persisted OMAPI safety state has no kind"
+                                        )
+                        )
+                    } catch (_: IllegalArgumentException) {
+                        return unreadablePersistedState("Unknown persisted OMAPI safety state")
+                    }
+            val bootCount =
+                    if (preferences.contains(KEY_BOOT_COUNT)) {
+                        preferences.getLong(KEY_BOOT_COUNT, 0L)
+                    } else {
+                        null
+                    }
+            val kernelBootId = preferences.getString(KEY_KERNEL_BOOT_ID, null)
+            val identity = OmapiBootIdentity(bootCount, kernelBootId).takeIf { it.isUsable }
+            val info = if (kind == PersistedOmapiSafetyKind.POISONED) loadPoisonInfo() else null
+            if (kind == PersistedOmapiSafetyKind.POISONED && info == null) {
+                return unreadablePersistedState("Persisted OMAPI poison state is incomplete")
+            }
 
-        return PersistedOmapiSafetyState(
-                kind = kind,
-                info = info,
-                bootIdentity = identity,
-                recordedAtEpochMillis = preferences.getLong(KEY_RECORDED_AT, 0L),
-        )
+            PersistedOmapiSafetyState(
+                    kind = kind,
+                    info = info,
+                    bootIdentity = identity,
+                    recordedAtEpochMillis = preferences.getLong(KEY_RECORDED_AT, 0L),
+            )
+        } catch (_: ClassCastException) {
+            unreadablePersistedState("Corrupted persisted OMAPI safety state")
+        }
     }
 
     override fun saveArmed(

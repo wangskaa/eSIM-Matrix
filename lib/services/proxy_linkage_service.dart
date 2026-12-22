@@ -156,12 +156,21 @@ class ProxyLinkageService {
   String get controllerUrl => _controllerUrl;
   String? get secret => _secret;
 
-  void updateConfig({String? controllerUrl, String? secret, Duration? timeout}) {
+  static const Object _absent = Object();
+
+  void updateConfig({
+    String? controllerUrl,
+    Object? secret = _absent,
+    Duration? timeout,
+  }) {
     if (controllerUrl != null && controllerUrl.isNotEmpty) {
       _controllerUrl = _normalizeUrl(controllerUrl);
     }
-    if (secret != null) {
-      _secret = secret.trim().isEmpty ? null : secret.trim();
+    if (!identical(secret, _absent)) {
+      final secretStr = secret as String?;
+      _secret = (secretStr == null || secretStr.trim().isEmpty)
+          ? null
+          : secretStr.trim();
     }
     if (timeout != null) {
       _timeout = timeout;

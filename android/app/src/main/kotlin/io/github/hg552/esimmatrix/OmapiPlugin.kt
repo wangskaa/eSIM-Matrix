@@ -30,18 +30,21 @@ private fun ByteArray.toHex(): String =
 private fun hexStringToByteArray(hex: String): ByteArray {
     require(hex.length % 2 == 0) { "Hex string must have an even length" }
     return ByteArray(hex.length / 2) { i ->
-        val index = i * 2
-        hex.substring(index, index + 2).toInt(16).toByte()
+        val hi = Character.digit(hex[i * 2], 16)
+        val lo = Character.digit(hex[i * 2 + 1], 16)
+        require(hi >= 0 && lo >= 0) { "Invalid hex character" }
+        ((hi shl 4) or lo).toByte()
     }
 }
 
 class OmapiPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
     private var methodChannel: MethodChannel? = null
     private var eventChannel: EventChannel? = null
-    private var eventSink: EventChannel.EventSink? = null
-    private var context: Context? = null
-    private var seService: SEService? = null
-    private var serviceReadiness: OmapiServiceReadiness? = null
+    @Volatile private var eventSink: EventChannel.EventSink? = null
+    @Volatile private var context: Context? = null
+    @Volatile private var seService: SEService? = null
+    @Volatile private var serviceReadiness: OmapiServiceReadiness? = null
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
 
     // Track open sessions and channels per reader - using thread-safe maps
     private val readerSessions = java.util.concurrent.ConcurrentHashMap<String, Session>()
@@ -62,7 +65,7 @@ class OmapiPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
     @Volatile private var profileSwitchInProgress = false
 
     private lateinit var cleanupCoordinator: OmapiCleanupCoordinator<Channel>
-    private var lifecycleCoordinator: OmapiLifecycleCoordinator? = null
+    @Volatile private var lifecycleCoordinator: OmapiLifecycleCoordinator? = null
 
     private fun createCleanupCoordinator(appContext: Context): OmapiCleanupCoordinator<Channel> =
             OmapiCleanupCoordinator(
@@ -108,8 +111,8 @@ class OmapiPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
             )
 
     // Dedicated background thread for hardware operations
-    private var backgroundHandler: android.os.Handler? = null
-    private var backgroundThread: android.os.HandlerThread? = null
+    @Volatile private var backgroundHandler: android.os.Handler? = null
+    @Volatile private var backgroundThread: android.os.HandlerThread? = null
 
     // SIM state receiver to handle proactive refreshes transparently
     private val simStateReceiver =
@@ -188,7 +191,11 @@ class OmapiPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
 
         // Register SIM state receiver
         val filter = IntentFilter("android.intent.action.SIM_STATE_CHANGED")
-        binding.applicationContext.registerReceiver(simStateReceiver, filter)
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            binding.applicationContext.registerReceiver(simStateReceiver, filter, Context.RECEIVER_EXPORTED)
+        } else {
+            binding.applicationContext.registerReceiver(simStateReceiver, filter)
+        }
         if (BuildConfig.FLAVOR == "m") {
             ensureServiceAttached("engine attach")
         }
@@ -682,7 +689,7 @@ class OmapiPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
     }
 
     private fun runOnUiThread(action: () -> Unit) {
-        android.os.Handler(android.os.Looper.getMainLooper()).post { action() }
+        mainHandler.post { action() }
     }
 
     private fun rejectIfAlreadyPoisoned(

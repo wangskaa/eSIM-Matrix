@@ -904,11 +904,17 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
             eid: openedEid,
           );
         } finally {
-          await channel.close();
+          try {
+            await channel.close();
+          } catch (_) {}
         }
       });
     } catch (_) {
-      _manager.setWorkingAid(current.id, previousAid ?? _estkAidSe0);
+      if (previousAid != null) {
+        _manager.setWorkingAid(current.id, previousAid);
+      } else {
+        _manager.clearWorkingAid(current.id);
+      }
       _cachedProfiles = null;
       _cachedResourceInfo = null;
       _cachedWorkingAid = null;
@@ -1190,7 +1196,9 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
         }
         result = profiles.map(_toRemoteProfile).toList(growable: false);
       } finally {
-        await channel.close();
+        try {
+          await channel.close();
+        } catch (_) {}
       }
       if (!isEstkAid && liveAtr.isEmpty) {
         final savedNoAtrAid = AppSettings()

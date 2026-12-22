@@ -539,7 +539,7 @@ abstract class BaseAdapter implements Adapter {
     var offset = 5;
     var lc = apdu[4];
     var extended = false;
-    if (lc == 0) {
+    if (lc == 0 && apdu.length >= 7) {
       extended = true;
       lc = (apdu[5] << 8) | apdu[6];
       offset = 7;

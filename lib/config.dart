@@ -18,6 +18,6 @@ class AppConfig {
   );
 
   static String appName = _configuredName.isEmpty
-      ? 'NekokoLPA 2'
+      ? 'eSIM-Matrix'
       : _configuredName;
 }

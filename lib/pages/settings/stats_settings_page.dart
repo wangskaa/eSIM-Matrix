@@ -20,22 +20,24 @@ class _StatsSettingsPageState extends State<StatsSettingsPage> {
       builder: (context, _) {
         final settings = AppSettings();
         return StyledHeaderScaffold(
-          title: 'Nekoko Cloud',
-          subtitle: 'Help improve compatibility and size prediction',
+          title: 'Data & Cache',
+          subtitle: 'Local size estimation, icon cache, and optional telemetry',
           body: SingleChildScrollView(
             padding: const EdgeInsets.all(20),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                _buildSectionHeader(context, "STATISTICS COLLECTION"),
+                _buildSectionHeader(context, "OPTIONAL TELEMETRY"),
                 const SizedBox(height: 16),
                 _buildMainToggle(context, settings),
                 const SizedBox(height: 16),
+                _buildSectionHeader(context, "LOCAL FEATURES & CACHE"),
+                const SizedBox(height: 8),
                 _buildSecondaryOptions(context, settings),
                 const SizedBox(height: 24),
                 _buildInfoBox(
                   context,
-                  "Nekoko Cloud collect anonymized installation statistics to help better predict the profile size and compatibility issues. Size prediction will no longer be available when this is turned off. Only installation-related data will be collected, and it does not contain any personal information and will be anonymized.",
+                  "Anonymous installation telemetry is disabled by default. Local profile size estimation and operator icon cache work independently even when telemetry is turned off.",
                 ),
               ],
             ),
@@ -70,8 +72,8 @@ class _StatsSettingsPageState extends State<StatsSettingsPage> {
       ),
       child: _buildSwitchRow(
         context,
-        title: "Enable Nekoko Cloud",
-        subtitle: "Contribute to database improvement",
+        title: "Share Anonymous Install Telemetry",
+        subtitle: "Opt-in compatibility reporting (disabled by default)",
         value: settings.enableNekokoStats,
         onChanged: (v) => settings.setEnableNekokoStats(v),
       ),
@@ -80,7 +82,6 @@ class _StatsSettingsPageState extends State<StatsSettingsPage> {
 
   Widget _buildSecondaryOptions(BuildContext context, AppSettings settings) {
     final theme = Theme.of(context);
-    final enabled = settings.enableNekokoStats;
 
     return Container(
       decoration: BoxDecoration(
@@ -93,13 +94,12 @@ class _StatsSettingsPageState extends State<StatsSettingsPage> {
           _buildSwitchRow(
             context,
             title: "Estimate Profile Size",
-            subtitle: "Predict storage usage for installed profiles",
+            subtitle: "Predict storage usage locally using bundled reference data",
             value: settings.estimateProfileSize,
             onChanged: (v) => settings.setEstimateProfileSize(v),
-            isDisabled: !enabled,
           ),
           const Divider(),
-          _buildClearCacheButton(context, enabled),
+          _buildClearCacheButton(context, true),
         ],
       ),
     );

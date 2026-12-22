@@ -1,12 +1,6 @@
 name: Publish update feeds
 
 on:
-  release:
-    types: [published]
-  workflow_run:
-    workflows: [Build NekokoLPA2]
-    types: [completed]
-    branches: [release]
   workflow_dispatch:
     inputs:
       release_tag:
