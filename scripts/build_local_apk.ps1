@@ -1,22 +1,27 @@
 # Builds the signed multi-flavor Android APK on this machine, without CI.
 #
-# One-time setup this expects (already done on this box):
-#   - Flutter SDK            C:\dev\flutter
-#   - JDK 17                 C:\Program Files\Eclipse Adoptium\jdk-17*
-#   - Rust + android target  %USERPROFILE%\.cargo  (rustup target add aarch64-linux-android)
-#   - Android SDK + NDK      %LOCALAPPDATA%\Android\Sdk
+# One-time setup this expects:
+#   - Flutter SDK            $env:FLUTTER_ROOT / E:\dev\flutter / C:\dev\flutter
+#   - JDK 17                 $env:JAVA_HOME / E:\dev\jdk17 / C:\Program Files\Eclipse Adoptium\jdk-17*
+#   - Rust + android target  $env:CARGO_HOME (rustup target add aarch64-linux-android)
+#                            Supports both *-windows-gnu (bundled rust-mingw, no VS Build Tools)
+#                            and *-windows-msvc (auto-loads vcvars64.bat)
+#   - Android SDK + NDK      $env:ANDROID_HOME / E:\dev\android-sdk / %LOCALAPPDATA%\Android\Sdk
 #
 # Usage:
 #   powershell -ExecutionPolicy Bypass -File scripts\build_local_apk.ps1
 #   powershell -ExecutionPolicy Bypass -File scripts\build_local_apk.ps1 -SkipSign
+#   powershell -ExecutionPolicy Bypass -File scripts\build_local_apk.ps1 -Install
 #
 # The signed APK lands in dist\eSIM-Matrix-v<version>.apk.
 
 param(
     [switch]$SkipSign,
-    [string]$FlutterRoot = 'C:\dev\flutter',
-    [string]$JdkRoot = 'C:\Program Files\Eclipse Adoptium\jdk-17.0.21.9-hotspot',
-    [string]$AndroidSdk = "$env:LOCALAPPDATA\Android\Sdk",
+    [switch]$Install,
+    [switch]$RunPubGet,
+    [string]$FlutterRoot = '',
+    [string]$JdkRoot = '',
+    [string]$AndroidSdk = '',
     # android-arm64 ships to phones; android-x64 is what the x86_64 redroid
     # sandbox can actually run (its native bridge refuses libflutter.so).
     [ValidateSet('android-arm64', 'android-x64')]
@@ -30,43 +35,112 @@ $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 Set-Location $repo
 
+function Resolve-ToolDir([string]$Explicit, [string[]]$Candidates, [string]$CheckRelative) {
+    if ($Explicit) { return $Explicit }
+    foreach ($c in $Candidates) {
+        if (-not $c) { continue }
+        $target = if ($CheckRelative) { Join-Path $c $CheckRelative } else { $c }
+        if (Test-Path $target) { return $c }
+    }
+    return ''
+}
+
+$flutterCmd = Get-Command flutter -ErrorAction SilentlyContinue
+$flutterFromPath = if ($flutterCmd) { Split-Path -Parent (Split-Path -Parent $flutterCmd.Source) } else { '' }
+$FlutterRoot = Resolve-ToolDir $FlutterRoot @(
+    $env:FLUTTER_ROOT,
+    $flutterFromPath,
+    'E:\dev\flutter',
+    'C:\dev\flutter'
+) 'bin\flutter.bat'
+if (-not $FlutterRoot) { throw 'Flutter SDK not found. Pass -FlutterRoot or add flutter\bin to PATH.' }
+
+$adoptiumJdk = Get-ChildItem 'C:\Program Files\Eclipse Adoptium\jdk-17*' -Directory -ErrorAction SilentlyContinue |
+    Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName
+$JdkRoot = Resolve-ToolDir $JdkRoot @(
+    $env:JAVA_HOME,
+    'E:\dev\jdk17',
+    $adoptiumJdk
+) 'bin\java.exe'
+if (-not $JdkRoot) { throw 'JDK 17 not found. Pass -JdkRoot or set JAVA_HOME.' }
+
+$AndroidSdk = Resolve-ToolDir $AndroidSdk @(
+    $env:ANDROID_HOME,
+    $env:ANDROID_SDK_ROOT,
+    'E:\dev\android-sdk',
+    "$env:LOCALAPPDATA\Android\Sdk"
+) 'platform-tools'
+if (-not $AndroidSdk) { throw 'Android SDK not found. Pass -AndroidSdk or set ANDROID_HOME.' }
+
+$CargoHome = Resolve-ToolDir $env:CARGO_HOME @('E:\dev\rust\cargo', "$env:USERPROFILE\.cargo") 'bin\cargo.exe'
+if (-not $CargoHome) { throw 'Cargo not found. Set CARGO_HOME or install Rust.' }
+$RustupHome = Resolve-ToolDir $env:RUSTUP_HOME @('E:\dev\rust\rustup', "$env:USERPROFILE\.rustup") ''
+
 $env:JAVA_HOME = $JdkRoot
 $env:ANDROID_HOME = $AndroidSdk
 $env:ANDROID_SDK_ROOT = $AndroidSdk
-$env:ANDROID_NDK_HOME = (Get-ChildItem "$AndroidSdk\ndk" -Directory | Sort-Object Name -Descending | Select-Object -First 1).FullName
-$env:PATH = "$JdkRoot\bin;$env:USERPROFILE\.cargo\bin;$env:PATH"
+$env:CARGO_HOME = $CargoHome
+if ($RustupHome) { $env:RUSTUP_HOME = $RustupHome }
+if (-not $env:GRADLE_USER_HOME -and (Test-Path 'E:\dev\cache\gradle')) { $env:GRADLE_USER_HOME = 'E:\dev\cache\gradle' }
+if (-not $env:PUB_CACHE -and (Test-Path 'E:\dev\cache\pub')) { $env:PUB_CACHE = 'E:\dev\cache\pub' }
+$ndkDir = Get-ChildItem "$AndroidSdk\ndk" -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
+if (-not $ndkDir) { throw "No NDK installed under $AndroidSdk\ndk" }
+$env:ANDROID_NDK_HOME = $ndkDir.FullName
+$env:PATH = "$FlutterRoot\bin;$JdkRoot\bin;$CargoHome\bin;$AndroidSdk\platform-tools;$env:PATH"
 
-# Rust compiles build scripts and proc-macros for the host, which needs MSVC's
-# linker *and* its LIB/INCLUDE paths. Gradle keeps the environment of the
-# daemon it started with, so setting these in PowerShell is not enough: the
-# whole chain (cmd -> flutter -> gradle -> cargokit -> cargo) is started from a
-# wrapper that has run vcvars64 first. Without it link.exe fails with LNK1181
-# (kernel32.lib not found), or Git's coreutils `link.exe` answers "extra
-# operand".
-$vcvars = Get-ChildItem 'C:\Program Files (x86)\Microsoft Visual Studio\*\BuildTools\VC\Auxiliary\Build\vcvars64.bat' -ErrorAction SilentlyContinue |
-    Sort-Object FullName -Descending | Select-Object -First 1
-if (-not $vcvars) { throw 'vcvars64.bat not found: install the VS C++ build tools' }
+# Check active Rust host toolchain:
+# - *-windows-gnu bundles rust-mingw and does not need Visual Studio Build Tools.
+# - *-windows-msvc compiles host build scripts / proc-macros with MSVC link.exe,
+#   so we invoke vcvars64.bat before starting flutter -> gradle -> cargokit -> cargo.
+$activeToolchain = (& "$CargoHome\bin\rustup.exe" show active-toolchain 2>$null | Select-Object -First 1)
+$vcvarsCall = ''
+if ($activeToolchain -and $activeToolchain -match 'windows-gnu') {
+    Write-Host "==> Using Rust GNU toolchain ($activeToolchain)" -ForegroundColor DarkCyan
+} else {
+    $vcvars = Get-ChildItem 'C:\Program Files (x86)\Microsoft Visual Studio\*\*\VC\Auxiliary\Build\vcvars64.bat',
+                            'C:\Program Files\Microsoft Visual Studio\*\*\VC\Auxiliary\Build\vcvars64.bat' -ErrorAction SilentlyContinue |
+        Sort-Object FullName -Descending | Select-Object -First 1
+    if (-not $vcvars) { throw 'vcvars64.bat not found: install VS C++ Build Tools or switch Rust to stable-x86_64-pc-windows-gnu' }
+    $vcvarsCall = "call `"$($vcvars.FullName)`" >nul 2>&1"
+}
 
 # Version comes from pubspec so the APK name cannot drift from the build.
 $versionLine = Select-String -Path 'pubspec.yaml' -Pattern '^version:\s*(\S+)' | Select-Object -First 1
 if (-not $versionLine) { throw 'pubspec.yaml has no version line' }
-$version = $versionLine.Matches[0].Groups[1].Value.Split('+')[0]
+$versionParts = $versionLine.Matches[0].Groups[1].Value.Split('+')
+$version = $versionParts[0]
+$buildNumber = if ($versionParts.Count -gt 1 -and $versionParts[1]) { $versionParts[1] } else { '1' }
+
+$needPubGet = $RunPubGet -or (-not (Test-Path '.dart_tool\package_config.json'))
+$pubArg = if ($needPubGet) { '' } else { '--no-pub' }
+
+# Restore pre-cached sqlite3 native asset (avoids GitHub release download failures in CN)
+$sqliteCache = 'E:\dev\cache\sqlite3'
+if (Test-Path $sqliteCache) {
+    $sqliteDest = '.dart_tool\hooks_runner\shared\sqlite3\build'
+    New-Item -ItemType Directory -Force -Path $sqliteDest | Out-Null
+    Copy-Item -Path "$sqliteCache\*" -Destination $sqliteDest -Recurse -Force
+}
 
 $wrapper = Join-Path $env:TEMP 'esim_matrix_local_build.cmd'
 @"
 @echo off
-call "$($vcvars.FullName)" >nul 2>&1
+$vcvarsCall
 set JAVA_HOME=$JdkRoot
 set ANDROID_HOME=$AndroidSdk
 set ANDROID_SDK_ROOT=$AndroidSdk
 set ANDROID_NDK_HOME=$($env:ANDROID_NDK_HOME)
-set PATH=%JAVA_HOME%\bin;$env:USERPROFILE\.cargo\bin;%PATH%
+set CARGO_HOME=$CargoHome
+$(if ($RustupHome) { "set RUSTUP_HOME=$RustupHome" })
+$(if ($env:GRADLE_USER_HOME) { "set GRADLE_USER_HOME=$($env:GRADLE_USER_HOME)" })
+$(if ($env:PUB_CACHE) { "set PUB_CACHE=$($env:PUB_CACHE)" })
+set PATH=$FlutterRoot\bin;%JAVA_HOME%\bin;$CargoHome\bin;$AndroidSdk\platform-tools;%PATH%
 cd /d $repo
-call "$FlutterRoot\bin\flutter.bat" build apk --release --flavor m --target-platform $TargetPlatform --no-pub --dart-define=APP_VARIANT=multi --dart-define=APP_DISPLAY_NAME=eSIM-Matrix --dart-define=APP_UPDATE_FEED_URL=https://raw.githubusercontent.com/hg552/eSIM-Matrix/main/update_feed.json
+call "$FlutterRoot\bin\flutter.bat" build apk --release --flavor m --target-platform $TargetPlatform $pubArg --build-name=$version --build-number=$buildNumber --dart-define=APP_VARIANT=multi --dart-define=APP_DISPLAY_NAME=eSIM-Matrix --dart-define=GM_PSK_URL=https://key.9esim.com/psk --dart-define=APP_UPDATE_FEED_URL=https://raw.githubusercontent.com/hg552/eSIM-Matrix/main/update_feed.json
 exit /b %ERRORLEVEL%
 "@ | Set-Content -Path $wrapper -Encoding ASCII
 
-Write-Host "==> flutter build apk (multi, $TargetPlatform, v$version)" -ForegroundColor Cyan
+Write-Host "==> flutter build apk (multi, $TargetPlatform, v$version+$buildNumber)" -ForegroundColor Cyan
 # Gradle prints ordinary warnings (a deprecated Gradle version, ICU plural
 # warnings from the ARB files) on stderr. With ErrorActionPreference=Stop,
 # PowerShell turns the first such line into a terminating NativeCommandError and
@@ -123,3 +197,12 @@ $hash = (Get-FileHash $out -Algorithm SHA256).Hash
 $size = [math]::Round((Get-Item $out).Length / 1MB, 2)
 Write-Host "==> $out  ($size MB)" -ForegroundColor Green
 Write-Host "==> SHA-256 $hash" -ForegroundColor Green
+
+if ($Install) {
+    $adb = Join-Path $AndroidSdk 'platform-tools\adb.exe'
+    if (-not (Test-Path $adb)) { $adb = 'adb' }
+    Write-Host "==> installing to connected ADB device..." -ForegroundColor Cyan
+    & $adb install -r $out
+    if ($LASTEXITCODE -ne 0) { throw "adb install failed ($LASTEXITCODE)" }
+    Write-Host "==> installed $out" -ForegroundColor Green
+}
