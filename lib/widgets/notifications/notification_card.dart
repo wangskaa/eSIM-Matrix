@@ -224,9 +224,16 @@ class _NotificationCardState extends State<NotificationCard>
                                         fit: BoxFit.cover,
                                         errorWidget:
                                             (context, error, stackTrace) =>
-                                                const Icon(
-                                                  Icons.flag_outlined,
-                                                  size: 12,
+                                                Center(
+                                                  child: Text(
+                                                    widget
+                                                        .profileMetadata!
+                                                        .flagEmoji,
+                                                    style: const TextStyle(
+                                                      fontSize: 11,
+                                                      height: 1.0,
+                                                    ),
+                                                  ),
                                                 ),
                                       ),
                                     ),

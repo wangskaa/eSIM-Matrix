@@ -94,6 +94,10 @@ class ProfileMetadata {
     return MccMapper.mccToCountryCode(mcc, mnc: mnc, iccid: iccid);
   }
 
+  String get flagEmoji {
+    return MccMapper.getFlagEmoji(mcc, mnc: mnc, iccid: iccid);
+  }
+
   String get flagUrl {
     return MccMapper.getFlagUrl(mcc, mnc: mnc, iccid: iccid);
   }

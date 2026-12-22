@@ -366,10 +366,11 @@ class ProfileCard extends StatelessWidget {
         child: CachedNetworkImage(
           imageUrl: ProfileRedaction.flagUrl(profile),
           fit: BoxFit.cover,
-          errorWidget: (context, url, error) => Icon(
-            Icons.flag_outlined,
-            size: isCompact ? 12 : 14,
-            color: theme.colorScheme.onSurface.withValues(alpha: 0.5),
+          errorWidget: (context, url, error) => Center(
+            child: Text(
+              ProfileRedaction.flagEmoji(profile),
+              style: TextStyle(fontSize: isCompact ? 11 : 13, height: 1.0),
+            ),
           ),
         ),
       ),

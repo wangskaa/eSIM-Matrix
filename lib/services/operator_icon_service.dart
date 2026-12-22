@@ -259,9 +259,22 @@ class OperatorIconService {
     final pending = _pendingDownloads[imageUrl];
     if (pending != null) return pending;
 
-    final download = _performIconDownload(imageUrl);
+    final download = _downloadWithFallback(imageUrl);
     _pendingDownloads[imageUrl] = download;
     return download;
+  }
+
+  Future<_DownloadedIcon?> _downloadWithFallback(String imageUrl) async {
+    final primary = await _performIconDownload(imageUrl);
+    if (primary != null) return primary;
+    final primaryPrefix = '${OperatorIconSource.baseUrl}/icons/';
+    if (OperatorIconSource.baseUrl != OperatorIconSource.fallbackBaseUrl &&
+        imageUrl.startsWith(primaryPrefix)) {
+      final fallbackUrl =
+          '${OperatorIconSource.fallbackBaseUrl}/icons/${imageUrl.substring(primaryPrefix.length)}';
+      return _performIconDownload(fallbackUrl);
+    }
+    return null;
   }
 
   static const int _maxIconRedirects = 3;

@@ -128,7 +128,8 @@ Future<void> showUpdateDialog(BuildContext context, UpdateInfo update) async {
                             .invokeMethod<String>('installAppUpdate', {
                               'downloadUrl': downloadUrl,
                               'sha256': expectedSha256.toLowerCase(),
-                              'feedUrl': UpdateService.configUrl,
+                              'feedUrl':
+                                  update.sourceFeedUrl ?? UpdateService.configUrl,
                             });
                         if (!dialogContext.mounted) return;
                         if (outcome == 'settings_opened') {

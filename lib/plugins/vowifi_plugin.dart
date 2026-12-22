@@ -1,12 +1,12 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import 'package:google_fonts/google_fonts.dart';
 
 import '../l10n/app_localizations.dart';
 import '../models/euicc_profile.dart';
 import '../pages/vowifi_sms_page.dart';
 import '../services/vowifi_sms_service.dart';
+import '../theme/app_theme.dart';
 import '../widgets/profiles_screen/action_button.dart';
 import '../settings/app_settings.dart';
 import '../utils/vowifi_reader_support.dart';
@@ -171,8 +171,8 @@ class VowifiPlugin extends ProfilePlugin {
                           controller: scrollController,
                           child: SelectableText(
                             value.isEmpty ? 'Starting...' : value.join('\n'),
-                            style: GoogleFonts.ibmPlexMono(
-                              textStyle: Theme.of(context).textTheme.bodySmall,
+                            style: AppTheme.mono(
+                              Theme.of(context).textTheme.bodySmall,
                             ),
                           ),
                         );

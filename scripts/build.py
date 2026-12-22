@@ -197,7 +197,7 @@ def main():
             # advertise upstream releases, which are a different package.
             feed_args = [
                 "--dart-define=APP_UPDATE_FEED_URL="
-                "https://github.com/hg552/eSIM-Matrix/releases/download/update-feed/update_feed.json"
+                "https://cdn.758777.xyz/update_feed.json"
             ]
             # Android
             run_cmd([

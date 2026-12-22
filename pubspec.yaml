@@ -117,3 +117,25 @@ flutter:
     - assets/fonts/static/
     - assets/ts43/entitlement.json
     - assets/ts43/odsa_service_flow.js
+
+  fonts:
+    - family: GoogleSans
+      fonts:
+        - asset: assets/fonts/static/GoogleSans-Regular.ttf
+          weight: 400
+        - asset: assets/fonts/static/GoogleSans-Medium.ttf
+          weight: 500
+        - asset: assets/fonts/static/GoogleSans-SemiBold.ttf
+          weight: 600
+        - asset: assets/fonts/static/GoogleSans-SemiBold.ttf
+          weight: 700
+    - family: IBMPlexMono
+      fonts:
+        - asset: assets/fonts/static/IBMPlexMono-Regular.ttf
+          weight: 400
+        - asset: assets/fonts/static/IBMPlexMono-Regular.ttf
+          weight: 500
+        - asset: assets/fonts/static/IBMPlexMono-Regular.ttf
+          weight: 600
+        - asset: assets/fonts/static/IBMPlexMono-Regular.ttf
+          weight: 700

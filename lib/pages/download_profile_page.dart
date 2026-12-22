@@ -1604,6 +1604,7 @@ class _DownloadProfilePageState extends State<DownloadProfilePage> {
     final provider = _metadata?.serviceProviderName ?? l10n.unknownProvider;
     
     String? flagUrl;
+    String flagEmoji = '🌐';
     final opId = _metadata?.profileOwner;
     String mcc = "";
     String mnc = "";
@@ -1613,6 +1614,7 @@ class _DownloadProfilePageState extends State<DownloadProfilePage> {
         mcc = parsed['mcc']!;
         mnc = parsed['mnc']!;
         flagUrl = MccMapper.getFlagUrl(parsed['mcc'], mnc: parsed['mnc'], iccid: iccidHex);
+        flagEmoji = MccMapper.getFlagEmoji(parsed['mcc'], mnc: parsed['mnc'], iccid: iccidHex);
       }
     }
 
@@ -1647,7 +1649,16 @@ class _DownloadProfilePageState extends State<DownloadProfilePage> {
                       width: 44, 
                       height: 30, 
                       fit: BoxFit.cover,
-                      errorWidget: (context, url, error) => const Icon(Icons.flag_outlined, size: 30),
+                      errorWidget: (context, url, error) => SizedBox(
+                        width: 44,
+                        height: 30,
+                        child: Center(
+                          child: Text(
+                            flagEmoji,
+                            style: const TextStyle(fontSize: 22, height: 1.0),
+                          ),
+                        ),
+                      ),
                     ),
                   ),
                 ),

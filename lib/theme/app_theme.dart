@@ -1,6 +1,5 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:google_fonts/google_fonts.dart';
 import '../settings/app_settings.dart';
 
 const Color kPrimaryColor = Color(0xFF3276CD);
@@ -19,7 +18,7 @@ class AppTheme {
           seedColor: kPrimaryColor,
           brightness: isDark ? Brightness.dark : Brightness.light,
         ),
-        textTheme: GoogleFonts.interTextTheme(
+        textTheme: defaultFontTextTheme(
           isDark ? ThemeData.dark().textTheme : ThemeData.light().textTheme,
         ),
         // Eliminating borders for MD3 stock theme as requested
@@ -545,6 +544,9 @@ class AppTheme {
         : const Color(0xFFEA580C); // Orange 600
   }
 
+  static const String _defaultFontFamily = 'GoogleSans';
+  static const String _monoFontFamily = 'IBMPlexMono';
+
   static TextStyle defaultFont({
     TextStyle? textStyle,
     Color? color,
@@ -553,20 +555,21 @@ class AppTheme {
     double? letterSpacing,
     double? height,
   }) {
-    return GoogleFonts.googleSans(
-      textStyle: textStyle,
-      color: color,
-      fontSize: fontSize,
-      fontWeight: fontWeight,
-      letterSpacing: letterSpacing,
-      height: height,
+    final base = textStyle ?? const TextStyle();
+    return base.copyWith(
+      fontFamily: _defaultFontFamily,
+      color: color ?? base.color,
+      fontSize: fontSize ?? base.fontSize,
+      fontWeight: fontWeight ?? base.fontWeight,
+      letterSpacing: letterSpacing ?? base.letterSpacing,
+      height: height ?? base.height,
     );
   }
 
   static TextTheme defaultFontTextTheme(TextTheme base) {
-    return GoogleFonts.googleSansTextTheme(base);
+    return base.apply(fontFamily: _defaultFontFamily);
   }
 
   static TextStyle mono([TextStyle? base]) =>
-      GoogleFonts.ibmPlexMono(textStyle: base);
+      (base ?? const TextStyle()).copyWith(fontFamily: _monoFontFamily);
 }

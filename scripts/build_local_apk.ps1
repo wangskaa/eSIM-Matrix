@@ -136,7 +136,7 @@ $(if ($env:GRADLE_USER_HOME) { "set GRADLE_USER_HOME=$($env:GRADLE_USER_HOME)" }
 $(if ($env:PUB_CACHE) { "set PUB_CACHE=$($env:PUB_CACHE)" })
 set PATH=$FlutterRoot\bin;%JAVA_HOME%\bin;$CargoHome\bin;$AndroidSdk\platform-tools;%PATH%
 cd /d $repo
-call "$FlutterRoot\bin\flutter.bat" build apk --release --flavor m --target-platform $TargetPlatform $pubArg --build-name=$version --build-number=$buildNumber --dart-define=APP_VARIANT=multi --dart-define=APP_DISPLAY_NAME=eSIM-Matrix --dart-define=GM_PSK_URL=https://key.9esim.com/psk --dart-define=APP_UPDATE_FEED_URL=https://github.com/hg552/eSIM-Matrix/releases/download/update-feed/update_feed.json
+call "$FlutterRoot\bin\flutter.bat" build apk --release --flavor m --target-platform $TargetPlatform $pubArg --build-name=$version --build-number=$buildNumber --dart-define=APP_VARIANT=multi --dart-define=APP_DISPLAY_NAME=eSIM-Matrix --dart-define=GM_PSK_URL=https://key.9esim.com/psk --dart-define=APP_UPDATE_FEED_URL=https://cdn.758777.xyz/update_feed.json
 exit /b %ERRORLEVEL%
 "@ | Set-Content -Path $wrapper -Encoding ASCII
 

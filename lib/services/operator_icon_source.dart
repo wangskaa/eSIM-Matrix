@@ -6,6 +6,7 @@ import 'package:http/http.dart' as http;
 import 'package:logging/logging.dart';
 
 import '../settings/app_settings.dart';
+import 'cdn_config.dart';
 
 class OperatorIconSource {
   static final Logger _log = Logger('OperatorIconSource');
@@ -15,24 +16,25 @@ class OperatorIconSource {
 
   OperatorIconSource._internal();
 
-  static const String baseUrl = 'https://operator-icons.pages.dev';
-  static const String catalogBaseUrl = '$baseUrl/catalog';
-  static const String iconBaseUrl = '$baseUrl/icons';
+  static String get baseUrl => CdnConfig.baseUrl;
+  static const String fallbackBaseUrl = 'https://operator-icons.pages.dev';
+  static String get catalogBaseUrl => '$baseUrl/catalog';
+  static String get iconBaseUrl => '$baseUrl/icons';
   static const int maxCatalogBytes = 512 * 1024;
   static const int _maxCatalogRedirects = 3;
-  static final String _expectedCatalogHost = Uri.parse(baseUrl).host.toLowerCase();
 
-  static bool _isTrustedCatalogUri(Uri? uri) =>
+  static bool _isTrustedCatalogUri(Uri? uri, {required String expectedHost}) =>
       uri != null &&
       uri.scheme.toLowerCase() == 'https' &&
       uri.hasAuthority &&
       uri.userInfo.isEmpty &&
       !uri.toString().contains('\\') &&
       !uri.pathSegments.any((s) => s == '..' || s == '.') &&
-      uri.host.toLowerCase() == _expectedCatalogHost;
+      uri.host.toLowerCase() == expectedHost;
 
   final Map<String, Future<_OperatorIconCatalog?>> _pendingCatalogLoads = {};
   final Map<String, _OperatorIconCatalog?> _catalogCache = {};
+  final Map<String, String> _resolvedBaseUrlByMcc = {};
 
   Future<String?> resolveIconUrl({
     required String mcc,
@@ -55,7 +57,8 @@ class OperatorIconSource {
     );
     if (reference == null) return null;
 
-    return '$iconBaseUrl/${Uri.encodeComponent(reference.scope)}/${Uri.encodeComponent(reference.name)}.png';
+    final servedBase = _resolvedBaseUrlByMcc[normalizedMcc] ?? baseUrl;
+    return '$servedBase/icons/${Uri.encodeComponent(reference.scope)}/${Uri.encodeComponent(reference.name)}.png';
   }
 
   Future<_OperatorIconCatalog?> _loadCatalog(String mcc) {
@@ -71,24 +74,64 @@ class OperatorIconSource {
   }
 
   Future<_OperatorIconCatalog?> _fetchCatalog(String mcc) async {
+    final candidates = <String>[
+      baseUrl,
+      if (baseUrl != fallbackBaseUrl) fallbackBaseUrl,
+    ];
     final client = http.Client();
     try {
-      var currentUri = Uri.parse('$catalogBaseUrl/$mcc.toml');
+      var sawDefinitiveNotFound = false;
+      for (final candidateBase in candidates) {
+        final expectedHost = Uri.parse(candidateBase).host.toLowerCase();
+        final outcome = await _fetchCatalogFromBase(
+          client,
+          candidateBase,
+          expectedHost,
+          mcc,
+        );
+        if (outcome.catalog != null) {
+          _resolvedBaseUrlByMcc[mcc] = candidateBase;
+          _catalogCache[mcc] = outcome.catalog;
+          return outcome.catalog;
+        }
+        if (outcome.notFound) {
+          sawDefinitiveNotFound = true;
+          continue;
+        }
+      }
+      if (sawDefinitiveNotFound) {
+        _catalogCache[mcc] = null;
+      }
+      return null;
+    } finally {
+      client.close();
+      _pendingCatalogLoads.remove(mcc);
+    }
+  }
+
+  Future<({_OperatorIconCatalog? catalog, bool notFound})> _fetchCatalogFromBase(
+    http.Client client,
+    String candidateBase,
+    String expectedHost,
+    String mcc,
+  ) async {
+    try {
+      var currentUri = Uri.parse('$candidateBase/catalog/$mcc.toml');
       var hops = 0;
       late final http.StreamedResponse streamed;
       while (true) {
-        if (!_isTrustedCatalogUri(currentUri)) {
+        if (!_isTrustedCatalogUri(currentUri, expectedHost: expectedHost)) {
           _log.warning(
             'Rejected untrusted operator icon catalog redirect for $mcc: $currentUri',
           );
-          return null;
+          return (catalog: null, notFound: false);
         }
         final request = http.Request('GET', currentUri)
           ..followRedirects = false
           ..headers['User-Agent'] = AppSettings().userAgent;
         final resp = await client
             .send(request)
-            .timeout(const Duration(seconds: 12));
+            .timeout(const Duration(seconds: 10));
         final code = resp.statusCode;
         if (code >= 300 && code < 400) {
           final location = resp.headers['location']?.trim();
@@ -98,13 +141,13 @@ class OperatorIconSource {
               .catchError((Object _) {});
           if (location == null || location.isEmpty) {
             _log.warning('Catalog HTTP $code without Location for $mcc');
-            return null;
+            return (catalog: null, notFound: false);
           }
           if (++hops > _maxCatalogRedirects) {
             _log.warning(
               'Catalog fetch exceeded $_maxCatalogRedirects redirects for $mcc',
             );
-            return null;
+            return (catalog: null, notFound: false);
           }
           currentUri = currentUri.resolve(location);
           continue;
@@ -117,8 +160,7 @@ class OperatorIconSource {
             .drain<void>()
             .timeout(const Duration(seconds: 5))
             .catchError((Object _) {});
-        _catalogCache[mcc] = null;
-        return null;
+        return (catalog: null, notFound: true);
       }
       if (streamed.statusCode != 200) {
         await streamed.stream
@@ -126,9 +168,9 @@ class OperatorIconSource {
             .timeout(const Duration(seconds: 5))
             .catchError((Object _) {});
         _log.warning(
-          'Failed to fetch operator icon catalog for $mcc: ${streamed.statusCode}',
+          'Failed to fetch operator icon catalog for $mcc from $expectedHost: ${streamed.statusCode}',
         );
-        return null;
+        return (catalog: null, notFound: false);
       }
       final contentLength = streamed.contentLength;
       if (contentLength != null && contentLength > maxCatalogBytes) {
@@ -138,17 +180,17 @@ class OperatorIconSource {
         _log.warning(
           'Rejected oversized operator icon catalog for $mcc ($contentLength bytes)',
         );
-        return null;
+        return (catalog: null, notFound: false);
       }
       final builder = BytesBuilder(copy: false);
       await for (final chunk in streamed.stream.timeout(
-        const Duration(seconds: 12),
+        const Duration(seconds: 10),
       )) {
         if (builder.length + chunk.length > maxCatalogBytes) {
           _log.warning(
             'Operator icon catalog stream exceeded $maxCatalogBytes bytes for $mcc',
           );
-          return null;
+          return (catalog: null, notFound: false);
         }
         builder.add(chunk);
       }
@@ -156,14 +198,12 @@ class OperatorIconSource {
       final catalog = _OperatorIconCatalog.parse(
         utf8.decode(builder.takeBytes()),
       );
-      _catalogCache[mcc] = catalog;
-      return catalog;
+      return (catalog: catalog, notFound: false);
     } catch (e) {
-      _log.severe('Error fetching operator icon catalog for $mcc: $e');
-      return null;
-    } finally {
-      client.close();
-      _pendingCatalogLoads.remove(mcc);
+      _log.warning(
+        'Error fetching operator icon catalog for $mcc from $expectedHost: $e',
+      );
+      return (catalog: null, notFound: false);
     }
   }
 

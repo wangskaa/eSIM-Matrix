@@ -84,7 +84,16 @@ class NotificationDetailsDialog extends StatelessWidget {
                         width: 32,
                         height: 22,
                         fit: BoxFit.cover,
-                        errorWidget: (_, __, ___) => const Icon(Icons.flag),
+                        errorWidget: (_, __, ___) => SizedBox(
+                          width: 32,
+                          height: 22,
+                          child: Center(
+                            child: Text(
+                              metadata!.flagEmoji,
+                              style: const TextStyle(fontSize: 18, height: 1.0),
+                            ),
+                          ),
+                        ),
                       ),
                     ),
                     const SizedBox(width: 12),

@@ -8,6 +8,7 @@ import 'package:package_info_plus/package_info_plus.dart';
 import '../settings/app_settings.dart';
 import '../utils/platform_adapter.dart';
 import 'package:logging/logging.dart';
+import 'cdn_config.dart';
 import 'update_feed.dart';
 
 class UpdateInfo {
@@ -17,6 +18,7 @@ class UpdateInfo {
   final String? downloadUrl;
   final String? changelog;
   final String? sha256;
+  final String? sourceFeedUrl;
 
   UpdateInfo({
     required this.version,
@@ -25,6 +27,7 @@ class UpdateInfo {
     this.downloadUrl,
     this.changelog,
     this.sha256,
+    this.sourceFeedUrl,
   });
 }
 
@@ -38,9 +41,8 @@ class UpdateService {
 
   final http.Client? _httpClient;
 
-  /// This fork publishes its own signed-hash feed as a release asset;
-  /// upstream's file would advertise upstream builds under a different package name.
-  static const String _defaultConfigUrl =
+  /// Direct GitHub Releases fallback feed (canonical source published by CI).
+  static const String fallbackGithubFeedUrl =
       'https://github.com/hg552/eSIM-Matrix/releases/download/update-feed/update_feed.json';
 
   /// Set with `--dart-define=APP_UPDATE_FEED_URL=...` at build time.
@@ -48,9 +50,11 @@ class UpdateService {
     'APP_UPDATE_FEED_URL',
   );
 
-  /// The feed this build reads.
-  static String get configUrl =>
-      _configuredConfigUrl.isEmpty ? _defaultConfigUrl : _configuredConfigUrl;
+  /// The primary feed this build reads (defaults to self-hosted CF Edge CDN
+  /// with automatic fallback to [fallbackGithubFeedUrl]).
+  static String get configUrl => _configuredConfigUrl.isEmpty
+      ? CdnConfig.updateFeedUrl
+      : _configuredConfigUrl;
 
   static String _expectedGithubRepoPrefix() {
     final feedUri = Uri.tryParse(configUrl);
@@ -139,18 +143,22 @@ class UpdateService {
         configuredFeedHost == null ||
         configuredFeedHost == 'github.com' ||
         configuredFeedHost == 'raw.githubusercontent.com';
+    final allowDefaultGithubFallback =
+        isGithubFeed || configUrl == CdnConfig.updateFeedUrl;
 
-    if (isGithubFeed) {
+    if (configuredFeedHost != null &&
+        configuredFeedHost.isNotEmpty &&
+        !isGithubFeed &&
+        !configuredFeedHost.endsWith('.githubusercontent.com') &&
+        host == configuredFeedHost) {
+      return true;
+    }
+
+    if (allowDefaultGithubFallback) {
       if (host == 'github.com' || host == 'raw.githubusercontent.com') {
         return path.startsWith(repoPrefix);
       }
       return _githubReleaseCdnHosts.contains(host);
-    }
-
-    if (configuredFeedHost.isNotEmpty &&
-        !configuredFeedHost.endsWith('.githubusercontent.com') &&
-        host == configuredFeedHost) {
-      return true;
     }
     return false;
   }
@@ -232,13 +240,33 @@ class UpdateService {
         return null;
       }
 
-      final feedUri = Uri.tryParse(configUrl);
-      if (feedUri == null || feedUri.scheme.toLowerCase() != 'https') {
-        _log.warning('Rejected non-HTTPS update feed URL');
-        return null;
-      }
+      final candidateFeeds = <String>[
+        configUrl,
+        if (configUrl != fallbackGithubFeedUrl &&
+            (_configuredConfigUrl.isEmpty ||
+                configUrl == CdnConfig.updateFeedUrl))
+          fallbackGithubFeedUrl,
+      ];
 
-      final body = await _fetchFeedBody(feedUri);
+      String? body;
+      String activeFeedUrl = configUrl;
+      for (final candidate in candidateFeeds) {
+        final feedUri = Uri.tryParse(candidate);
+        if (feedUri == null || feedUri.scheme.toLowerCase() != 'https') {
+          _log.warning('Rejected non-HTTPS update feed URL');
+          continue;
+        }
+        try {
+          body = await _fetchFeedBody(feedUri);
+        } catch (e) {
+          _log.warning('Failed to fetch update feed from ${feedUri.host}: $e');
+          body = null;
+        }
+        if (body != null && body.isNotEmpty) {
+          activeFeedUrl = candidate;
+          break;
+        }
+      }
       if (body == null || body.isEmpty) {
         return null;
       }
@@ -274,9 +302,9 @@ class UpdateService {
       final osConfig = config[platformKey];
 
       if (os == 'android') {
-        return await _checkAndroidUpdate(osConfig);
+        return await _checkAndroidUpdate(osConfig, sourceFeedUrl: activeFeedUrl);
       } else {
-        return await _checkGenericUpdate(osConfig);
+        return await _checkGenericUpdate(osConfig, sourceFeedUrl: activeFeedUrl);
       }
     } catch (e) {
       _log.warning('Error checking for updates: $e');
@@ -284,7 +312,10 @@ class UpdateService {
     }
   }
 
-  Future<UpdateInfo?> _checkAndroidUpdate(dynamic osConfig) async {
+  Future<UpdateInfo?> _checkAndroidUpdate(
+    dynamic osConfig, {
+    String? sourceFeedUrl,
+  }) async {
     // A separate package may share feature flags without sharing APK updates.
     const channel = String.fromEnvironment('APP_UPDATE_CHANNEL');
     final variant = channel.isEmpty ? AppSettings().variant : channel;
@@ -303,10 +334,17 @@ class UpdateService {
     );
     return selected == null
         ? null
-        : _mapToUpdateInfo(selected, isAndroid: true);
+        : _mapToUpdateInfo(
+            selected,
+            isAndroid: true,
+            sourceFeedUrl: sourceFeedUrl,
+          );
   }
 
-  Future<UpdateInfo?> _checkGenericUpdate(dynamic osConfig) async {
+  Future<UpdateInfo?> _checkGenericUpdate(
+    dynamic osConfig, {
+    String? sourceFeedUrl,
+  }) async {
     if (osConfig is! Map) return null;
     final selected = UpdateFeed.selectDesktop(
       osConfig,
@@ -315,19 +353,32 @@ class UpdateService {
     );
     return selected == null
         ? null
-        : _mapToUpdateInfo(selected, isAndroid: false);
+        : _mapToUpdateInfo(
+            selected,
+            isAndroid: false,
+            sourceFeedUrl: sourceFeedUrl,
+          );
   }
 
   @visibleForTesting
   UpdateInfo? mapToUpdateInfoForTesting(
     dynamic data, {
     required bool isAndroid,
-  }) => _mapToUpdateInfo(data, isAndroid: isAndroid);
+    String? sourceFeedUrl,
+  }) => _mapToUpdateInfo(
+    data,
+    isAndroid: isAndroid,
+    sourceFeedUrl: sourceFeedUrl,
+  );
 
   @visibleForTesting
   Future<String?> fetchFeedBodyForTesting(Uri uri) => _fetchFeedBody(uri);
 
-  UpdateInfo? _mapToUpdateInfo(dynamic data, {required bool isAndroid}) {
+  UpdateInfo? _mapToUpdateInfo(
+    dynamic data, {
+    required bool isAndroid,
+    String? sourceFeedUrl,
+  }) {
     if (data is! Map) return null;
     final rawUrl = data['url'] is String ? (data['url'] as String).trim() : '';
     final rawDownloadUrl = data['download_url'] is String
@@ -366,6 +417,7 @@ class UpdateService {
       downloadUrl: safeDownloadUrl,
       changelog: data['changelog'] is String ? data['changelog'] as String : null,
       sha256: validSha256,
+      sourceFeedUrl: sourceFeedUrl,
     );
   }
 

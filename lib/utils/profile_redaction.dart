@@ -1,4 +1,5 @@
 import '../models/euicc_profile.dart';
+import '../services/cdn_config.dart';
 import '../services/profile_metadata_service.dart';
 import '../settings/app_settings.dart';
 import 'mcc_mapper.dart';
@@ -307,7 +308,7 @@ class ProfileRedaction {
     final normalized = code.length == 2 ? code.toUpperCase() : 'UN';
     final c1 = normalized[0];
     final c2 = normalized[1];
-    return 'https://static.toss.im/2d-emojis/png/4x/'
+    return '${CdnConfig.flagBaseUrl}/'
         'u${_flagLetter(c1)}_u${_flagLetter(c2)}.png';
   }
 

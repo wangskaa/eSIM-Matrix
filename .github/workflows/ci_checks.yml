@@ -37,10 +37,11 @@ jobs:
           python3 -m unittest discover -s test_release -v
           python3 -m unittest discover -s test/scripts -v
 
-      - name: Check Cloudflare Tunnel worker & updater script syntax
+      - name: Check Cloudflare Workers & updater script syntax
         run: |
           set -euo pipefail
           node --check cloudflare-tunnel/worker.js
+          node --check cloudflare-edge/edge_cdn_worker.js
           node --check scripts/publish_update_feed.mjs
           node --test test/scripts/*.test.mjs
 

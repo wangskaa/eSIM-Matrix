@@ -268,7 +268,16 @@ class _TagManagerPageState extends State<TagManagerPage> {
                   width: 24,
                   height: 16,
                   fit: BoxFit.cover,
-                  errorWidget: (_, _, _) => const Icon(Icons.flag, size: 16),
+                  errorWidget: (_, _, _) => SizedBox(
+                    width: 24,
+                    height: 16,
+                    child: Center(
+                      child: Text(
+                        p.flagEmoji,
+                        style: const TextStyle(fontSize: 13, height: 1.0),
+                      ),
+                    ),
+                  ),
                 ),
               ),
               title: Text(

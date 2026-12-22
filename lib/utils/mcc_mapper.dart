@@ -1,4 +1,5 @@
 import 'dart:typed_data';
+import '../services/cdn_config.dart';
 
 /// Utility class for mapping Mobile Country Code (MCC) to ISO country codes
 class MccMapper {
@@ -550,7 +551,7 @@ class MccMapper {
     final c1 = countryCode[0];
     final c2 = countryCode[1];
 
-    return "https://static.toss.im/2d-emojis/png/4x/u${_getLetterFlag(c1)}_u${_getLetterFlag(c2)}.png";
+    return '${CdnConfig.flagBaseUrl}/u${_getLetterFlag(c1)}_u${_getLetterFlag(c2)}.png';
   }
 
   /// Gets the flag emoji for a given MCC/MNC/ICCID

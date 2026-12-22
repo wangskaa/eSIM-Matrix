@@ -179,5 +179,28 @@ void main() {
       expect(foreign, isNull);
       expect(foreignHops, 1);
     });
+
+    test('trusts default self-hosted Cloudflare CDN mirror and APK path', () {
+      expect(
+        UpdateService.isTrustedFeedFetchUri(
+          Uri.parse('https://cdn.758777.xyz/update_feed.json'),
+        ),
+        isTrue,
+      );
+      expect(
+        UpdateService.isTrustedUpdateUrl(
+          'https://cdn.758777.xyz/releases/download/v1.4.8/eSIM-Matrix-v1.4.8.apk',
+          forAndroidApk: true,
+        ),
+        isTrue,
+      );
+      expect(
+        UpdateService.isTrustedUpdateUrl(
+          'https://cdn.758777.xyz/releases/download/v1.4.8/not-an-apk.zip',
+          forAndroidApk: true,
+        ),
+        isFalse,
+      );
+    });
   });
 }
