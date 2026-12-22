@@ -13,8 +13,12 @@
 
 use core::mem::size_of;
 use core::time::Duration;
+use std::collections::HashMap;
 use std::io;
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use std::vec::Vec;
 
@@ -33,6 +37,26 @@ const ADDRESS_LEN: usize = 8;
 /// Biggest datagram QRTR carries.
 const MAX_DATAGRAM: usize = 65_535;
 
+/// Synchronized table mapping opaque handle IDs to owned QRTR sockets.
+/// Keeping ownership inside Rust prevents arbitrary/double FD closes or FD
+/// reuse races when Binder callers pass unvalidated descriptor integers.
+static SOCKET_TABLE: OnceLock<Mutex<HashMap<i32, Arc<OwnedFd>>>> = OnceLock::new();
+static NEXT_HANDLE: AtomicI32 = AtomicI32::new(1);
+
+fn socket_table() -> &'static Mutex<HashMap<i32, Arc<OwnedFd>>> {
+    SOCKET_TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn lookup_socket(handle: i32) -> io::Result<Arc<OwnedFd>> {
+    let guard = socket_table()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard
+        .get(&handle)
+        .cloned()
+        .ok_or_else(|| io::Error::from_raw_os_error(libc::EBADF))
+}
+
 /// One address on the QRTR bus, as the kernel writes it.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -42,7 +66,7 @@ struct SockAddrQrtr {
     sq_port: u32,
 }
 
-/// Open a socket on the bus, answering the descriptor or a negative errno.
+/// Open a socket on the bus, answering an opaque handle ID or a negative errno.
 fn open() -> i32 {
     for family in FAMILIES {
         let socket = unsafe {
@@ -54,7 +78,24 @@ fn open() -> i32 {
         };
 
         if socket >= 0 {
-            return socket;
+            // SAFETY: `socket` is a freshly created valid OS descriptor owned exclusively here.
+            let owned = Arc::new(unsafe { OwnedFd::from_raw_fd(socket) });
+            let mut guard = socket_table()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            loop {
+                let candidate = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
+                let handle = if candidate <= 0 {
+                    NEXT_HANDLE.store(1, Ordering::Relaxed);
+                    continue;
+                } else {
+                    candidate
+                };
+                if !guard.contains_key(&handle) {
+                    guard.insert(handle, owned);
+                    return handle;
+                }
+            }
         }
     }
 
@@ -63,49 +104,49 @@ fn open() -> i32 {
         .unwrap_or(libc::EAFNOSUPPORT)
 }
 
+fn getsockname_qrtr(fd: i32) -> io::Result<SockAddrQrtr> {
+    let mut address = SockAddrQrtr::default();
+    let mut length = size_of::<SockAddrQrtr>() as libc::socklen_t;
+
+    let named = unsafe {
+        libc::getsockname(
+            fd,
+            (&mut address as *mut SockAddrQrtr).cast(),
+            &mut length,
+        )
+    };
+
+    if named < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if (length as usize) < size_of::<SockAddrQrtr>()
+        || !FAMILIES.contains(&(address.sq_family as libc::c_int))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected QRTR socket address family or length",
+        ));
+    }
+
+    Ok(address)
+}
+
 /// The address family a socket is on, which every address sent on it has to
 /// name as well.
 fn family(fd: i32) -> io::Result<libc::sa_family_t> {
-    let mut address = SockAddrQrtr::default();
-    let mut length = size_of::<SockAddrQrtr>() as libc::socklen_t;
-
-    let named = unsafe {
-        libc::getsockname(
-            fd,
-            (&mut address as *mut SockAddrQrtr).cast(),
-            &mut length,
-        )
-    };
-
-    if named < 0 {
-        return Err(io::Error::last_os_error());
-    }
-
-    Ok(address.sq_family)
+    Ok(getsockname_qrtr(fd)?.sq_family)
 }
 
 /// The node a socket is bound to.
-fn node(fd: i32) -> io::Result<u32> {
-    let mut address = SockAddrQrtr::default();
-    let mut length = size_of::<SockAddrQrtr>() as libc::socklen_t;
-
-    let named = unsafe {
-        libc::getsockname(
-            fd,
-            (&mut address as *mut SockAddrQrtr).cast(),
-            &mut length,
-        )
-    };
-
-    if named < 0 {
-        return Err(io::Error::last_os_error());
-    }
-
-    Ok(address.sq_node)
+fn node(handle: i32) -> io::Result<u32> {
+    let owned = lookup_socket(handle)?;
+    Ok(getsockname_qrtr(owned.as_raw_fd())?.sq_node)
 }
 
 /// Send one datagram to an address on the bus.
-fn send(fd: i32, node: u32, port: u32, datagram: &[u8]) -> io::Result<()> {
+fn send(handle: i32, node: u32, port: u32, datagram: &[u8]) -> io::Result<()> {
+    let owned = lookup_socket(handle)?;
+    let fd = owned.as_raw_fd();
     let to = SockAddrQrtr {
         sq_family: family(fd)?,
         sq_node: node,
@@ -132,7 +173,9 @@ fn send(fd: i32, node: u32, port: u32, datagram: &[u8]) -> io::Result<()> {
 
 /// Wait for one datagram, with where it came from; `None` when none arrives in
 /// time.
-fn receive(fd: i32, timeout: Duration) -> io::Result<Option<(u32, u32, Vec<u8>)>> {
+fn receive(handle: i32, timeout: Duration) -> io::Result<Option<(u32, u32, Vec<u8>)>> {
+    let owned = lookup_socket(handle)?;
+    let fd = owned.as_raw_fd();
     let deadline = Instant::now() + timeout;
     let mut first_poll = true;
 
@@ -168,6 +211,17 @@ fn receive(fd: i32, timeout: Duration) -> io::Result<Option<(u32, u32, Vec<u8>)>
             continue;
         }
 
+        if (poll.revents & libc::POLLNVAL) != 0 {
+            return Err(io::Error::from_raw_os_error(libc::EBADF));
+        }
+        if (poll.revents & libc::POLLIN) == 0 && (poll.revents & (libc::POLLERR | libc::POLLHUP)) != 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "QRTR socket error or hangup",
+            ));
+        }
+
         let mut datagram = std::vec![0u8; MAX_DATAGRAM];
         let mut from = SockAddrQrtr::default();
         let mut length = size_of::<SockAddrQrtr>() as libc::socklen_t;
@@ -200,10 +254,13 @@ fn receive(fd: i32, timeout: Duration) -> io::Result<Option<(u32, u32, Vec<u8>)>
 }
 
 /// Close a socket this process opened.
-fn close(fd: i32) {
-    if fd >= 0 {
-        // SAFETY: the descriptor came from `open` above and is not used again.
-        drop(unsafe { OwnedFd::from_raw_fd(fd) });
+fn close(handle: i32) {
+    if handle > 0 {
+        let removed = socket_table()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&handle);
+        drop(removed);
     }
 }
 
@@ -217,13 +274,18 @@ pub extern "system" fn Java_io_github_hg552_esimmatrix_QrtrUserService_nativeOpe
     mut env: JNIEnv,
     _this: JObject,
 ) -> jint {
-    let fd = open();
-
-    if fd < 0 {
-        fail(&mut env, format!("no QRTR socket: errno {}", -fd));
+    match catch_unwind(AssertUnwindSafe(open)) {
+        Ok(handle) => {
+            if handle < 0 {
+                fail(&mut env, format!("no QRTR socket: errno {}", -handle));
+            }
+            handle
+        }
+        Err(_) => {
+            fail(&mut env, "internal panic in nativeOpenBus");
+            -1
+        }
     }
-
-    fd
 }
 
 #[no_mangle]
@@ -232,10 +294,14 @@ pub extern "system" fn Java_io_github_hg552_esimmatrix_QrtrUserService_nativeBus
     _this: JObject,
     fd: jint,
 ) -> jint {
-    match node(fd) {
-        Ok(node) => node as jint,
-        Err(error) => {
+    match catch_unwind(AssertUnwindSafe(|| node(fd))) {
+        Ok(Ok(node)) => node as jint,
+        Ok(Err(error)) => {
             fail(&mut env, error);
+            -1
+        }
+        Err(_) => {
+            fail(&mut env, "internal panic in nativeBusNode");
             -1
         }
     }
@@ -258,10 +324,14 @@ pub extern "system" fn Java_io_github_hg552_esimmatrix_QrtrUserService_nativeSen
         }
     };
 
-    match send(fd, node as u32, port as u32, &datagram) {
-        Ok(()) => 0,
-        Err(error) => {
+    match catch_unwind(AssertUnwindSafe(|| send(fd, node as u32, port as u32, &datagram))) {
+        Ok(Ok(())) => 0,
+        Ok(Err(error)) => {
             fail(&mut env, error);
+            -1
+        }
+        Err(_) => {
+            fail(&mut env, "internal panic in nativeSend");
             -1
         }
     }
@@ -276,10 +346,14 @@ pub extern "system" fn Java_io_github_hg552_esimmatrix_QrtrUserService_nativeRec
 ) -> jbyteArray {
     let timeout = Duration::from_millis(u64::try_from(timeout_ms.max(0)).unwrap_or(0));
 
-    let arrived = match receive(fd, timeout) {
-        Ok(arrived) => arrived,
-        Err(error) => {
+    let arrived = match catch_unwind(AssertUnwindSafe(|| receive(fd, timeout))) {
+        Ok(Ok(arrived)) => arrived,
+        Ok(Err(error)) => {
             fail(&mut env, error);
+            return std::ptr::null_mut();
+        }
+        Err(_) => {
+            fail(&mut env, "internal panic in nativeReceive");
             return std::ptr::null_mut();
         }
     };
@@ -310,5 +384,5 @@ pub extern "system" fn Java_io_github_hg552_esimmatrix_QrtrUserService_nativeClo
     _this: JObject,
     fd: jint,
 ) {
-    close(fd);
+    let _ = catch_unwind(AssertUnwindSafe(|| close(fd)));
 }

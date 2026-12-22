@@ -265,6 +265,11 @@ class _EsimTransferPageState extends State<EsimTransferPage> {
           ],
         );
       },
+    ).whenComplete(
+      () => Future<void>.delayed(
+        const Duration(milliseconds: 350),
+        controller.dispose,
+      ),
     );
   }
 
@@ -385,6 +390,11 @@ class _EsimTransferPageState extends State<EsimTransferPage> {
             child: Text(_l10n.transferContinue),
           ),
         ],
+      ),
+    ).whenComplete(
+      () => Future<void>.delayed(
+        const Duration(milliseconds: 350),
+        controller.dispose,
       ),
     );
   }

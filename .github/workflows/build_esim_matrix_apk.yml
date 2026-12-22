@@ -252,6 +252,10 @@ jobs:
             test/services/estk_max_telegram_switch_test.dart \
             test/services/remote_gateway_dashboard_test.dart \
             test/services/operator_icon_service_test.dart \
+            test/services/diagnostics_service_test.dart \
+            test/services/database_transfer_service_test.dart \
+            test/services/proxy_linkage_test.dart \
+            test/services/sms_relay_service_test.dart \
             test/widgets/profiles_screen/remote_card_state_sync_test.dart \
             test/services/profile_proxy_binding_test.dart \
             test/services/update_feed_selection_test.dart \
@@ -289,10 +293,7 @@ jobs:
           set -euo pipefail
           cd android
           chmod +x gradlew
-          ./gradlew :app:testMReleaseUnitTest \
-            --tests "io.github.hg552.esimmatrix.GatewayAlarmPolicyTest" \
-            --tests "io.github.hg552.esimmatrix.SmsRelayDeliveryPolicyTest" \
-            --tests "io.github.hg552.esimmatrix.ShizukuDownloadTest"
+          ./gradlew :app:testMReleaseUnitTest
 
       - name: Upload unsigned APK artifact for isolated signing job
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -565,7 +566,7 @@ jobs:
             fi
 
             SHOULD_UPLOAD_FEED="$(python3 - "$EXISTING_FEED_PATH" "dist/update_feed.json" "$VERSION" "$BUILD_NUMBER" "$RELEASE_URL" "$DIRECT_URL" "$NOTES" "$APK_SHA256" <<'PY'
-          import json, os, sys
+          import json, os, re, sys
           existing_path, out_path, version, build_num_raw, release_url, download_url, notes, apk_sha256 = sys.argv[1:9]
           build_num = int(build_num_raw)
           existing_entries = []
@@ -579,7 +580,15 @@ jobs:
               except Exception:
                   existing_entries = []
           existing_max = max((int(item.get("build", 0)) for item in existing_entries if isinstance(item.get("build"), int)), default=0)
-          if build_num <= existing_max:
+          same_build_entry = next((item for item in existing_entries if item.get("build") == build_num), None)
+          same_build_missing_sha = (
+              same_build_entry is not None
+              and not (
+                  isinstance(same_build_entry.get("sha256"), str)
+                  and re.fullmatch(r"[0-9a-fA-F]{64}", same_build_entry["sha256"].strip())
+              )
+          )
+          if build_num < existing_max or (build_num == existing_max and not same_build_missing_sha):
               sys.stderr.write(f"Skipping update_feed.json rollback: new build {build_num} <= existing build {existing_max}\n")
               print("false")
               sys.exit(0)

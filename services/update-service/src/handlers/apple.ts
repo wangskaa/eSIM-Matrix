@@ -39,10 +39,10 @@ export async function handleAppleWebhook(request: Request, body: any, env: Env, 
 
     // Only process completed successful builds
     const status = buildRun.attributes?.completionStatus;
-    if (status && status !== 'SUCCEEDED') {
+    if (status !== 'SUCCEEDED') {
         return new Response(JSON.stringify({
             success: true,
-            message: `Xcode build status is ${status}. Skipping update.`
+            message: `Xcode build status is ${status ?? 'PENDING'}. Skipping update.`
         }), { headers: { 'Content-Type': 'application/json' } });
     }
 

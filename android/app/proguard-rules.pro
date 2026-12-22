@@ -9,3 +9,8 @@
 -keep class io.github.hg552.esimmatrix.AdbBridgeServer { *; }
 -keep class io.github.hg552.esimmatrix.IAdbBridge { *; }
 -keep class io.github.hg552.esimmatrix.IAdbBridge$* { *; }
+
+# Shizuku instantiates QrtrUserService reflectively and Rust binds its JNI methods by name.
+-keep class io.github.hg552.esimmatrix.QrtrUserService { *; }
+-keep class io.github.hg552.esimmatrix.IQrtrService { *; }
+-keep class io.github.hg552.esimmatrix.IQrtrService$* { *; }

@@ -42,12 +42,12 @@ async function handleAppleAppStoreWebhook(body: any, env: Env, appName: string, 
             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
         `).bind(
             appName,
-            appId,
-            bundleId,
-            versionString,
-            platformStr,
-            state,
-            body.notificationType,
+            appId ?? null,
+            bundleId ?? null,
+            versionString ?? null,
+            platformStr ?? null,
+            state ?? null,
+            body.notificationType ?? null,
             JSON.stringify(body),
             new Date().toISOString()
         ).run();
@@ -140,6 +140,9 @@ async function handleManualSubmission(url: URL, body: any, env: Env, appName: st
     const parts = variant.split('-');
     const platform = parts[0];
     const identifier = parts.slice(1).join('-');
+    if (parts.length < 2 || !platform || !identifier) {
+        return new Response('Invalid variant format (expected platform-identifier)', { status: 400 });
+    }
 
     let finalVersion = version;
     let finalBuild = parseInt(build) || 0;

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 import 'dart:convert';
 import '../plugins/session_plugin.dart';
@@ -784,7 +785,16 @@ class ProfileManager {
       }
 
       try {
-        await transmitLogicalApdu(channel, requestData);
+        final responseData = await transmitLogicalApdu(channel, requestData);
+        if (responseData.isNotEmpty) {
+          final resp = SetNicknameResponse.decode(responseData);
+          _logAsn1Response(resp);
+          if (resp.setNicknameResult != null &&
+              resp.setNicknameResult !=
+                  SetNicknameResponse_setNicknameResult.ok) {
+            throw Exception('RENAME_FAILED:${resp.setNicknameResult?.name}');
+          }
+        }
       } catch (e) {
         if (e is ProactiveRefreshException) {
           await _handleSoftRefresh(channel);
@@ -822,9 +832,8 @@ class ProfileManager {
         final responseData = await transmitLogicalApdu(channel, requestData);
         final resp = DeleteProfileResponse.decode(responseData);
         _logAsn1Response(resp);
-        if (resp.deleteResult != null &&
-            resp.deleteResult != DeleteProfileResponse_deleteResult.ok) {
-          throw Exception('DELETE_FAILED:${resp.deleteResult?.name}');
+        if (resp.deleteResult != DeleteProfileResponse_deleteResult.ok) {
+          throw Exception('DELETE_FAILED:${resp.deleteResult?.name ?? 'null'}');
         }
       } catch (e) {
         if (e is ProactiveRefreshException) {
@@ -2054,17 +2063,20 @@ class ProfileManager {
     final children = root.children;
 
     // Segment 1: Tag and length fields of the BoundProfilePackage TLV plus the initialiseSecureChannelRequest TLV
+    final int remainingStartIndex;
     if (children.isNotEmpty && children[0].tag == 0xBF23) {
       final b = BytesBuilder();
       b.add(rootTl);
       b.add(children[0].encodedBytes);
       segments.add(b.toBytes());
+      remainingStartIndex = 1;
     } else {
       segments.add(rootTl);
+      remainingStartIndex = 0;
     }
 
     // Remaining segments based on sequences
-    for (int i = 1; i < children.length; i++) {
+    for (int i = remainingStartIndex; i < children.length; i++) {
       final seq = children[i];
       final seqTl = seq.encodedBytes.sublist(
         0,
@@ -2372,7 +2384,29 @@ class ProfileManager {
     return response.sublist(0, response.length - 2);
   }
 
+  static final Object _inRetryZoneKey = Object();
+
   Future<T> _retrySafeCommand<T>(
+    Future<T> Function() action, {
+    String desc = "command",
+    bool retryAidErrors = true,
+  }) async {
+    // Prevent nested retry amplification (e.g. listProfiles -> _withChannel -> openSession)
+    // from multiplying attempts up to 10x10 = 100.
+    if (Zone.current[_inRetryZoneKey] == true) {
+      return await action();
+    }
+    return runZoned(
+      () => _retrySafeCommandLoop(
+        action,
+        desc: desc,
+        retryAidErrors: retryAidErrors,
+      ),
+      zoneValues: <Object, Object>{_inRetryZoneKey: true},
+    );
+  }
+
+  Future<T> _retrySafeCommandLoop<T>(
     Future<T> Function() action, {
     String desc = "command",
     bool retryAidErrors = true,

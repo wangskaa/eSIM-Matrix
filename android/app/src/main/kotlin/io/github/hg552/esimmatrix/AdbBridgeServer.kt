@@ -247,6 +247,7 @@ private class Apdu(
     companion object {
         fun parse(hex: String): Apdu {
             val clean = hex.trim().replace(" ", "")
+            require(clean.length % 2 == 0) { "APDU hex must have even length: $hex" }
             val bytes = ByteArray(clean.length / 2) {
                 clean.substring(it * 2, it * 2 + 2).toInt(16).toByte()
             }
@@ -259,10 +260,12 @@ private class Apdu(
             if (bytes.size == 4) return Apdu(cla, ins, p1, p2, 0, "")
             // Byte 4 is the length; what follows, if anything, is the body. A
             // lone length byte with no body is a case-2 Le, which the service
-            // still takes here as p3.
+            // still takes here as p3. For Case-4 APDUs (Lc + data + trailing Le),
+            // slice only the Lc data bytes so RIL does not reject mismatched length.
             val p3 = bytes[4].toInt() and 0xFF
             val data = if (bytes.size > 5) {
-                bytes.copyOfRange(5, bytes.size).joinToString("") { "%02X".format(it) }
+                val dataEnd = if (p3 > 0 && bytes.size >= 5 + p3) 5 + p3 else bytes.size
+                bytes.copyOfRange(5, dataEnd).joinToString("") { "%02X".format(it) }
             } else {
                 ""
             }

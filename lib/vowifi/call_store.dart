@@ -248,7 +248,7 @@ class VoWifiCallStore {
     Transaction tx,
     Map<String, Object?> row,
   ) async {
-    final ended = _date(row['last_seen_at'])!;
+    final ended = _date(row['last_seen_at']) ?? DateTime.now().toUtc();
     await tx.update(
       'vowifi_calls',
       {

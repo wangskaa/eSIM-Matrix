@@ -92,8 +92,7 @@ private object OmapiProcessArmRegistry {
                 }
                         ?: return true
         return try {
-            latch.await()
-            true
+            latch.await(10_000L, java.util.concurrent.TimeUnit.MILLISECONDS)
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
             false

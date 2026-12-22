@@ -45,7 +45,7 @@ try {
         throw "Installer script not found: $issFile"
     }
     
-    & $InnoSetupPath $issFile
+    & $InnoSetupPath "/DAppVersion=$versionName" "/DAppBuildNumber=$buildNumber" $issFile
     
     if ($LASTEXITCODE -ne 0) {
         throw "Inno Setup compilation failed"

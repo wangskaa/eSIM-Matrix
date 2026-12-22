@@ -14,6 +14,7 @@ import android.widget.TextView
 import androidx.annotation.DrawableRes
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.graphics.Insets
+import androidx.core.os.BundleCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -197,7 +198,8 @@ class MainActivity : AppCompatActivity(), NBridgeBackend.Listener {
         if (!result.getBoolean(NBridgeContract.RESULT_OK, false)) {
             return emptyList()
         }
-        val bundles = result.getParcelableArrayList<Bundle>(
+        val bundles = BundleCompat.getParcelableArrayList(
+            result,
             NBridgeContract.RESULT_ACTIVE_CONNECTIONS,
             Bundle::class.java,
         ) ?: return emptyList()

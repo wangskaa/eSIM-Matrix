@@ -27,6 +27,25 @@ class DatabaseTransferService {
       throw UnsupportedError('Database file export is not supported on web.');
     }
 
+    // Prefer atomic VACUUM INTO (SQLite >= 3.27) so concurrent writes cannot
+    // race between WAL checkpoint and file read. Fall back to checkpoint +
+    // exclusive read on older Android 9 (SQLite 3.22) devices.
+    final tempDir = await Directory.systemTemp.createTemp('esim_matrix_snap_');
+    final snapshotFile = File('${tempDir.path}/snapshot.db');
+    try {
+      final escapedPath = snapshotFile.path.replaceAll("'", "''");
+      await database.execute("VACUUM INTO '$escapedPath'");
+      return await snapshotFile.readAsBytes();
+    } on DatabaseException {
+      // Fall through to legacy WAL checkpoint path for SQLite < 3.27.
+    } finally {
+      try {
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      } catch (_) {}
+    }
+
     final checkpoint = await database.rawQuery('PRAGMA wal_checkpoint(FULL)');
     if (checkpoint.isNotEmpty) {
       final busy = checkpoint.first['busy'];

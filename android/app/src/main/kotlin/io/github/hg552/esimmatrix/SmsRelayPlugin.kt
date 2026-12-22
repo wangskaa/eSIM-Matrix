@@ -472,8 +472,13 @@ class SmsRelayPlugin :
             result.error("unsupported", "SMS relay is not included in this app variant", null)
             return
         }
+        val ctx = appContext
+        if (ctx == null) {
+            result.error("settings_unavailable", "App context unavailable", null)
+            return
+        }
         val settings = try {
-            SmsRelayStore.load(appContext!!)
+            SmsRelayStore.load(ctx)
         } catch (_: Exception) {
             result.error("settings_unavailable", "SMS relay settings could not be read", null)
             return
@@ -490,7 +495,7 @@ class SmsRelayPlugin :
                 try {
                     TelegramBotClient.sendTestMessage(token, chatId)
                     SmsRelayStore.recordDelivery(
-                        appContext!!,
+                        ctx,
                         delivered = true,
                         sender = "eSIM-Matrix 测试",
                         body = "这是一条来自 eSIM-Matrix 的 Telegram 转发连通性测试消息。",
@@ -517,8 +522,13 @@ class SmsRelayPlugin :
             result.error("unsupported", "SMS relay is not included in this app variant", null)
             return
         }
+        val ctx = appContext
+        if (ctx == null) {
+            result.error("settings_unavailable", "App context unavailable", null)
+            return
+        }
         val settings = try {
-            SmsRelayStore.load(appContext!!)
+            SmsRelayStore.load(ctx)
         } catch (_: Exception) {
             result.error("settings_unavailable", "SMS relay settings could not be read", null)
             return
@@ -545,7 +555,7 @@ class SmsRelayPlugin :
                     )
                     if (err == null) {
                         SmsRelayStore.recordDelivery(
-                            appContext!!,
+                            ctx,
                             delivered = true,
                             sender = "eSIM-Matrix 验证通道",
                             body = "这是一条来自 eSIM-Matrix 的 CF Worker 隧道测试消息。",
@@ -570,8 +580,13 @@ class SmsRelayPlugin :
             result.error("unsupported", "SMS relay is not included in this app variant", null)
             return
         }
+        val ctx = appContext
+        if (ctx == null) {
+            result.error("settings_unavailable", "App context unavailable", null)
+            return
+        }
         val settings = try {
-            SmsRelayStore.load(appContext!!)
+            SmsRelayStore.load(ctx)
         } catch (_: Exception) {
             result.error("settings_unavailable", "SMS relay settings could not be read", null)
             return
@@ -598,7 +613,7 @@ class SmsRelayPlugin :
                     val code = SmsRelayWebhookClient.post(endpoint, token, payload)
                     if (code in 200..299) {
                         SmsRelayStore.recordDelivery(
-                            appContext!!,
+                            ctx,
                             delivered = true,
                             sender = "eSIM-Matrix 测试",
                             body = "这是一条来自 eSIM-Matrix 的 Webhook 连通性测试消息。",

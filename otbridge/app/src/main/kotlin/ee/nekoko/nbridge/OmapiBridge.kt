@@ -16,6 +16,8 @@ import java.util.concurrent.TimeUnit
 @RequiresApi(Build.VERSION_CODES.P)
 class OmapiBridge(private val context: Context) {
     private val serviceTimeoutSeconds = 10L
+    private val serviceLock = Any()
+    @Volatile
     private var seService: SEService? = null
     private val connections = ConcurrentHashMap<String, OmapiConnection>()
 
@@ -49,9 +51,9 @@ class OmapiBridge(private val context: Context) {
             }
     }
 
-    fun openLogicalChannel(slotId: String, aids: List<String>): LogicalOpenResult {
+    fun openLogicalChannel(slotId: String, aids: List<String>, ownerUid: Int = -1): LogicalOpenResult {
         require(aids.isNotEmpty()) { "aids must not be empty" }
-        aids.firstNotNullOfOrNull { aid -> findReusableConnection(slotId, aid) }?.let { reusable ->
+        aids.firstNotNullOfOrNull { aid -> findReusableConnection(slotId, aid, ownerUid) }?.let { reusable ->
             return LogicalOpenResult(
                 connectionId = reusable.connectionId,
                 selectedAid = reusable.aid,
@@ -75,6 +77,7 @@ class OmapiBridge(private val context: Context) {
                         connectionId = connectionId,
                         slotId = slotId,
                         aid = aid,
+                        ownerUid = ownerUid,
                         displayChannelNumber = displayChannelNumber,
                         selectResponse = channel.selectResponse?.toHex(),
                         session = session,
@@ -105,16 +108,16 @@ class OmapiBridge(private val context: Context) {
     fun transmitBasic(slotId: String, apduHex: String, basicAid: String?): String {
         val reader = findReader(slotId.removePrefix("omapi:"))
         val session = reader.openSession()
-        val channel = if (basicAid.isNullOrBlank()) {
-            session.openBasicChannel(null as ByteArray?)
-        } else {
-            session.openBasicChannel(hexToBytes(basicAid))
-        } ?: throw IllegalStateException("Failed to open OMAPI basic channel")
-
+        var channel: Channel? = null
         return try {
+            channel = if (basicAid.isNullOrBlank()) {
+                session.openBasicChannel(null as ByteArray?)
+            } else {
+                session.openBasicChannel(hexToBytes(basicAid))
+            } ?: throw IllegalStateException("Failed to open OMAPI basic channel")
             channel.transmit(hexToBytes(apduHex)).toHex()
         } finally {
-            runCatching { channel.close() }
+            runCatching { channel?.close() }
             runCatching { session.close() }
         }
     }
@@ -144,20 +147,31 @@ class OmapiBridge(private val context: Context) {
     }
 
     private fun ensureService(): SEService {
-        val existing = seService
-        if (existing != null && existing.isConnected) {
-            return existing
+        val fast = seService
+        if (fast != null && fast.isConnected) {
+            return fast
         }
+        synchronized(serviceLock) {
+            val existing = seService
+            if (existing != null && existing.isConnected) {
+                return existing
+            }
+            if (existing != null) {
+                runCatching { existing.shutdown() }
+                seService = null
+            }
 
-        val latch = CountDownLatch(1)
-        val service = SEService(context, { runnable -> runnable.run() }) {
-            latch.countDown()
+            val latch = CountDownLatch(1)
+            val service = SEService(context, { runnable -> runnable.run() }) {
+                latch.countDown()
+            }
+            if (!latch.await(serviceTimeoutSeconds, TimeUnit.SECONDS) || !service.isConnected) {
+                runCatching { service.shutdown() }
+                throw IllegalStateException("SEService connection timeout")
+            }
+            seService = service
+            return service
         }
-        if (!latch.await(serviceTimeoutSeconds, TimeUnit.SECONDS) || !service.isConnected) {
-            throw IllegalStateException("SEService connection timeout")
-        }
-        seService = service
-        return service
     }
 
     private fun resolveChannelNumber(channel: Channel): Int {
@@ -175,9 +189,10 @@ class OmapiBridge(private val context: Context) {
         throw IllegalStateException("All OMAPI display channel slots are in use")
     }
 
-    private fun findReusableConnection(slotId: String, aid: String): OmapiConnection? {
+    private fun findReusableConnection(slotId: String, aid: String, ownerUid: Int): OmapiConnection? {
         return connections.values.firstOrNull { connection ->
             connection.slotId == slotId &&
+                connection.ownerUid == ownerUid &&
                 connection.aid.equals(aid, ignoreCase = true)
         }
     }
@@ -186,6 +201,7 @@ class OmapiBridge(private val context: Context) {
         val connectionId: String,
         val slotId: String,
         val aid: String,
+        val ownerUid: Int,
         val displayChannelNumber: Int,
         val selectResponse: String?,
         val session: Session,

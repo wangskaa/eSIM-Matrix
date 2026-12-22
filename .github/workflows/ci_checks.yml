@@ -1,0 +1,125 @@
+name: CI Quality & Test Suite
+
+on:
+  pull_request:
+    branches: [main, release]
+  push:
+    branches: [main, 'wsk/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FLUTTER_VERSION: '3.47.2'
+
+jobs:
+  scripts-and-l10n:
+    name: Scripts, L10n & Edge Syntax Checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Check localization consistency
+        run: python3 scripts/check_l10n.py
+
+      - name: Run Python release & script unit tests
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s test_release -v
+          python3 -m unittest discover -s test/scripts -v
+
+      - name: Check Cloudflare Tunnel worker & updater script syntax
+        run: |
+          set -euo pipefail
+          node --check cloudflare-tunnel/worker.js
+          node --check scripts/publish_update_feed.mjs
+          node --test test/scripts/*.test.mjs
+
+  dart-tests:
+    name: Flutter Analyze & Dart Unit Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Flutter ${{ env.FLUTTER_VERSION }}
+        uses: subosito/flutter-action@e938fdf56512cc96ef2f93601a5a40bde3801046 # v2.18.0
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Cache Dart pub dependencies
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ~/.pub-cache
+          key: pub-cache-${{ env.FLUTTER_VERSION }}-${{ hashFiles('pubspec.lock') }}
+          restore-keys: |
+            pub-cache-${{ env.FLUTTER_VERSION }}-
+
+      - name: Analyze and run full Dart test suite
+        run: |
+          set -euo pipefail
+          flutter pub get
+          dart analyze
+          flutter test
+
+  kotlin-unit-tests:
+    name: Android & OTBridge Kotlin Unit Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.1
+        with:
+          distribution: zulu
+          java-version: '17'
+          cache: gradle
+
+      - name: Set up Flutter ${{ env.FLUTTER_VERSION }}
+        uses: subosito/flutter-action@e938fdf56512cc96ef2f93601a5a40bde3801046 # v2.18.0
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Install Android SDK 36 & Build-Tools 36.0.0
+        run: |
+          set -euo pipefail
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" 'platforms;android-36' 'build-tools;36.0.0'
+
+      - name: Run OTBridge unit tests
+        run: |
+          set -euo pipefail
+          cd otbridge
+          chmod +x gradlew
+          ./gradlew :app:testReleaseUnitTest --no-daemon
+
+      - name: Run Android app unit tests
+        run: |
+          set -euo pipefail
+          flutter pub get
+          FLUTTER_SDK="$(dirname "$(dirname "$(command -v flutter)")")"
+          printf 'sdk.dir=%s\nflutter.sdk=%s\n' "$ANDROID_HOME" "$FLUTTER_SDK" > android/local.properties
+          cd android
+          chmod +x gradlew
+          ./gradlew :app:testMReleaseUnitTest --no-daemon -x compileFlutterBuildMRelease -x mergeMReleaseAssets

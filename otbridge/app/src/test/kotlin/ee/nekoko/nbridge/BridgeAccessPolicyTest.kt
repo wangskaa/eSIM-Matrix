@@ -39,6 +39,8 @@ class BridgeAccessPolicyTest {
         policy.enforceOwner(10050, "omapi:app")
         policy.enforceOwner(0, "omapi:app")
         assertThrows(SecurityException::class.java) { policy.enforceOwner(2000, "omapi:app") }
+        assertThrows(SecurityException::class.java) { policy.recordOwner("omapi:app", 2000) }
+        assertThrows(SecurityException::class.java) { policy.recordOwner("omapi:app", 10052) }
         assertThrows(SecurityException::class.java) { policy.enforceOwner(10051, "unknown") }
     }
 }

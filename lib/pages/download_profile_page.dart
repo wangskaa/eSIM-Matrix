@@ -933,7 +933,7 @@ class _DownloadProfilePageState extends State<DownloadProfilePage> {
           onProgress: (sent, total) {
             if (mounted) {
               setState(() {
-                _progress = sent / total;
+                _progress = total > 0 ? (sent / total).clamp(0.0, 1.0) : 0.0;
                 _statusMessage = AppLocalizations.of(context)!.installing(sent, total);
               });
             }
@@ -1554,10 +1554,13 @@ class _DownloadProfilePageState extends State<DownloadProfilePage> {
            // For mobile platforms and macOS, try mobile_scanner first
            try {
               final controller = ms.MobileScannerController();
-              final capture = await controller.analyzeImage(path);
-              await controller.dispose();
-              if (capture != null && capture.barcodes.isNotEmpty) {
-                 code = capture.barcodes.first.rawValue;
+              try {
+                final capture = await controller.analyzeImage(path);
+                if (capture != null && capture.barcodes.isNotEmpty) {
+                   code = capture.barcodes.first.rawValue;
+                }
+              } finally {
+                await controller.dispose();
               }
            } catch (e) {
               _log.warning("mobile_scanner analyzeImage failed: $e");
@@ -1593,19 +1596,6 @@ class _DownloadProfilePageState extends State<DownloadProfilePage> {
   }
 
   Widget _buildPreview(BuildContext context) {
-    // Debug logging
-    _log.info("=== METADATA PREVIEW DEBUG ===");
-    _log.info("ICCID (raw bytes): ${_metadata?.iccid != null ? HexUtils.bytesToHex(_metadata!.iccid!) : 'null'}");
-    _log.info("Profile Name: ${_metadata?.profileName}");
-    _log.info("Service Provider Name: ${_metadata?.serviceProviderName}");
-    _log.info("Profile Class: ${_metadata?.profileClass}");
-    _log.info("Icon Type: ${_metadata?.iconType}");
-    _log.info("Icon (bytes): ${_metadata?.icon != null ? '${_metadata!.icon!.length} bytes' : 'null'}");
-    _log.info("Profile Policy Rules: ${_metadata?.profilePolicyRules}");
-    _log.info("Profile Owner: ${_metadata?.profileOwner}");
-    _log.info("Profile Metadata: $_metadata");
-    _log.info("==============================");
-    
     // Show metadata
     final l10n = AppLocalizations.of(context)!;
     final iccidHex = _metadata?.iccid != null ? HexUtils.swapNibbles(HexUtils.bytesToHex(_metadata!.iccid!)) : l10n.unavailable;
@@ -2196,7 +2186,7 @@ class _DownloadProfilePageState extends State<DownloadProfilePage> {
         Navigator.pop(context, true);
       }
     } catch (e) {
-      setState(() => _error = e.toString());
+      if (mounted) setState(() => _error = e.toString());
     } finally {
       if (mounted) setState(() => _isLoading = false);
     }
@@ -2205,44 +2195,52 @@ class _DownloadProfilePageState extends State<DownloadProfilePage> {
   void _handleRename() async {
     if (_installedIccid == null) return;
     final controller = TextEditingController(text: _metadata?.profileName);
-    
-    final newName = await showGeneralDialog<String>(
-      context: context,
-      barrierDismissible: true,
-      barrierLabel: "Dismiss",
-      transitionDuration: const Duration(milliseconds: 200),
-      pageBuilder: (context, anim1, anim2) {
-        return SimpleDialogContainer(
-          title: AppLocalizations.of(context)!.renameProfile,
-          secondaryActionLabel: AppLocalizations.of(context)!.cancel,
-          primaryActionLabel: AppLocalizations.of(context)!.rename,
-          onPrimaryAction: () => Navigator.pop(context, controller.text),
-          child: Padding(
-            padding: const EdgeInsets.all(24),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Text(
-                  AppLocalizations.of(context)!.enterNewProfileName,
-                  style: TextStyle(fontSize: 14, color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.6)),
-                ),
-                const SizedBox(height: 24),
-                TextField(
-                  controller: controller,
-                  autofocus: true,
-                  decoration: InputDecoration(
-                    labelText: AppLocalizations.of(context)!.profileName,
-                    hintText: AppLocalizations.of(context)!.profileNameHint,
+    String? newName;
+    try {
+      newName = await showGeneralDialog<String>(
+        context: context,
+        barrierDismissible: true,
+        barrierLabel: "Dismiss",
+        transitionDuration: const Duration(milliseconds: 200),
+        pageBuilder: (context, anim1, anim2) {
+          return SimpleDialogContainer(
+            title: AppLocalizations.of(context)!.renameProfile,
+            secondaryActionLabel: AppLocalizations.of(context)!.cancel,
+            primaryActionLabel: AppLocalizations.of(context)!.rename,
+            onPrimaryAction: () => Navigator.pop(context, controller.text),
+            child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    AppLocalizations.of(context)!.enterNewProfileName,
+                    style: TextStyle(fontSize: 14, color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.6)),
                   ),
-                ),
-              ],
+                  const SizedBox(height: 24),
+                  TextField(
+                    controller: controller,
+                    autofocus: true,
+                    decoration: InputDecoration(
+                      labelText: AppLocalizations.of(context)!.profileName,
+                      hintText: AppLocalizations.of(context)!.profileNameHint,
+                    ),
+                  ),
+                ],
+              ),
             ),
-          ),
-        );
-      },
-    );
+          );
+        },
+      );
+    } finally {
+      Future<void>.delayed(
+        const Duration(milliseconds: 350),
+        controller.dispose,
+      );
+    }
 
+    if (!mounted) return;
     if (newName != null && newName.isNotEmpty) {
       setState(() {
         _isLoading = true;
@@ -2256,7 +2254,7 @@ class _DownloadProfilePageState extends State<DownloadProfilePage> {
           Navigator.pop(context, true);
         }
       } catch (e) {
-        setState(() => _error = e.toString());
+        if (mounted) setState(() => _error = e.toString());
       } finally {
         if (mounted) setState(() => _isLoading = false);
       }

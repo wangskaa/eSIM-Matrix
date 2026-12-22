@@ -81,6 +81,7 @@ class _ProxyConsolePageState extends State<ProxyConsolePage> {
   @override
   void dispose() {
     AppSettings().removeListener(_syncFromSettings);
+    _service.close();
     _urlController.dispose();
     _secretController.dispose();
     _groupController.dispose();

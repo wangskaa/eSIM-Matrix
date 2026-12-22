@@ -90,7 +90,7 @@ class ThkPlugin extends ProfilePlugin {
             jsonEncode(json),
             DateTime.now().add(const Duration(days: 1)).millisecondsSinceEpoch,
           );
-          CardStatusCache().invalidate(cacheKey);
+          CardStatusCache().updateCache(cacheKey, json);
         }
       }
     } catch (e) {

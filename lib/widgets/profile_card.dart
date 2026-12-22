@@ -84,10 +84,9 @@ class ProfileCard extends StatelessWidget {
           duration: const Duration(milliseconds: 300),
           child: ClipRRect(
             borderRadius: BorderRadius.circular(20),
-            child: ExcludeSemantics(
-              child: Material(
-                key: cardKey,
-                color: Colors.transparent,
+            child: Material(
+              key: cardKey,
+              color: Colors.transparent,
                 child: InkWell(
                   onTap: onMenu,
                   onLongPress: onMenu,
@@ -266,8 +265,7 @@ class ProfileCard extends StatelessWidget {
               ),
             ),
           ),
-        ),
-      );
+        );
 
     if (!glass) {
       return Container(

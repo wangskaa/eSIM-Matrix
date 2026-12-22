@@ -121,13 +121,15 @@ class VowifiPlugin extends ProfilePlugin {
     final done = ValueNotifier<bool>(false);
     final title = ValueNotifier<String>('Loading current SIM to VoWiFi');
     final scrollController = ScrollController();
+    var dialogClosed = false;
 
     void appendLog(String line) {
+      if (dialogClosed) return;
       logs.value = <String>[...logs.value, line];
     }
 
     void scrollToBottom() {
-      if (!scrollController.hasClients) {
+      if (dialogClosed || !scrollController.hasClients) {
         return;
       }
       scrollController.animateTo(
@@ -137,11 +139,13 @@ class VowifiPlugin extends ProfilePlugin {
       );
     }
 
-    logs.addListener(() {
+    void onLogsChanged() {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         scrollToBottom();
       });
-    });
+    }
+
+    logs.addListener(onLogsChanged);
 
     unawaited(
       showDialog<void>(
@@ -210,7 +214,14 @@ class VowifiPlugin extends ProfilePlugin {
             ],
           );
         },
-      ).whenComplete(scrollController.dispose),
+      ).whenComplete(() {
+        dialogClosed = true;
+        logs.removeListener(onLogsChanged);
+        scrollController.dispose();
+        logs.dispose();
+        done.dispose();
+        title.dispose();
+      }),
     );
 
     try {
@@ -221,9 +232,11 @@ class VowifiPlugin extends ProfilePlugin {
         activeProfile: activeProfile,
         onLog: appendLog,
       );
-      title.value = 'VoWiFi load complete';
-      appendLog('Session created successfully.');
-      done.value = true;
+      if (!dialogClosed) {
+        title.value = 'VoWiFi load complete';
+        appendLog('Session created successfully.');
+        done.value = true;
+      }
       if (!context.mounted) {
         return;
       }
@@ -233,12 +246,14 @@ class VowifiPlugin extends ProfilePlugin {
         ),
       );
     } catch (error) {
+      if (!dialogClosed) {
+        title.value = 'VoWiFi load failed';
+        appendLog('ERROR: $error');
+        done.value = true;
+      }
       if (!context.mounted) {
         return;
       }
-      title.value = 'VoWiFi load failed';
-      appendLog('ERROR: $error');
-      done.value = true;
       ScaffoldMessenger.of(
         context,
       ).showSnackBar(SnackBar(content: Text('VoWiFi load failed: $error')));

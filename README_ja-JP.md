@@ -34,9 +34,8 @@ NekokoLPA2 は、複数のカードリーダーと高度なプロファイル管
 
 ## ライセンス
 
-プロプライエタリ - コードベースが複雑化していることや開発中のため、現時点ではソースコードを公開していません。<br>
-今後数カ月後以内にオープンソースに移行予定です。
+[MIT License](./LICENSE) — 本プロジェクトは [iebb/NekokoLPA2](https://github.com/iebb/NekokoLPA2) をベースとしたオープンソースプロジェクト（eSIM-Matrix）です。
 
 ---
 
-© 2026 Nekoko. All rights reserved.
+© 2026 eSIM-Matrix Contributors. Licensed under the MIT License.

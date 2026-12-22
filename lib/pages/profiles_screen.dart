@@ -4478,8 +4478,14 @@ class _ProfilesScreenState extends State<ProfilesScreen>
           ),
         );
       },
+    ).whenComplete(
+      () => Future<void>.delayed(
+        const Duration(milliseconds: 350),
+        nameController.dispose,
+      ),
     );
 
+    if (!mounted) return;
     if (result == null || result == parsed.name) return;
 
     final fullNickname = ProfileTagUtils.format(result, parsed.tags);
@@ -4711,10 +4717,19 @@ class _ProfilesScreenState extends State<ProfilesScreen>
         targetWidth: 256,
         targetHeight: 256,
       );
-      final frame = await codec.getNextFrame();
-      final resizedData = await frame.image.toByteData(
-        format: ImageByteFormat.png,
-      );
+      ByteData? resizedData;
+      try {
+        final frame = await codec.getNextFrame();
+        try {
+          resizedData = await frame.image.toByteData(
+            format: ImageByteFormat.png,
+          );
+        } finally {
+          frame.image.dispose();
+        }
+      } finally {
+        codec.dispose();
+      }
 
       if (resizedData == null) {
         if (mounted) {
@@ -4974,6 +4989,8 @@ class _ProfilesScreenState extends State<ProfilesScreen>
         final theme = Theme.of(context);
         return SimpleDialogContainer(
           title: title,
+          isPrimaryDestructive: isDestructive && !swapButtons,
+          isSecondaryDestructive: isDestructive && swapButtons,
           secondaryActionLabel: showCancel
               ? (swapButtons
                     ? confirmLabel
@@ -5344,7 +5361,7 @@ class _ProfilesScreenState extends State<ProfilesScreen>
   Future<void> _showRemoteReaderMenu() async {
     _log.info("_showRemoteReaderMenu called");
     final hasRemotes = AppSettings().remoCardUrls.isNotEmpty;
-    _log.info("hasRemotes: $hasRemotes, URLs: ${AppSettings().remoCardUrls}");
+    _log.info("hasRemotes: $hasRemotes, count: ${AppSettings().remoCardUrls.length}");
 
     final result = await AdaptiveContextMenu.show<String>(
       context: context,

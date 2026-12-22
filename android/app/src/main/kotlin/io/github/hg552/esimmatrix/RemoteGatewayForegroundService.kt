@@ -98,11 +98,17 @@ internal class RemoteGatewayForegroundService : Service() {
     }
 
     private fun initSmsInboxObserver() {
-        seedLatestSmsId()
+        if (!inboxScanner.isShutdown) {
+            runCatching { inboxScanner.execute { seedLatestSmsId() } }
+        }
         val observer = object : ContentObserver(mainHandler) {
             override fun onChange(selfChange: Boolean) {
                 // Delay 700ms so normal SMS_RECEIVED broadcasts record first without racing.
-                inboxScanner.schedule({ scanNewInboxSms() }, 700L, TimeUnit.MILLISECONDS)
+                if (!inboxScanner.isShutdown) {
+                    runCatching {
+                        inboxScanner.schedule({ scanNewInboxSms() }, 700L, TimeUnit.MILLISECONDS)
+                    }
+                }
             }
         }
         try {
@@ -115,7 +121,11 @@ internal class RemoteGatewayForegroundService : Service() {
         // this may run repeatedly; replace the fallback poller instead of adding
         // another 3-second scan each time.
         inboxPollTask?.cancel(false)
-        inboxPollTask = inboxScanner.scheduleWithFixedDelay({ scanNewInboxSms() }, 3L, 3L, TimeUnit.SECONDS)
+        if (!inboxScanner.isShutdown) {
+            inboxPollTask = runCatching {
+                inboxScanner.scheduleWithFixedDelay({ scanNewInboxSms() }, 3L, 3L, TimeUnit.SECONDS)
+            }.getOrNull()
+        }
     }
 
     private fun hasReadSmsPermission(): Boolean =

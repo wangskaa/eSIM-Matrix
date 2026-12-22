@@ -160,8 +160,24 @@ class NetworkStatusPlugin :
                                 val p = ProcessBuilder("su", "-c", script)
                                     .redirectErrorStream(true)
                                     .start()
-                                p.waitFor(5, java.util.concurrent.TimeUnit.SECONDS)
-                                kicked = p.exitValue() == 0
+                                try {
+                                    runCatching { p.outputStream.close() }
+                                    val drain = Thread {
+                                        runCatching { p.inputStream.use { it.readBytes() } }
+                                    }.apply { isDaemon = true; start() }
+                                    val finished = p.waitFor(5, java.util.concurrent.TimeUnit.SECONDS)
+                                    if (!finished) {
+                                        p.destroyForcibly()
+                                        kicked = false
+                                    } else {
+                                        kicked = p.exitValue() == 0
+                                    }
+                                    drain.join(200)
+                                } finally {
+                                    runCatching { p.inputStream.close() }
+                                    runCatching { p.errorStream.close() }
+                                    runCatching { p.outputStream.close() }
+                                }
                             }
                         }
                     }
@@ -192,6 +208,7 @@ class NetworkStatusPlugin :
         methodChannel = null
         eventChannel = null
         appContext = null
+        kickExecutor.shutdown()
     }
 
     private fun isSupported(context: Context?): Boolean {

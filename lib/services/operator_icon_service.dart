@@ -282,13 +282,43 @@ class OperatorIconService {
         host == 'localhost' ||
         host.endsWith('.localhost') ||
         host.endsWith('.local') ||
+        host == '::' ||
         host == '::1' ||
-        host == '0:0:0:0:0:0:0:1' ||
-        host.startsWith('fe80:') ||
-        host.startsWith('fc') ||
-        host.startsWith('fd')) {
+        host == '0:0:0:0:0:0:0:0' ||
+        host == '0:0:0:0:0:0:0:1') {
       return true;
     }
+    if (host.contains(':')) {
+      // IPv6 private/link-local/unspecified/IPv4-mapped ranges (only check when IPv6,
+      // so public domains starting with "fc"/"fd" like fdroid.org are not blocked).
+      if (host.startsWith('fe80:') ||
+          host.startsWith('fe9') ||
+          host.startsWith('fea') ||
+          host.startsWith('feb') ||
+          host.startsWith('fc') ||
+          host.startsWith('fd')) {
+        return true;
+      }
+      if (host.startsWith('::ffff:')) {
+        final mapped = host.substring(7);
+        if (_isPrivateIPv4(mapped)) return true;
+        // Hex-encoded IPv4-mapped IPv6 (e.g. ::ffff:7f00:1)
+        final hexParts = mapped.split(':');
+        if (hexParts.length == 2) {
+          final hi = int.tryParse(hexParts[0], radix: 16);
+          final lo = int.tryParse(hexParts[1], radix: 16);
+          if (hi != null && lo != null) {
+            final dotted = '${(hi >> 8) & 0xFF}.${hi & 0xFF}.${(lo >> 8) & 0xFF}.${lo & 0xFF}';
+            if (_isPrivateIPv4(dotted)) return true;
+          }
+        }
+      }
+      return false;
+    }
+    return _isPrivateIPv4(host);
+  }
+
+  static bool _isPrivateIPv4(String host) {
     final parts = host.split('.');
     if (parts.length == 4) {
       final octets = parts.map(int.tryParse).toList(growable: false);

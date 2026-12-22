@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Looper
 import android.os.Parcelable
 import android.os.Build
 import java.lang.reflect.InvocationTargetException
@@ -15,6 +16,7 @@ import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 
 class NBridgePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
+    @Volatile
     private var context: Context? = null
     private var methodChannel: MethodChannel? = null
     private var backgroundThread: HandlerThread? = null
@@ -23,6 +25,7 @@ class NBridgePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     companion object {
         private const val CHANNEL_NAME = "ee.nekoko.nbridge_plugin"
         private const val DEFAULT_AUTHORITY = "ee.nekoko.nbridge.provider"
+        private const val EXPECTED_OTBRIDGE_PACKAGE = "ee.nekoko.nbridge"
     }
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
@@ -99,9 +102,9 @@ class NBridgePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                         else -> throw IllegalArgumentException("Unknown method ${call.method}")
                     }
 
-                Handler(context?.mainLooper ?: return@post).post { result.success(response) }
+                Handler(Looper.getMainLooper()).post { result.success(response) }
             } catch (t: Throwable) {
-                Handler(context?.mainLooper ?: return@post).post {
+                Handler(Looper.getMainLooper()).post {
                     val root = t.rootCause()
                     result.error("ERROR", root.readableMessage(), root.stackTraceToString())
                 }
@@ -113,10 +116,12 @@ class NBridgePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         // The non-root Nexus flavor must not consume the privileged OTBridge provider.
         if (BuildConfig.FLAVOR == "nexus") return false
         val appContext = context ?: return false
-        return appContext.packageManager.resolveContentProvider(
-            authority ?: DEFAULT_AUTHORITY,
-            0,
-        ) != null
+        val targetAuthority = authority ?: DEFAULT_AUTHORITY
+        val info = appContext.packageManager.resolveContentProvider(targetAuthority, 0) ?: return false
+        if (targetAuthority == DEFAULT_AUTHORITY && info.packageName != EXPECTED_OTBRIDGE_PACKAGE) {
+            return false
+        }
+        return true
     }
 
     private fun isRooted(): Boolean {

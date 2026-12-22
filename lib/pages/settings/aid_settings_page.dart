@@ -15,6 +15,12 @@ class AidSettingsPage extends StatefulWidget {
 class _AidSettingsPageState extends State<AidSettingsPage> {
   final _addController = TextEditingController();
 
+  @override
+  void dispose() {
+    _addController.dispose();
+    super.dispose();
+  }
+
   Future<void> _addAid() async {
     final text = _addController.text.trim();
     if (text.isEmpty) return;
@@ -40,6 +46,7 @@ class _AidSettingsPageState extends State<AidSettingsPage> {
       await settings.setAids(newAids);
     }
 
+    if (!mounted) return;
     _addController.clear();
     setState(() {}); // refresh UI
   }
@@ -49,6 +56,7 @@ class _AidSettingsPageState extends State<AidSettingsPage> {
     final newAids = List<String>.from(settings.aids);
     newAids.removeAt(index);
     await settings.setAids(newAids);
+    if (!mounted) return;
     setState(() {});
   }
 
@@ -63,6 +71,7 @@ class _AidSettingsPageState extends State<AidSettingsPage> {
       "A0000005591010FFFFFFFF8900000177",
     ];
     await settings.setAids(defaults);
+    if (!mounted) return;
     setState(() {});
 
     if (mounted) {

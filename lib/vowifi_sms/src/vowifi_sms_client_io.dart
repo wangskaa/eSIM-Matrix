@@ -121,6 +121,14 @@ class VowifiSmsClient {
 
       await _performRegister();
     } catch (error) {
+      final sub = _socketSubscription;
+      _socketSubscription = null;
+      await sub?.cancel();
+      final conn = _connection;
+      _connection = null;
+      try {
+        await conn?.close();
+      } catch (_) {}
       _emitState(VowifiSmsConnectionState.error, error: error.toString());
       rethrow;
     }

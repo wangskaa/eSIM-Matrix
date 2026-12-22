@@ -165,43 +165,90 @@ class _ProxyNodePickerDialogState extends State<ProxyNodePickerDialog> {
         ? widget.iccid.substring(widget.iccid.length - 4)
         : widget.iccid;
 
-    Widget dialogChild = AlertDialog(
-      backgroundColor: isGlass ? glassBg : null,
-      surfaceTintColor: isGlass ? Colors.transparent : null,
+    final bodyContent = Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          '${widget.profileName}  ·  ICCID 尾号 $suffix',
+          style: const TextStyle(fontWeight: FontWeight.w600),
+        ),
+        const SizedBox(height: 6),
+        Text(
+          '切到这张卡时，自动把策略组【${widget.settings.proxyTargetGroup}】切到你选的节点。',
+          style: TextStyle(
+            fontSize: 12,
+            color: theme.colorScheme.onSurfaceVariant,
+          ),
+        ),
+        const SizedBox(height: 12),
+        SizedBox(
+          height: 280,
+          child: _loading
+              ? const Center(child: CircularProgressIndicator())
+              : (_manualMode
+                    ? _manualEditor(
+                        _loadFailed
+                            ? '控制器未连接或策略组为空，可手动输入节点名：'
+                            : '手动输入节点名（留空 = 自动匹配）：',
+                      )
+                    : _nodeList()),
+        ),
+      ],
+    );
+
+    if (isGlass) {
+      return Dialog(
+        backgroundColor: Colors.transparent,
+        elevation: 0,
+        insetPadding: const EdgeInsets.symmetric(horizontal: 24, vertical: 24),
+        child: GlassSurface(
+          radius: 24,
+          child: Container(
+            width: 440,
+            padding: const EdgeInsets.fromLTRB(24, 24, 24, 16),
+            decoration: BoxDecoration(
+              color: glassBg,
+              borderRadius: BorderRadius.circular(24),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  '指定代理节点',
+                  style: theme.textTheme.headlineSmall,
+                ),
+                const SizedBox(height: 16),
+                bodyContent,
+                const SizedBox(height: 16),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.end,
+                  children: [
+                    TextButton(
+                      onPressed: () => Navigator.pop(context),
+                      child: const Text('取消'),
+                    ),
+                    const SizedBox(width: 8),
+                    FilledButton(
+                      onPressed: () => Navigator.pop(context, _result()),
+                      child: const Text('保存'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    return AlertDialog(
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
       title: const Text('指定代理节点'),
       content: SizedBox(
         width: double.maxFinite,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              '${widget.profileName}  ·  ICCID 尾号 $suffix',
-              style: const TextStyle(fontWeight: FontWeight.w600),
-            ),
-            const SizedBox(height: 6),
-            Text(
-              '切到这张卡时，自动把策略组【${widget.settings.proxyTargetGroup}】切到你选的节点。',
-              style: TextStyle(
-                fontSize: 12,
-                color: theme.colorScheme.onSurfaceVariant,
-              ),
-            ),
-            const SizedBox(height: 12),
-            SizedBox(
-              height: 280,
-              child: _loading
-                  ? const Center(child: CircularProgressIndicator())
-                  : (_manualMode ? _manualEditor(
-                          _loadFailed
-                              ? '控制器未连接或策略组为空，可手动输入节点名：'
-                              : '手动输入节点名（留空 = 自动匹配）：',
-                        )
-                        : _nodeList()),
-            ),
-          ],
-        ),
+        child: bodyContent,
       ),
       actions: [
         TextButton(
@@ -214,13 +261,5 @@ class _ProxyNodePickerDialogState extends State<ProxyNodePickerDialog> {
         ),
       ],
     );
-
-    if (isGlass) {
-      return GlassSurface(
-        radius: 24,
-        child: dialogChild,
-      );
-    }
-    return dialogChild;
   }
 }

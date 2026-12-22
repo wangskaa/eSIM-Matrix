@@ -32,6 +32,7 @@ class CellularDataGuardianPlugin : FlutterPlugin, MethodChannel.MethodCallHandle
         private const val MAX_SHELL_OUTPUT_BYTES = 16 * 1024
     }
 
+    @Volatile
     private var appContext: Context? = null
     private var channel: MethodChannel? = null
 
@@ -51,6 +52,7 @@ class CellularDataGuardianPlugin : FlutterPlugin, MethodChannel.MethodCallHandle
         channel?.setMethodCallHandler(null)
         channel = null
         appContext = null
+        executor.shutdown()
     }
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {

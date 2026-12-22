@@ -218,6 +218,33 @@ class GlassBackdrop extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    if (!isDark) {
+      return Stack(
+        fit: StackFit.expand,
+        children: [
+          const DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: [
+                  Color(0xFFEAF0FF),
+                  Color(0xFFF3ECFF),
+                  Color(0xFFFFEFF7),
+                  Color(0xFFEAF7F8),
+                ],
+                stops: [0, 0.35, 0.7, 1],
+              ),
+            ),
+          ),
+          _blob(Alignment.topLeft, 640, const Color(0xFF6B93FF), 0.24),
+          _blob(const Alignment(1.1, -0.5), 540, const Color(0xFFC57BFF), 0.20),
+          _blob(const Alignment(0.9, 0.95), 580, const Color(0xFF2CD8B4), 0.16),
+          _blob(const Alignment(-0.95, 0.55), 540, const Color(0xFFFF9A76), 0.16),
+        ],
+      );
+    }
     return Stack(
       fit: StackFit.expand,
       children: [

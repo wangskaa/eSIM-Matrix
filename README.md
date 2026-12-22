@@ -392,7 +392,7 @@ curl -X GET "http://127.0.0.1:8787/api/v1/dashboard" \
 curl -X POST "http://127.0.0.1:8787/api/v1/switch" \
      -H "Authorization: Bearer <YOUR_TOKEN>" \
      -H "Content-Type: application/json" \
-     -d '{"iccid": "89012345678901234567", "tempMinutes": 5}'
+     -d '{"profile": "89012345678901234567", "temporaryMinutes": 5}'
 ```
 *触发物理切卡、锁定流量卫士、将 FlClash 策略组切换到对应国家节点、并注入虚拟定位，5 分钟后自动回滚。*
 
@@ -401,7 +401,7 @@ curl -X POST "http://127.0.0.1:8787/api/v1/switch" \
 curl -X POST "http://127.0.0.1:8787/api/v1/proxy/test" \
      -H "Authorization: Bearer <YOUR_TOKEN>" \
      -H "Content-Type: application/json" \
-     -d '{"controllerUrl": "http://127.0.0.1:9090", "secret": "4oeko4rOpcrFtryEOYRtyNmKH0mr7IiG"}'
+     -d '{"controllerUrl": "http://127.0.0.1:9090", "secret": "<YOUR_CLASH_SECRET>"}'
 ```
 *返回代理内核版本、连通状态及所有可用的 Selector 策略组。*
 
@@ -413,16 +413,16 @@ curl -X POST "http://127.0.0.1:8787/api/v1/proxy/switch" \
      -d '{"group": "PROXY", "node": "🇺🇸 美国 01 洛杉矶 BGP"}'
 ```
 
-#### ⑤ 提前切回默认主卡并复原环境 (`POST /api/v1/revert`)
+#### ⑤ 提前切回默认主卡并复原环境 (`POST /api/v1/back`)
 ```bash
-curl -X POST "http://127.0.0.1:8787/api/v1/revert" \
+curl -X POST "http://127.0.0.1:8787/api/v1/back" \
      -H "Authorization: Bearer <YOUR_TOKEN>"
 ```
 *立即中断临时会话，切回默认主卡，并自动快照还原原始代理节点与真实 GPS 定位。*
 
-#### ⑥ 获取短信与验证码记录 (`GET /api/v1/sms`)
+#### ⑥ 获取短信与验证码记录 (`GET /api/v1/sms/history`)
 ```bash
-curl -X GET "http://127.0.0.1:8787/api/v1/sms?limit=10" \
+curl -X GET "http://127.0.0.1:8787/api/v1/sms/history?limit=10" \
      -H "Authorization: Bearer <YOUR_TOKEN>"
 ```
 

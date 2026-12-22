@@ -168,12 +168,12 @@ class SimLinkAdapter extends BaseAdapter implements BleAdapter {
 
   Future<String> _transmit(String apduHex) async {
     apduHex = apduHex.toUpperCase();
-    if (apduHex.length == 10 && apduHex.substring(2).startsWith('c00000')) {
+    if (apduHex.length == 10 && apduHex.substring(2).startsWith('C00000')) {
       int len = int.parse(apduHex.substring(8), radix: 16);
       if (len > 0x4F || len == 0) {
         return await _transmitRaw({
           "cmd": "APDU",
-          "data": "${apduHex.substring(0, 2)}c000004f",
+          "data": "${apduHex.substring(0, 2)}C000004F",
           "action": 1,
         });
       }

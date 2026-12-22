@@ -211,94 +211,100 @@ class VowifiEpdgTunnel {
     outer.readEventsEnabled = true;
     outer.writeEventsEnabled = false;
     final inbox = _DatagramInbox(outer);
-    final local = outer.address;
-    final state = _buildSaInit(config, local, target.address, target.port);
-    onInfo?.call(
-      'IKE_SA_INIT send spi_i=${_hex(state.spiI)} local=${local.address}:0 remote=${target.address.address}:${target.port}',
-    );
-    await _sendDatagram(
-      outer,
-      state.message,
-      target.address,
-      target.port,
-      natt: target.port == 4500,
-      ike: true,
-    );
-    final rawSa = await inbox.readIkeMessage(const Duration(seconds: 10));
-    final sa = _parseSaInitResponse(rawSa, state);
-    final natt = sa.natDetected || target.port == 4500;
-    final remotePort = natt ? 4500 : target.port;
-    onInfo?.call(
-      'sa_init selected=${_transformSummary(sa.selected)} natt=$natt responder=${target.address.address}:$remotePort',
-    );
+    try {
+      final local = outer.address;
+      final state = _buildSaInit(config, local, target.address, target.port);
+      onInfo?.call(
+        'IKE_SA_INIT send spi_i=${_hex(state.spiI)} local=${local.address}:0 remote=${target.address.address}:${target.port}',
+      );
+      await _sendDatagram(
+        outer,
+        state.message,
+        target.address,
+        target.port,
+        natt: target.port == 4500,
+        ike: true,
+      );
+      final rawSa = await inbox.readIkeMessage(const Duration(seconds: 10));
+      final sa = _parseSaInitResponse(rawSa, state);
+      final natt = sa.natDetected || target.port == 4500;
+      final remotePort = natt ? 4500 : target.port;
+      onInfo?.call(
+        'sa_init selected=${_transformSummary(sa.selected)} natt=$natt responder=${target.address.address}:$remotePort',
+      );
 
-    final auth = await _continueIkeAuth(
-      outer: outer,
-      inbox: inbox,
-      remoteAddress: target.address,
-      remotePort: remotePort,
-      natt: natt,
-      bootstrap: sa,
-      config: config,
-      akaProvider: akaProvider,
-      onInfo: onInfo,
-    );
-    final pcscf = auth.pcscf4.isNotEmpty
-        ? auth.pcscf4.first
-        : auth.pcscf6.isNotEmpty
-        ? auth.pcscf6.first
-        : throw StateError('ePDG auth completed without P-CSCF');
-    final localIp = pcscf.type == InternetAddressType.IPv6
-        ? (auth.ip6 ??
-              InternetAddress.tryParse('::') ??
-              InternetAddress.anyIPv6)
-        : (auth.ip4 ??
-              InternetAddress.tryParse('0.0.0.0') ??
-              InternetAddress.anyIPv4);
-    final childKeys = _deriveChildKeys(sa, auth);
-    final localPort = 10000 + Random.secure().nextInt(50000);
-    onInfo?.call(
-      'ePDG bootstrap responder=${target.address.address}:$remotePort local=${localIp.address}:0 spi_i=${_hex(sa.localSpi)} spi_r=${_hex(sa.remoteSpi)} transforms=${_transformSummary(sa.selected)} natt=${sa.natDetected}',
-    );
-    onInfo?.call(
-      'ePDG child_sa spi_i=0x${auth.childSpiI.toRadixString(16).padLeft(8, '0')} spi_r=0x${auth.childSpiR.toRadixString(16).padLeft(8, '0')} transforms=${auth.childSa.length}',
-    );
-    if (auth.ip4 != null) {
-      onInfo?.call('ePDG assigned ip4=${auth.ip4!.address}');
-    }
-    if (auth.ip6 != null) {
-      onInfo?.call('ePDG assigned ip6=${auth.ip6!.address}');
-    }
-    if (auth.pcscf4.isNotEmpty) {
-      onInfo?.call(
-        'ePDG pcscf4=[${auth.pcscf4.map((value) => value.address).join(' ')}]',
+      final auth = await _continueIkeAuth(
+        outer: outer,
+        inbox: inbox,
+        remoteAddress: target.address,
+        remotePort: remotePort,
+        natt: natt,
+        bootstrap: sa,
+        config: config,
+        akaProvider: akaProvider,
+        onInfo: onInfo,
       );
-    }
-    if (auth.pcscf6.isNotEmpty) {
+      final pcscf = auth.pcscf4.isNotEmpty
+          ? auth.pcscf4.first
+          : auth.pcscf6.isNotEmpty
+          ? auth.pcscf6.first
+          : throw StateError('ePDG auth completed without P-CSCF');
+      final localIp = pcscf.type == InternetAddressType.IPv6
+          ? (auth.ip6 ??
+                InternetAddress.tryParse('::') ??
+                InternetAddress.anyIPv6)
+          : (auth.ip4 ??
+                InternetAddress.tryParse('0.0.0.0') ??
+                InternetAddress.anyIPv4);
+      final childKeys = _deriveChildKeys(sa, auth);
+      final localPort = 10000 + Random.secure().nextInt(50000);
       onInfo?.call(
-        'ePDG pcscf6=[${auth.pcscf6.map((value) => value.address).join(' ')}]',
+        'ePDG bootstrap responder=${target.address.address}:$remotePort local=${localIp.address}:0 spi_i=${_hex(sa.localSpi)} spi_r=${_hex(sa.remoteSpi)} transforms=${_transformSummary(sa.selected)} natt=${sa.natDetected}',
       );
+      onInfo?.call(
+        'ePDG child_sa spi_i=0x${auth.childSpiI.toRadixString(16).padLeft(8, '0')} spi_r=0x${auth.childSpiR.toRadixString(16).padLeft(8, '0')} transforms=${auth.childSa.length}',
+      );
+      if (auth.ip4 != null) {
+        onInfo?.call('ePDG assigned ip4=${auth.ip4!.address}');
+      }
+      if (auth.ip6 != null) {
+        onInfo?.call('ePDG assigned ip6=${auth.ip6!.address}');
+      }
+      if (auth.pcscf4.isNotEmpty) {
+        onInfo?.call(
+          'ePDG pcscf4=[${auth.pcscf4.map((value) => value.address).join(' ')}]',
+        );
+      }
+      if (auth.pcscf6.isNotEmpty) {
+        onInfo?.call(
+          'ePDG pcscf6=[${auth.pcscf6.map((value) => value.address).join(' ')}]',
+        );
+      }
+      return VowifiEpdgTunnel._(
+        localAddress: localIp,
+        localPort: localPort,
+        remoteAddress: target.address,
+        remotePort: remotePort,
+        outer: outer,
+        inbox: inbox,
+        natt: natt,
+        spiIn: auth.childSpiI,
+        spiOut: auth.childSpiR,
+        encIn: childKeys.encIn,
+        encOut: childKeys.encOut,
+        integIn: childKeys.integIn,
+        integOut: childKeys.integOut,
+        integLength: childKeys.integLength,
+        integAlgorithm: childKeys.integAlgorithm,
+        pcscfAddress: pcscf,
+        pcscfPort: 5060,
+        onInfo: onInfo,
+      );
+    } catch (_) {
+      await inbox.close();
+      outer.close();
+      rethrow;
     }
-    return VowifiEpdgTunnel._(
-      localAddress: localIp,
-      localPort: localPort,
-      remoteAddress: target.address,
-      remotePort: remotePort,
-      outer: outer,
-      inbox: inbox,
-      natt: natt,
-      spiIn: auth.childSpiI,
-      spiOut: auth.childSpiR,
-      encIn: childKeys.encIn,
-      encOut: childKeys.encOut,
-      integIn: childKeys.integIn,
-      integOut: childKeys.integOut,
-      integLength: childKeys.integLength,
-      integAlgorithm: childKeys.integAlgorithm,
-      pcscfAddress: pcscf,
-      pcscfPort: 5060,
-      onInfo: onInfo,
-    );
   }
 
   Future<void> send(Uint8List payload) async {
@@ -1186,7 +1192,7 @@ _BootstrapState _parseSaInitResponse(Uint8List raw, _InitState state) {
     throw StateError('IKE SPI mismatch');
   }
   var nextPayload = stripped[16];
-  final length = _readU32(stripped, 24);
+  final length = _readU32(stripped, 24).clamp(0, stripped.length);
   var offset = 28;
   Uint8List? nonceR;
   Uint8List? keR;
@@ -1198,11 +1204,17 @@ _BootstrapState _parseSaInitResponse(Uint8List raw, _InitState state) {
     final current = nextPayload;
     nextPayload = stripped[offset];
     final payloadLength = _readU16(stripped, offset + 2);
+    if (payloadLength < 4 || offset + payloadLength > length) {
+      throw StateError('Malformed IKE_SA_INIT payload length: $payloadLength');
+    }
     final body = stripped.sublist(offset + 4, offset + payloadLength);
     switch (current) {
       case _payloadSa:
         selected.addAll(_parseSa(body));
       case _payloadKe:
+        if (body.length < 4) {
+          throw StateError('Truncated IKE KE payload');
+        }
         keR = body.sublist(4);
       case _payloadNonce:
         nonceR = body;
@@ -1518,13 +1530,22 @@ _AuthDecodeState _decryptIkeAuthResponse({
   final ivStart = 32;
   final ivEnd = ivStart + algs.blockSize;
   final cipherEnd = 28 + skLength - algs.integLength;
+  if (cipherEnd < ivEnd || cipherEnd > packet.length) {
+    throw StateError('Malformed IKE_AUTH encrypted payload bounds');
+  }
   final clear = _cbcCrypt(
     false,
     bootstrap.skEr,
     packet.sublist(ivStart, ivEnd),
     packet.sublist(ivEnd, cipherEnd),
   );
+  if (clear.isEmpty) {
+    throw StateError('Empty decrypted IKE_AUTH payload');
+  }
   final padLength = clear[clear.length - 1];
+  if (padLength >= clear.length) {
+    throw StateError('Invalid IKE_AUTH padding length: $padLength');
+  }
   final plain = clear.sublist(0, clear.length - padLength - 1);
   var current = nextInner;
   var offset = 0;
@@ -1540,6 +1561,9 @@ _AuthDecodeState _decryptIkeAuthResponse({
   while (current != 0 && offset + 4 <= plain.length) {
     final next = plain[offset];
     final length = _readU16(plain, offset + 2);
+    if (length < 4 || offset + length > plain.length) {
+      throw StateError('Malformed IKE_AUTH inner payload length: $length');
+    }
     final segment = plain.sublist(offset + 4, offset + length);
     payloads.add(current);
     switch (current) {
@@ -2247,12 +2271,18 @@ _EapPacket _parseEap(Uint8List raw) {
       attributes: <_AkaAttribute>[],
     );
   }
+  if (raw.length < 8) {
+    throw StateError('Truncated EAP-AKA packet (len=${raw.length})');
+  }
   final type = raw[4];
   final subtype = raw[5];
   final attributes = <_AkaAttribute>[];
   var offset = 8;
   while (offset + 4 <= raw.length) {
     final attrLength = raw[offset + 1] * 4;
+    if (attrLength < 4 || offset + attrLength > raw.length) {
+      throw StateError('Malformed EAP-AKA attribute length: $attrLength');
+    }
     attributes.add(
       _AkaAttribute(raw[offset], raw.sublist(offset + 2, offset + attrLength)),
     );

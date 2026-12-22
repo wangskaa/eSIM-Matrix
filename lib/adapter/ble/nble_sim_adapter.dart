@@ -936,7 +936,7 @@ class NBLESimAdapter extends BaseAdapter implements BleAdapter {
       generation: generation,
     );
     _log.info(
-      "Handshake challenge received: ${HexUtils.bytesToHex(challenge)}",
+      "Handshake challenge received (len=${challenge.length})",
     );
 
     final block = challenge.sublist(1, 17);
@@ -949,14 +949,13 @@ class NBLESimAdapter extends BaseAdapter implements BleAdapter {
 
     plain[7] = counter & 0xFF;
     plain[8] = (counter >> 8) & 0xFF;
-    _log.info("Block with new counter: ${HexUtils.bytesToHex(plain)}");
 
     final responseBlock = _tripleDesEcb(plain, _authKey!, decrypt: false);
     final payload = Uint8List(1 + responseBlock.length);
     payload[0] = 0xE0;
     payload.setAll(1, responseBlock);
 
-    _log.info("Sending handshake response: ${HexUtils.bytesToHex(payload)}");
+    _log.info("Sending handshake response (len=${payload.length})");
     await _writeFrame(payload);
 
     final ack = await _waitForFrame(

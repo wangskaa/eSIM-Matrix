@@ -13,6 +13,10 @@ internal class BridgeAccessPolicy(private val serviceUid: Int) {
     }
 
     fun recordOwner(connectionId: String, uid: Int) {
+        val existing = owners[connectionId]
+        if (existing != null && existing != uid) {
+            throw SecurityException("Connection belongs to another caller")
+        }
         owners[connectionId] = uid
     }
 

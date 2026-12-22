@@ -14,12 +14,16 @@ class VoWifiSettingsStore {
     final raw = preferences.getString(_key(scope));
     var values = Map<String, String>.from(defaults);
     if (raw != null) {
-      final decoded = jsonDecode(raw);
-      if (decoded is Map) {
-        values = {
-          for (final key in ['epdg', 'proxy', 'imei'])
-            if (decoded[key] is String) key: decoded[key] as String,
-        };
+      try {
+        final decoded = jsonDecode(raw);
+        if (decoded is Map) {
+          values = {
+            for (final key in ['epdg', 'proxy', 'imei'])
+              if (decoded[key] is String) key: decoded[key] as String,
+          };
+        }
+      } catch (_) {
+        // Ignore corrupt persisted JSON and fall back to defaults.
       }
     }
     if (!isValidImei(values['imei'] ?? '')) {

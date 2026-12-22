@@ -66,7 +66,7 @@ class DeepLinkService {
     SharedPreferences.getInstance().then((prefs) {
       final savedString = prefs.getString(_prefPendingLpa);
       if (savedString != null && savedString.isNotEmpty) {
-        _log.info('Loaded persisted pending LPA: $savedString');
+        _log.info('Loaded persisted pending LPA (len=${savedString.length})');
         pendingLpa.value = savedString;
       }
       final savedSigning = prefs.getString(_prefPendingSigning);

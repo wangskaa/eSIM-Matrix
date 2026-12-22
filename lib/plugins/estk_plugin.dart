@@ -352,33 +352,39 @@ class EstkPlugin extends ProfilePlugin implements SessionPlugin {
                   ),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
-                    children: displayData.entries.map((e) {
-                      return Padding(
-                        padding: const EdgeInsets.only(bottom: 16),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              "${e.key}:",
-                              style: AppTheme.defaultFont(
-                                fontSize: 13,
-                                fontWeight: FontWeight.w600,
-                                color: AppTheme.onSurfaceSubtle(context),
-                              ),
+                    children: [
+                      for (int i = 0; i < displayData.length; i++) ...[
+                        () {
+                          final e = displayData.entries.elementAt(i);
+                          final isLast = i == displayData.length - 1;
+                          return Padding(
+                            padding: EdgeInsets.only(bottom: isLast ? 0 : 16),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  "${e.key}:",
+                                  style: AppTheme.defaultFont(
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w600,
+                                    color: AppTheme.onSurfaceSubtle(context),
+                                  ),
+                                ),
+                                const SizedBox(height: 6),
+                                Text(
+                                  e.value,
+                                  style: AppTheme.defaultFont(
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w500,
+                                    color: theme.colorScheme.onSurface,
+                                  ),
+                                ),
+                              ],
                             ),
-                            const SizedBox(height: 6),
-                            Text(
-                              e.value,
-                              style: AppTheme.defaultFont(
-                                fontSize: 13,
-                                fontWeight: FontWeight.w500,
-                                color: theme.colorScheme.onSurface,
-                              ),
-                            ),
-                          ],
-                        ),
-                      );
-                    }).toList()..removeLast(), // Remove padding from last item
+                          );
+                        }(),
+                      ],
+                    ],
                   ),
                 ),
               ] else ...[
@@ -624,8 +630,9 @@ class EstkPlugin extends ProfilePlugin implements SessionPlugin {
   /// Helper to read a value from MGT channel, handling 6C (wrong length) responses
   Future<String> _readMgtValue(Channel channel, int cmdData) async {
     var merged = "";
+    const int maxAttempts = 8;
 
-    while (true) {
+    for (int attempt = 0; attempt < maxAttempts; attempt++) {
       final resp = await channel.transmit(
         0x00,
         0x00,

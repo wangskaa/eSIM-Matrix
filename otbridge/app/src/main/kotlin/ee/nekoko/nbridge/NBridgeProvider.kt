@@ -80,7 +80,7 @@ class NBridgeProvider : ContentProvider() {
                 ?.filter { it.isNotEmpty() }
                 ?.let { ArrayList(it) }
             ?: throw IllegalArgumentException("aids is required")
-        val result = backend.connectLogicalChannel(slotId, aids)
+        val result = backend.connectLogicalChannel(slotId, aids, uid)
         access.policy.recordOwner(result.connectionId, uid)
         return Bundle().apply {
             putBoolean(NBridgeContract.RESULT_OK, true)

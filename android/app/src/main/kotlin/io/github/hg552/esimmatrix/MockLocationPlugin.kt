@@ -100,6 +100,7 @@ class MockLocationPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         channel?.setMethodCallHandler(null)
         channel = null
         appContext = null
+        shizukuExecutor.shutdown()
     }
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
@@ -208,22 +209,42 @@ class MockLocationPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         }
     }
 
+    private fun waitForProcessSafely(p: java.lang.Process, timeoutSeconds: Long): Boolean {
+        return try {
+            runCatching { p.outputStream.close() }
+            val drainOut = Thread {
+                runCatching { p.inputStream.use { it.readBytes() } }
+            }.apply { isDaemon = true; start() }
+            val drainErr = Thread {
+                runCatching { p.errorStream.use { it.readBytes() } }
+            }.apply { isDaemon = true; start() }
+            val ok = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val finished = p.waitFor(timeoutSeconds, java.util.concurrent.TimeUnit.SECONDS)
+                if (!finished) {
+                    p.destroyForcibly()
+                    false
+                } else {
+                    p.exitValue() == 0
+                }
+            } else {
+                p.waitFor() == 0
+            }
+            drainOut.join(200)
+            drainErr.join(200)
+            ok
+        } finally {
+            runCatching { p.inputStream.close() }
+            runCatching { p.errorStream.close() }
+            runCatching { p.outputStream.close() }
+        }
+    }
+
     private fun grantMockViaShizuku(): Boolean {
         val pkg = appContext?.packageName ?: return false
         return try {
             val p = executeShizukuProcess("cmd", "appops", "set", pkg, "android:mock_location", "allow")
             if (p != null) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    val finished = p.waitFor(3, java.util.concurrent.TimeUnit.SECONDS)
-                    if (!finished) {
-                        p.destroyForcibly()
-                        false
-                    } else {
-                        p.exitValue() == 0
-                    }
-                } else {
-                    p.waitFor() == 0
-                }
+                waitForProcessSafely(p, 3L)
             } else {
                 false
             }
@@ -280,6 +301,7 @@ class MockLocationPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     }
 
     private fun setupTestProviders(lm: LocationManager) {
+        activeProviders.clear()
         for (provider in PROVIDERS) {
             try {
                 lm.removeTestProvider(provider)
@@ -390,11 +412,13 @@ class MockLocationPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             runCatching { MockLocationForegroundService.stop(ctx) }
         }
 
-        if (activeMode == "shizuku") {
-            shizukuExecutor.execute {
-                runShizukuCmd("cmd", "location", "providers", "remove-test-provider", "gps")
-                runShizukuCmd("cmd", "location", "providers", "remove-test-provider", "network")
-                runShizukuCmd("cmd", "location", "providers", "remove-test-provider", "fused")
+        if (activeMode == "shizuku" && !shizukuExecutor.isShutdown) {
+            runCatching {
+                shizukuExecutor.execute {
+                    runShizukuCmd("cmd", "location", "providers", "remove-test-provider", "gps")
+                    runShizukuCmd("cmd", "location", "providers", "remove-test-provider", "network")
+                    runShizukuCmd("cmd", "location", "providers", "remove-test-provider", "fused")
+                }
             }
         }
 
@@ -406,21 +430,17 @@ class MockLocationPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         try {
             val p = executeShizukuProcess(*cmd)
             if (p != null) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    val finished = p.waitFor(3, java.util.concurrent.TimeUnit.SECONDS)
-                    if (!finished) {
-                        p.destroyForcibly()
-                    }
-                } else {
-                    p.waitFor()
-                }
+                waitForProcessSafely(p, 3L)
             }
         } catch (_: Throwable) {}
     }
 
     private fun runShizukuCmdAsync(vararg cmd: String) {
-        shizukuExecutor.execute {
-            runShizukuCmd(*cmd)
+        if (shizukuExecutor.isShutdown) return
+        runCatching {
+            shizukuExecutor.execute {
+                runShizukuCmd(*cmd)
+            }
         }
     }
 

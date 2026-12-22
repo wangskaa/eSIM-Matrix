@@ -51,6 +51,23 @@ void main() {
       expect(redacted, contains('[BOT_TOKEN_REDACTED]'));
       expect(redacted, isNot(contains('ABCdefGHIjklMNOpqrsTUVwxyz1234567_a')));
     });
+
+    test('masks Telegram bot tokens embedded in Bot API URLs, Bearer headers, and LPA codes', () {
+      const line =
+          'POST https://api.telegram.org/bot123456789:ABCdefGHIjklMNOpqrsTUVwxyz1234567_a/getUpdates '
+          'Authorization: Bearer supersecretvalue123 '
+          'code=LPA:1\$rsp.example.com\$MATCHING-ID-123 '
+          'https://worker.example/?channel=ch1&token=abcdef0123456789';
+      final redacted = DiagnosticsService.redact(line);
+      expect(redacted, contains('bot[BOT_TOKEN_REDACTED]/getUpdates'));
+      expect(redacted, isNot(contains('ABCdefGHIjklMNOpqrsTUVwxyz1234567_a')));
+      expect(redacted, contains('Bearer [TOKEN_REDACTED]'));
+      expect(redacted, isNot(contains('supersecretvalue123')));
+      expect(redacted, contains('[LPA_REDACTED]'));
+      expect(redacted, isNot(contains('MATCHING-ID-123')));
+      expect(redacted, contains('token=[REDACTED]'));
+      expect(redacted, isNot(contains('abcdef0123456789')));
+    });
   });
 
   group('DiagnosticsService.deriveHints', () {

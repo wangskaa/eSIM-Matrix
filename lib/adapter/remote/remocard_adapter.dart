@@ -282,6 +282,8 @@ class RemoCardAdapter extends BaseAdapter {
         message: errorMsg.toString(),
         originalError: response,
       );
+    } on AppException {
+      rethrow;
     } on RemoCardException {
       rethrow;
     } catch (e) {

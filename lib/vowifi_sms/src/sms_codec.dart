@@ -226,12 +226,14 @@ class SmsCodec {
     final accepted = raw.length >= 2 && raw[1] == 0x00;
     final status = accepted
         ? 'accepted'
-        : 'failure-fcs=0x${raw[1].toRadixString(16).padLeft(2, '0').toUpperCase()}';
+        : raw.length >= 2
+            ? 'failure-fcs=0x${raw[1].toRadixString(16).padLeft(2, '0').toUpperCase()}'
+            : 'short';
     return _systemMessage('SMS-SUBMIT-REPORT $status', raw);
   }
 
   static VowifiSmsMessage _decodeStatusReport(List<int> raw) {
-    if (raw.length < 3) {
+    if (raw.length < 4) {
       return _systemMessage('SMS-STATUS-REPORT short', raw);
     }
     var index = 1;
@@ -239,6 +241,9 @@ class SmsCodec {
     final digits = raw[index++];
     final toa = raw[index++];
     final addressBytes = (digits + 1) ~/ 2;
+    if (index + addressBytes > raw.length) {
+      return _systemMessage('SMS-STATUS-REPORT truncated-addr mr=$mr', raw);
+    }
     final recipient = _decodeSemiOctetAddress(
       raw.sublist(index, index + addressBytes),
       digits,

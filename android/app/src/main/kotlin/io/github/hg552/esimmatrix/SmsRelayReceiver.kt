@@ -25,6 +25,7 @@ import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadFactory
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -496,6 +497,7 @@ internal class SmsRelayReceiver : BroadcastReceiver() {
 internal class CallRelayReceiver : BroadcastReceiver() {
     companion object {
         private const val TAG = "NexusCallRelay"
+        private val ringDedupLock = Any()
         @Volatile private var lastRingAtMillis: Long = 0L
         @Volatile private var lastRingCaller: String = ""
         private val workerCounter = AtomicInteger(1)
@@ -526,7 +528,7 @@ internal class CallRelayReceiver : BroadcastReceiver() {
         @Suppress("DEPRECATION")
         val rawNumber = intent.getStringExtra(TelephonyManager.EXTRA_INCOMING_NUMBER)?.trim().orEmpty()
         val now = System.currentTimeMillis()
-        synchronized(this) {
+        synchronized(ringDedupLock) {
             if (rawNumber.isEmpty() && now - lastRingAtMillis < 4000L) {
                 return
             }
@@ -547,10 +549,9 @@ internal class CallRelayReceiver : BroadcastReceiver() {
             setReferenceCounted(false)
             runCatching { acquire(SmsRelayDeliveryPolicy.CALL_WAKE_LOCK_TIMEOUT_MS) }
         }
-        var finishedBroadcast = false
+        val finishedBroadcast = AtomicBoolean(false)
         fun finishBroadcastOnce() {
-            if (!finishedBroadcast) {
-                finishedBroadcast = true
+            if (finishedBroadcast.compareAndSet(false, true)) {
                 runCatching { pendingResult.finish() }
             }
         }
@@ -858,6 +859,10 @@ internal object SmsRelayCfWorkerClient {
                 out.write(bytes)
             }
             val responseCode = connection.responseCode
+            runCatching {
+                val stream = if (responseCode in 200..299) connection.inputStream else connection.errorStream
+                stream?.use { it.readBytes() }
+            }
             if (responseCode in 200..299) null else "http_$responseCode"
         } catch (e: Exception) {
             "network_error"

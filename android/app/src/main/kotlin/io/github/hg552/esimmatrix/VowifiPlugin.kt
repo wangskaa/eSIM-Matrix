@@ -182,10 +182,13 @@ class VowifiPlugin :
          */
         internal fun writeWfcColumns(subId: Int, values: Map<String, Int>): Pair<Boolean, String> {
             if (values.isEmpty()) return Pair(false, "no values")
-            val bind = values.entries.joinToString(", ") { (k, v) -> "$k=$v" }
+            for (k in values.keys) {
+                if (k !in WFC_COLUMNS) return Pair(false, "invalid column: $k")
+            }
+            val bindFlags = values.entries.joinToString(" ") { (k, v) -> "--bind $k:i:$v" }
             val (code, output) = runAsRoot(
                 "content update --uri content://telephony/siminfo " +
-                    "--bind \"$bind\" --where \"_id=$subId\"",
+                    "$bindFlags --where \"_id=$subId\"",
             )
             val failed = code != 0 || output.contains("Error", ignoreCase = true)
             return Pair(!failed, output)
@@ -210,9 +213,12 @@ class VowifiPlugin :
         }
     }
 
+    @Volatile
     private var appContext: Context? = null
     private var methodChannel: MethodChannel? = null
-    private val executor = Executors.newSingleThreadExecutor()
+    private val executor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "vowifi-plugin").apply { isDaemon = true }
+    }
     private val mainHandler = Handler(Looper.getMainLooper())
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
@@ -226,6 +232,7 @@ class VowifiPlugin :
         methodChannel?.setMethodCallHandler(null)
         methodChannel = null
         appContext = null
+        executor.shutdown()
     }
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {

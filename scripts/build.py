@@ -197,7 +197,7 @@ def main():
             # advertise upstream releases, which are a different package.
             feed_args = [
                 "--dart-define=APP_UPDATE_FEED_URL="
-                "https://raw.githubusercontent.com/hg552/eSIM-Matrix/main/update_feed.json"
+                "https://github.com/hg552/eSIM-Matrix/releases/download/update-feed/update_feed.json"
             ]
             # Android
             run_cmd([
@@ -248,8 +248,6 @@ def main():
                  sys.exit(1)
 
             print(f"✅ Created {apk_dest}")
-
-        print(f"✅ Created {apk_dest}")
 
     elif variant == "esim9":
         if build_android:

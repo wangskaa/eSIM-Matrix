@@ -120,6 +120,7 @@ class _WebBrowserPageState extends State<WebBrowserPage> {
           onPageFinished: (String url) async {
             if (mounted) {
               final title = await _controller.getTitle();
+              if (!mounted) return;
               setState(() {
                 _isLoading = false;
                 _currentUrl = url;
@@ -199,14 +200,20 @@ class _WebBrowserPageState extends State<WebBrowserPage> {
             if (data['type'] == 'openExternal') {
               final String? url = data['url'];
               if (url != null && url.isNotEmpty) {
+                final uri = Uri.tryParse(url);
+                final scheme = uri?.scheme.toLowerCase();
+                const allowedSchemes = {'https', 'http', 'lpa', 'mailto'};
+                if (uri == null || scheme == null || !allowedSchemes.contains(scheme)) {
+                  _log.warning("Blocked external link with disallowed scheme: $url");
+                  return;
+                }
                 _log.info("Opening external link from bridge: $url");
-                final uri = Uri.parse(url);
                 try {
                   await launchUrl(uri, mode: LaunchMode.externalApplication);
                 } catch (e) {
                   _log.warning("Failed to launch external link: $e");
                   // Try one more time with default mode if it's a web link
-                  if (url.startsWith('http')) {
+                  if (scheme == 'http' || scheme == 'https') {
                     await launchUrl(uri);
                   }
                 }
@@ -263,6 +270,7 @@ class _WebBrowserPageState extends State<WebBrowserPage> {
                 }
               }
 
+              final requestOrigin = Uri.tryParse(_currentUrl)?.origin;
               try {
                 final result = await SigningLogic.sign(
                   smdpAddress: smdp,
@@ -272,6 +280,14 @@ class _WebBrowserPageState extends State<WebBrowserPage> {
                   imeiLow: imeiLow,
                   imei: imei,
                 );
+                if (!mounted) return;
+                final currentOrigin = Uri.tryParse(_currentUrl)?.origin;
+                if (requestOrigin != null && currentOrigin != requestOrigin) {
+                  _log.warning(
+                    "Discarding EUICCSign result because WebView navigated away from $requestOrigin to $currentOrigin",
+                  );
+                  return;
+                }
 
                 // If result is null, user cancelled.
                 // GSMA specs usually expect a string or rejection.
@@ -293,6 +309,7 @@ class _WebBrowserPageState extends State<WebBrowserPage> {
                   );
                 }
               } catch (e) {
+                if (!mounted) return;
                 final jsonError = jsonEncode({
                   'asyncId': asyncId,
                   'error': e.toString(),
@@ -672,7 +689,10 @@ class _WebBrowserPageState extends State<WebBrowserPage> {
                           vertical: 0,
                         ),
                         prefixIcon: Icon(
-                          Icons.lock_outline,
+                          Uri.tryParse(_currentUrl)?.scheme.toLowerCase() ==
+                                  'https'
+                              ? Icons.lock_outline
+                              : Icons.lock_open_outlined,
                           size: 14,
                           color: AppTheme.onSurfaceSubtle(context),
                         ),

@@ -41,11 +41,15 @@ async function handleRequest(request, event) {
       return await handlePoll(request, url, corsHeaders);
     }
     if (path === '/api/stream' && request.method === 'GET') {
-      return handleStream(request, url);
+      return await handleStream(request, url);
     }
     if (path === '/api/health') {
       return new Response(JSON.stringify({ status: 'ok', time: Date.now() }), {
-        headers: { 'Content-Type': 'application/json', ...corsHeaders },
+        headers: {
+          'Content-Type': 'application/json',
+          'Cache-Control': 'no-store',
+          ...corsHeaders,
+        },
       });
     }
 
@@ -53,13 +57,21 @@ async function handleRequest(request, event) {
     return new Response(renderDashboardHtml(), {
       headers: {
         'Content-Type': 'text/html; charset=utf-8',
-        'Cache-Control': 'no-cache',
+        'Cache-Control': 'no-cache, no-store',
+        'X-Frame-Options': 'DENY',
+        'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'no-referrer',
+        'Content-Security-Policy': "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'",
       },
     });
-  } catch (err) {
-    return new Response(JSON.stringify({ error: err.message || 'internal_error' }), {
+  } catch (_) {
+    return new Response(JSON.stringify({ error: 'internal_error' }), {
       status: 500,
-      headers: { 'Content-Type': 'application/json', ...corsHeaders },
+      headers: {
+        'Content-Type': 'application/json',
+        'Cache-Control': 'no-store',
+        ...corsHeaders,
+      },
     });
   }
 }
@@ -68,7 +80,22 @@ async function handleRequest(request, event) {
 // API Handlers
 // -----------------------------------------------------------------------------
 
-async function verifyAuth(channelId, token) {
+function constantTimeEqual(a, b) {
+  const left = String(a || '').toLowerCase();
+  const right = String(b || '').toLowerCase();
+  if (left.length !== right.length) return false;
+  let diff = 0;
+  for (let i = 0; i < left.length; i++) {
+    diff |= left.charCodeAt(i) ^ right.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+function isValidCipherField(val, maxLen) {
+  return typeof val === 'string' && val.length > 0 && val.length <= maxLen;
+}
+
+async function verifyAuth(channelId, token, { allowCreate = true } = {}) {
   if (!channelId || !token) return false;
   if (!/^[a-zA-Z0-9_-]{4,64}$/.test(channelId)) return false;
   if (!/^[a-fA-F0-9]{64}$/.test(token)) return false;
@@ -77,11 +104,17 @@ async function verifyAuth(channelId, token) {
     const authKey = `auth:${channelId}`;
     const stored = await SMS_KV.get(authKey);
     if (!stored) {
-      // First registration binds this channel to the token
-      await SMS_KV.put(authKey, token, { expirationTtl: 86400 * 30 });
+      if (!allowCreate) return false;
+      // First write registration binds this channel to the token
+      await SMS_KV.put(authKey, token.toLowerCase(), { expirationTtl: 86400 * 30 });
       return true;
     }
-    return stored.toLowerCase() === token.toLowerCase();
+    const matched = constantTimeEqual(stored, token);
+    if (matched && allowCreate) {
+      // Refresh channel ownership TTL on verified device writes so active channels do not expire.
+      await SMS_KV.put(authKey, stored.toLowerCase(), { expirationTtl: 86400 * 30 });
+    }
+    return matched;
   }
   return true;
 }
@@ -93,52 +126,52 @@ async function handlePush(request, corsHeaders) {
   if (!channelId || !token) {
     return new Response(JSON.stringify({ error: 'missing_auth_headers' }), {
       status: 401,
-      headers: { 'Content-Type': 'application/json', ...corsHeaders },
+      headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders },
     });
   }
 
-  const authed = await verifyAuth(channelId, token);
+  const authed = await verifyAuth(channelId, token, { allowCreate: true });
   if (!authed) {
     return new Response(JSON.stringify({ error: 'unauthorized_channel' }), {
       status: 403,
-      headers: { 'Content-Type': 'application/json', ...corsHeaders },
+      headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders },
     });
   }
 
   const body = await request.json();
-  const id = body.id || `msg_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
+  const rawId = typeof body.id === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(body.id)
+    ? body.id
+    : null;
+  const id = rawId || `msg_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
   const item = {
     id: id,
     iv: body.iv,
     ciphertext: body.ciphertext,
-    timestamp: body.timestamp || Date.now(),
+    timestamp: typeof body.timestamp === 'number' ? body.timestamp : Date.now(),
   };
 
-  if (!item.iv || !item.ciphertext) {
+  if (!isValidCipherField(item.iv, 128) || !isValidCipherField(item.ciphertext, 32768)) {
     return new Response(JSON.stringify({ error: 'invalid_payload' }), {
       status: 400,
-      headers: { 'Content-Type': 'application/json', ...corsHeaders },
+      headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders },
     });
   }
 
   if (typeof SMS_KV !== 'undefined') {
-    // 1. Save message item
-    await SMS_KV.put(`msg:${channelId}:${id}`, JSON.stringify(item), { expirationTtl: 86400 * 7 });
-
-    // 2. Update channel index (limit to last 50)
-    const idxKey = `idx:${channelId}`;
-    let idx = await SMS_KV.get(idxKey, 'json');
-    if (!Array.isArray(idx)) idx = [];
-    idx.unshift(id);
-    if (idx.length > 50) idx = idx.slice(0, 50);
-    await SMS_KV.put(idxKey, JSON.stringify(idx), { expirationTtl: 86400 * 7 });
+    // Store the rolling 50-message window in one KV value so /api/poll stays
+    // well below Cloudflare Workers' 50-subrequest limit even with 50 messages.
+    const listKey = `msgs:${channelId}`;
+    let list = await SMS_KV.get(listKey, 'json');
+    if (!Array.isArray(list)) list = [];
+    list = [item, ...list.filter((existing) => existing && existing.id !== id)].slice(0, 50);
+    await SMS_KV.put(listKey, JSON.stringify(list), { expirationTtl: 86400 * 7 });
   }
 
-  // 3. Broadcast to local SSE clients
+  // Broadcast to local SSE clients
   broadcastSSE(channelId, { type: 'sms', item });
 
   return new Response(JSON.stringify({ success: true, id }), {
-    headers: { 'Content-Type': 'application/json', ...corsHeaders },
+    headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders },
   });
 }
 
@@ -149,23 +182,29 @@ async function handleHeartbeat(request, corsHeaders) {
   if (!channelId || !token) {
     return new Response(JSON.stringify({ error: 'missing_auth_headers' }), {
       status: 401,
-      headers: { 'Content-Type': 'application/json', ...corsHeaders },
+      headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders },
     });
   }
 
-  const authed = await verifyAuth(channelId, token);
+  const authed = await verifyAuth(channelId, token, { allowCreate: true });
   if (!authed) {
     return new Response(JSON.stringify({ error: 'unauthorized_channel' }), {
       status: 403,
-      headers: { 'Content-Type': 'application/json', ...corsHeaders },
+      headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders },
     });
   }
 
   const payload = await request.json();
+  if (!isValidCipherField(payload.iv, 128) || !isValidCipherField(payload.ciphertext, 8192)) {
+    return new Response(JSON.stringify({ error: 'invalid_payload' }), {
+      status: 400,
+      headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders },
+    });
+  }
   const hbData = {
     iv: payload.iv,
     ciphertext: payload.ciphertext,
-    timestamp: payload.timestamp || Date.now(),
+    timestamp: typeof payload.timestamp === 'number' ? payload.timestamp : Date.now(),
   };
 
   if (typeof SMS_KV !== 'undefined') {
@@ -175,7 +214,7 @@ async function handleHeartbeat(request, corsHeaders) {
   broadcastSSE(channelId, { type: 'heartbeat', data: hbData });
 
   return new Response(JSON.stringify({ success: true }), {
-    headers: { 'Content-Type': 'application/json', ...corsHeaders },
+    headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders },
   });
 }
 
@@ -187,15 +226,15 @@ async function handlePoll(request, url, corsHeaders) {
   if (!channelId || !token) {
     return new Response(JSON.stringify({ error: 'missing_params' }), {
       status: 400,
-      headers: { 'Content-Type': 'application/json', ...corsHeaders },
+      headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders },
     });
   }
 
-  const authed = await verifyAuth(channelId, token);
+  const authed = await verifyAuth(channelId, token, { allowCreate: false });
   if (!authed) {
     return new Response(JSON.stringify({ error: 'unauthorized_channel' }), {
       status: 403,
-      headers: { 'Content-Type': 'application/json', ...corsHeaders },
+      headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders },
     });
   }
 
@@ -203,23 +242,34 @@ async function handlePoll(request, url, corsHeaders) {
   let heartbeat = null;
 
   if (typeof SMS_KV !== 'undefined') {
-    const idx = (await SMS_KV.get(`idx:${channelId}`, 'json')) || [];
-    for (const id of idx) {
-      const msg = await SMS_KV.get(`msg:${channelId}:${id}`, 'json');
-      if (msg) {
+    const packed = await SMS_KV.get(`msgs:${channelId}`, 'json');
+    if (Array.isArray(packed)) {
+      for (const msg of packed) {
+        if (!msg) continue;
         if (since && msg.timestamp <= since) continue;
         items.push(msg);
+      }
+    } else {
+      // Backward-compatible fallback for pre-upgrade channels using idx:/msg: keys
+      // (capped to 40 reads so KV subrequests never exceed the 50-call Worker limit).
+      const idx = (await SMS_KV.get(`idx:${channelId}`, 'json')) || [];
+      for (const id of idx.slice(0, 40)) {
+        const msg = await SMS_KV.get(`msg:${channelId}:${id}`, 'json');
+        if (msg) {
+          if (since && msg.timestamp <= since) continue;
+          items.push(msg);
+        }
       }
     }
     heartbeat = await SMS_KV.get(`hb:${channelId}`, 'json');
   }
 
   return new Response(JSON.stringify({ success: true, items, heartbeat }), {
-    headers: { 'Content-Type': 'application/json', ...corsHeaders },
+    headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders },
   });
 }
 
-function handleStream(request, url) {
+async function handleStream(request, url) {
   const channelId = url.searchParams.get('channel');
   const token = url.searchParams.get('token');
 
@@ -227,12 +277,17 @@ function handleStream(request, url) {
     return new Response('channel and token required', { status: 400 });
   }
 
+  const authed = await verifyAuth(channelId, token, { allowCreate: false });
+  if (!authed) {
+    return new Response('unauthorized_channel', { status: 403 });
+  }
+
   const { readable, writable } = new TransformStream();
   const writer = writable.getWriter();
   const encoder = new TextEncoder();
 
-  // Send initial connected event
-  writer.write(encoder.encode(`event: connected\ndata: {"channel":"${channelId}"}\n\n`));
+  // Send initial connected event using JSON.stringify to prevent SSE frame injection.
+  writer.write(encoder.encode(`event: connected\ndata: ${JSON.stringify({ channel: channelId })}\n\n`));
 
   // Keep-alive ping interval
   const pingTimer = setInterval(() => {
@@ -265,7 +320,7 @@ function handleStream(request, url) {
   return new Response(readable, {
     headers: {
       'Content-Type': 'text/event-stream',
-      'Cache-Control': 'no-cache, no-transform',
+      'Cache-Control': 'no-cache, no-store, no-transform',
       'Connection': 'keep-alive',
       'Access-Control-Allow-Origin': '*',
     },
@@ -280,9 +335,11 @@ function broadcastSSE(channelId, payload) {
   for (const client of set) {
     try {
       client.writer.write(client.encoder.encode(data)).catch(() => {
+        client.close();
         set.delete(client);
       });
     } catch (_) {
+      client.close();
       set.delete(client);
     }
   }
@@ -641,11 +698,20 @@ function renderDashboardHtml() {
       toast: document.getElementById('toast'),
     };
 
-    // Synthesized Audio chime
+    // Synthesized Audio chime (reuse single AudioContext to avoid browser limit exhaustion)
+    let sharedAudioCtx = null;
     function playChime() {
       if (!state.soundEnabled) return;
       try {
-        const ctx = new (window.AudioContext || window.webkitAudioContext)();
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return;
+        if (!sharedAudioCtx || sharedAudioCtx.state === 'closed') {
+          sharedAudioCtx = new AudioCtx();
+        }
+        if (sharedAudioCtx.state === 'suspended') {
+          sharedAudioCtx.resume().catch(() => {});
+        }
+        const ctx = sharedAudioCtx;
         const osc = ctx.createOscillator();
         const gain = ctx.createGain();
         osc.type = 'sine';
@@ -750,14 +816,20 @@ function renderDashboardHtml() {
     }
 
     function escapeHtml(str) {
-      return String(str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+      return String(str || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
     }
 
     function renderCard(msg) {
       const otp = msg.otp || extractOtp(msg.body);
       let bodyHtml = escapeHtml(msg.body);
       if (otp) {
-        bodyHtml = bodyHtml.replace(otp, '<span class="highlight-otp">' + escapeHtml(otp) + '</span>');
+        const escapedOtp = escapeHtml(otp);
+        bodyHtml = bodyHtml.split(escapedOtp).join('<span class="highlight-otp">' + escapedOtp + '</span>');
       }
 
       const card = document.createElement('div');
@@ -769,7 +841,7 @@ function renderDashboardHtml() {
         otpHtml = \`
           <div class="otp-box">
             <span class="otp-code">\${escapeHtml(otp.split('').join(' '))}</span>
-            <button class="btn-copy" onclick="copyOtp('\${escapeHtml(otp)}', this)">
+            <button class="btn-copy" type="button" data-otp="\${escapeHtml(otp)}">
               <span>📋</span> 复制
             </button>
           </div>
@@ -779,6 +851,7 @@ function renderDashboardHtml() {
       const slotStr = msg.slot ? \`SIM \${msg.slot}\` : '';
       const carrierStr = msg.carrier ? \` · \${msg.carrier}\` : '';
       const slotTag = (slotStr || carrierStr) ? \`<span class="slot-tag">\${escapeHtml(slotStr + carrierStr)}</span>\` : '';
+      const timeTitle = escapeHtml(new Date(msg.timestamp).toLocaleString());
 
       card.innerHTML = \`
         <div class="card-head">
@@ -786,7 +859,7 @@ function renderDashboardHtml() {
             <span class="sender">\${escapeHtml(msg.sender || '未知号码')}</span>
             \${slotTag}
           </div>
-          <span class="time" title="\${new Date(msg.timestamp).toLocaleString()}">\${formatTime(msg.timestamp)}</span>
+          <span class="time" title="\${timeTitle}">\${escapeHtml(formatTime(msg.timestamp))}</span>
         </div>
         \${otpHtml}
         <div class="sms-body">\${bodyHtml}</div>
@@ -795,7 +868,7 @@ function renderDashboardHtml() {
       return card;
     }
 
-    window.copyOtp = function(code, btn) {
+    function copyOtp(code, btn) {
       navigator.clipboard.writeText(code).then(() => {
         btn.innerHTML = '<span>✓</span> 已复制';
         btn.classList.add('copied');
@@ -805,7 +878,13 @@ function renderDashboardHtml() {
           btn.classList.remove('copied');
         }, 2000);
       });
-    };
+    }
+    dom.smsContainer.addEventListener('click', (event) => {
+      const btn = event.target && event.target.closest ? event.target.closest('.btn-copy') : null;
+      if (!btn) return;
+      const code = btn.getAttribute('data-otp');
+      if (code) copyOtp(code, btn);
+    });
 
     function updateDeviceStatus(online, meta) {
       state.deviceOnline = online;

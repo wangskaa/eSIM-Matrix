@@ -78,8 +78,10 @@ class QrtrUserService : IQrtrService.Stub() {
     override fun receive(fd: Int, timeoutMs: Int): ByteArray? = nativeReceive(fd, timeoutMs)
 
     override fun closeBus(fd: Int) {
-        synchronized(sockets) { sockets.remove(fd) }
-        nativeCloseBus(fd)
+        val removed = synchronized(sockets) { sockets.remove(fd) }
+        if (removed) {
+            nativeCloseBus(fd)
+        }
     }
 
     /**

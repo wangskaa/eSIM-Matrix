@@ -16,6 +16,7 @@
 //        --tag v1.4.0 [--changelog <file>] [--repo hg552/eSIM-Matrix] \
 //        [--channel multi] [--out update_feed.json]
 import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
@@ -68,10 +69,18 @@ function signerSha1s(apkPath) {
       'apksigner not found; set ANDROID_HOME to an SDK that has build-tools',
     );
   }
-  const out = execFileSync(signer, ['verify', '--print-certs', apkPath], {
-    encoding: 'utf8',
-    shell: process.platform === 'win32',
-  });
+  const apksignerJar = path.join(path.dirname(signer), 'lib', 'apksigner.jar');
+  let out;
+  if (process.platform === 'win32' && fs.existsSync(apksignerJar)) {
+    out = execFileSync('java', ['-jar', apksignerJar, 'verify', '--print-certs', apkPath], {
+      encoding: 'utf8',
+    });
+  } else {
+    out = execFileSync(signer, ['verify', '--print-certs', apkPath], {
+      encoding: 'utf8',
+      shell: process.platform === 'win32',
+    });
+  }
   const digests = [...out.matchAll(/certificate SHA-1 digest: ([a-fA-F0-9]+)/g)].map(
     (m) => m[1].toUpperCase(),
   );
@@ -79,6 +88,10 @@ function signerSha1s(apkPath) {
     throw new Error('no signing certificate found in the APK');
   }
   return [...new Set(digests)];
+}
+
+function fileSha256(filePath) {
+  return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
 }
 
 const apkName = path.basename(apk);
@@ -95,6 +108,7 @@ const entry = {
   build,
   url,
   download_url: downloadUrl,
+  sha256: fileSha256(apk),
   ...(changelog ? { changelog } : {}),
   signatures: signerSha1s(apk),
 };
@@ -122,5 +136,5 @@ feed.android[channel] = merged;
 fs.writeFileSync(out, `${JSON.stringify(feed, null, 2)}\n`);
 console.log(
   `feed updated: ${out} channel=${channel} build=${build} version=${version} ` +
-    `signatures=${entry.signatures.join(',')}`,
+    `sha256=${entry.sha256} signatures=${entry.signatures.join(',')}`,
 );

@@ -78,7 +78,18 @@ class DiagnosticsService {
   static final RegExp _idRunRegex = RegExp(
     r'(89[0-9]{2})[0-9a-fA-F]{10,30}([0-9a-fA-F]{4})',
   );
-  static final RegExp _botTokenRegex = RegExp(r'\b\d{8,11}:[A-Za-z0-9_-]{35}\b');
+  static final RegExp _botTokenRegex = RegExp(
+    r'(?:(?<=bot)|(?<![A-Za-z0-9_]))\d{8,11}:[A-Za-z0-9_-]{30,}\b',
+  );
+  static final RegExp _lpaCodeRegex = RegExp(r'LPA:1\$[^\s\x27"]+');
+  static final RegExp _bearerTokenRegex = RegExp(
+    r'(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}',
+    caseSensitive: false,
+  );
+  static final RegExp _querySecretRegex = RegExp(
+    r'([?&](?:token|key|secret|password|auth)=)[^&\s#]+',
+    caseSensitive: false,
+  );
 
   /// Credentials embedded in a URL, as the remote-card settings store them
   /// (`http://:<password>@host:port`).
@@ -97,6 +108,9 @@ class DiagnosticsService {
   static String redact(String input) {
     var s = input;
     s = s.replaceAllMapped(_urlCredentialRegex, (_) => '://***@');
+    s = s.replaceAllMapped(_lpaCodeRegex, (_) => '[LPA_REDACTED]');
+    s = s.replaceAllMapped(_bearerTokenRegex, (m) => '${m[1]}[TOKEN_REDACTED]');
+    s = s.replaceAllMapped(_querySecretRegex, (m) => '${m[1]}[REDACTED]');
     s = s.replaceAllMapped(_idRunRegex, (m) => '${m[1]}...${m[2]} [ID masked]');
     s = s.replaceAllMapped(_botTokenRegex, (_) => '[BOT_TOKEN_REDACTED]');
     s = s.replaceAllMapped(_macRegex, (m) => '${m[1]}:**:**:**:**:**');

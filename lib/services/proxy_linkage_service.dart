@@ -240,7 +240,9 @@ class ProxyLinkageService {
         (_secret!.contains('\r') || _secret!.contains('\n'))) {
       throw const FormatException('invalid_controller_secret');
     }
-    final client = _client ??= (_clientFactory()..connectionTimeout = _timeout);
+    final client = _client ??= (_clientFactory()
+      ..connectionTimeout = _timeout
+      ..findProxy = (_) => 'DIRECT');
     final uri = _endpoint(path);
     final request = await client.openUrl(method, uri).timeout(_timeout);
     request.followRedirects = false;
@@ -339,10 +341,17 @@ class ProxyLinkageService {
     return groups;
   }
 
+  static String _encodeProxySegment(String name) {
+    if (name.isEmpty || name == '.' || name == '..') {
+      throw const FormatException('invalid_proxy_segment');
+    }
+    return Uri.encodeComponent(name);
+  }
+
   /// Retrieves a specific group info.
   Future<ProxyGroupInfo?> getGroup(String groupName) async {
     try {
-      final req = await _prepareRequest('GET', '/proxies/${Uri.encodeComponent(groupName)}');
+      final req = await _prepareRequest('GET', '/proxies/${_encodeProxySegment(groupName)}');
       final res = await req.close().timeout(_timeout);
       if (res.statusCode != HttpStatus.ok) {
         await res.drain<void>().timeout(_timeout);
@@ -400,7 +409,7 @@ class ProxyLinkageService {
     Duration timeout = const Duration(seconds: 5),
   }) async {
     try {
-      final path = '/proxies/${Uri.encodeComponent(nodeName)}/delay'
+      final path = '/proxies/${_encodeProxySegment(nodeName)}/delay'
           '?url=${Uri.encodeComponent(url)}'
           '&timeout=${timeout.inMilliseconds}';
       final req = await _prepareRequest('GET', path);
@@ -450,7 +459,7 @@ class ProxyLinkageService {
       final payload = jsonEncode({'name': nodeName});
       final req = await _prepareRequest(
         'PUT',
-        '/proxies/${Uri.encodeComponent(groupName)}',
+        '/proxies/${_encodeProxySegment(groupName)}',
         body: payload,
       );
       final res = await req.close().timeout(_timeout);

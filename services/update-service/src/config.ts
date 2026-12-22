@@ -15,10 +15,12 @@ export default {
         // Separate this representation from cached responses that replaced artifact URLs.
         const cacheKey = new Request(`${url.origin}${url.pathname}?feed-schema=2`, request);
 
+        const countryHeader = (request as any).cf?.country || 'Unknown';
         let response = await cache.match(cacheKey);
         if (response) {
             const hitHeaders = new Headers(response.headers);
             hitHeaders.set('X-Config-Cache', 'HIT');
+            hitHeaders.set('X-Visitor-Country', countryHeader);
             return new Response(response.body, { headers: hitHeaders });
         }
 
@@ -33,7 +35,7 @@ export default {
                 appName = appName.substring(0, appName.length - 5);
             }
 
-            const config: any = {};
+            const config: Record<string, Record<string, unknown>> = Object.create(null);
 
             // Retrieve all builds from D1
             const stmt = env.DB.prepare('SELECT platform, identifier, version, build, url, data FROM app_updates WHERE app_name = ?');
@@ -44,6 +46,18 @@ export default {
             for (const build of builds) {
                 const platform = build.platform as string;
                 const identifier = build.identifier as string;
+                if (
+                    !platform ||
+                    !identifier ||
+                    platform === '__proto__' ||
+                    platform === 'constructor' ||
+                    platform === 'prototype' ||
+                    identifier === '__proto__' ||
+                    identifier === 'constructor' ||
+                    identifier === 'prototype'
+                ) {
+                    continue;
+                }
                 const data = toUpdateFeedEntry({
                     version: build.version as string,
                     build: build.build as number,
@@ -51,32 +65,32 @@ export default {
                     data: build.data as string,
                 });
 
-                if (!config[platform]) {
-                    config[platform] = {};
+                if (!Object.prototype.hasOwnProperty.call(config, platform)) {
+                    config[platform] = Object.create(null);
                 }
                 config[platform][identifier] = data;
             }
 
             let responseBody = JSON.stringify(config, null, 4);
-            const countryHeader = (request as any).cf?.country || 'Unknown';
 
-            response = new Response(responseBody, {
+            const cachedResponse = new Response(responseBody, {
                 headers: {
                     'Content-Type': 'application/json',
                     'Access-Control-Allow-Origin': '*',
-                    'X-Visitor-Country': countryHeader,
                     'X-Config-Cache': 'MISS',
                     // Cache on Cloudflare's edge for 5 minutes
                     'Cache-Control': 'public, s-maxage=300'
                 },
             });
 
-            // Store in cache for future requests
-            ctx.waitUntil(cache.put(cacheKey, response.clone()));
+            // Store shared response in cache without visitor-specific headers.
+            ctx.waitUntil(cache.put(cacheKey, cachedResponse.clone()));
 
-            return response;
-        } catch (err: any) {
-            return new Response(JSON.stringify({ error: err.message }), {
+            const outHeaders = new Headers(cachedResponse.headers);
+            outHeaders.set('X-Visitor-Country', countryHeader);
+            return new Response(cachedResponse.body, { headers: outHeaders });
+        } catch (_) {
+            return new Response(JSON.stringify({ error: 'internal_error' }), {
                 status: 500,
                 headers: { 'Content-Type': 'application/json' },
             });

@@ -215,7 +215,10 @@ class DisplaySettingsPage extends StatelessWidget {
     required Function(T?) onChanged,
   }) {
     final theme = Theme.of(context);
-    final currentItem = items.firstWhere((item) => item.value == value);
+    final currentItem = items.firstWhere(
+      (item) => item.value == value,
+      orElse: () => items.first,
+    );
 
     return Theme(
       data: theme.copyWith(

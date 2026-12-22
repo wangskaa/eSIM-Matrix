@@ -6,6 +6,7 @@ import android.content.IntentFilter
 import android.os.Build
 import android.util.Log
 import androidx.annotation.RequiresApi
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.CopyOnWriteArraySet
 
@@ -16,6 +17,9 @@ class NBridgeBackend(private val context: Context) {
     private val slotSettings = SlotSettingsStore(context)
     private val listeners = CopyOnWriteArraySet<Listener>()
     private val simEventGeneration = AtomicLong(0)
+    private val simResetExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "nbridge-sim-reset").apply { isDaemon = true }
+    }
     @Volatile
     private var lastSimAction: String? = null
 
@@ -24,12 +28,19 @@ class NBridgeBackend(private val context: Context) {
             val action = intent?.action
             lastSimAction = action
             val generation = simEventGeneration.incrementAndGet()
-            omapi.closeAll()
-            tmapi.closeAll()
-            listeners.forEach { listener ->
-                runCatching { listener.onSimStateChanged(action, generation) }
+            simResetExecutor.execute {
+                closeAllConnections()
+                listeners.forEach { listener ->
+                    runCatching { listener.onSimStateChanged(action, generation) }
+                }
             }
         }
+    }
+
+    @Synchronized
+    private fun closeAllConnections() {
+        omapi.closeAll()
+        tmapi.closeAll()
     }
     @Volatile
     private var initialized = false
@@ -114,10 +125,11 @@ class NBridgeBackend(private val context: Context) {
     }
 
     @Synchronized
-    fun connectLogicalChannel(slotId: String, aids: List<String>): LogicalOpenResult {
+    fun connectLogicalChannel(slotId: String, aids: List<String>, ownerUid: Int = -1): LogicalOpenResult {
+        check(slotSettings.isEnabled(slotId)) { "Slot is disabled in OTBridge: $slotId" }
         return when {
-            slotId.startsWith("omapi:") -> omapi.openLogicalChannel(slotId, aids)
-            slotId.startsWith("tmapi:") -> tmapi.openLogicalChannel(slotId, aids)
+            slotId.startsWith("omapi:") -> omapi.openLogicalChannel(slotId, aids, ownerUid)
+            slotId.startsWith("tmapi:") -> tmapi.openLogicalChannel(slotId, aids, ownerUid)
             else -> throw IllegalArgumentException("Unknown slot transport: $slotId")
         }
     }
@@ -133,6 +145,7 @@ class NBridgeBackend(private val context: Context) {
 
     @Synchronized
     fun transmitBasic(slotId: String, apduHex: String, basicAid: String?): String {
+        check(slotSettings.isEnabled(slotId)) { "Slot is disabled in OTBridge: $slotId" }
         return when {
             slotId.startsWith("omapi:") -> omapi.transmitBasic(slotId, apduHex, basicAid)
             slotId.startsWith("tmapi:") -> tmapi.transmitBasic(slotId, apduHex)

@@ -37,10 +37,14 @@ class ShizukuInstallerPlugin :
     FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAware {
 
     private var channel: MethodChannel? = null
+    @Volatile
     private var context: Context? = null
+    @Volatile
     private var activity: android.app.Activity? = null
 
-    private val worker = Executors.newSingleThreadExecutor()
+    private val worker = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "shizuku-installer").apply { isDaemon = true }
+    }
     private val main = android.os.Handler(android.os.Looper.getMainLooper())
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
@@ -55,6 +59,7 @@ class ShizukuInstallerPlugin :
         channel?.setMethodCallHandler(null)
         channel = null
         context = null
+        worker.shutdown()
     }
 
     override fun onAttachedToActivity(binding: ActivityPluginBinding) {
@@ -554,12 +559,13 @@ class ShizukuInstallerPlugin :
     }
 
     private fun openInstaller(ctx: Context, apk: File): String {
+        val hostActivity = activity
         val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.shizuku_install", apk)
         val intent =
             Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(uri, "application/vnd.android.package-archive")
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                if (activity == null) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (hostActivity == null) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
         // Never emit an implicit VIEW with FLAG_GRANT_READ_URI_PERMISSION: only a
         // platform/system package installer (FLAG_SYSTEM) is allowed to receive it.
@@ -567,7 +573,7 @@ class ShizukuInstallerPlugin :
             ?: throw IllegalStateException("no system package installer available")
         intent.setPackage(installerPkg)
         try {
-            (activity ?: ctx).startActivity(intent)
+            (hostActivity ?: ctx).startActivity(intent)
             return "installer_opened"
         } catch (e: ActivityNotFoundException) {
             throw IllegalStateException("no package installer answered", e)

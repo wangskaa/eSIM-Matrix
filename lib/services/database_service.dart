@@ -65,13 +65,23 @@ class DatabaseService {
   DatabaseService.withDatabase(Database database) : _database = database;
 
   Database? _database;
+  Future<Database>? _initFuture;
   final Map<String, int?> _profileSizeCache = {};
   static final Logger _log = Logger('DatabaseService');
 
   Future<Database> get database async {
     if (_database != null) return _database!;
-    _database = await _initDatabase();
-    return _database!;
+    final pending = _initFuture;
+    if (pending != null) return pending;
+    final future = _initDatabase();
+    _initFuture = future;
+    try {
+      _database = await future;
+      return _database!;
+    } catch (_) {
+      _initFuture = null;
+      rethrow;
+    }
   }
 
   Future<Database> _initDatabase() async {
@@ -376,7 +386,7 @@ class DatabaseService {
           'eid': row['eid'],
           'seqNumber': row['seqNumber'],
           'iccid': row['iccid'],
-          'contentHash': _notificationHash(row['content'] as String),
+          'contentHash': _notificationHash(row['content']?.toString() ?? ''),
         },
         conflictAlgorithm: ConflictAlgorithm.replace,
       );
@@ -1112,13 +1122,15 @@ class DatabaseService {
       'remote_servers',
       'scheduled_notifications',
     ];
-    for (var table in tables) {
-      try {
-        await db.delete(table);
-      } catch (e) {
-        _log.warning('Failed to clear table $table: $e');
+    await db.transaction((txn) async {
+      for (var table in tables) {
+        try {
+          await txn.delete(table);
+        } catch (e) {
+          _log.warning('Failed to clear table $table: $e');
+        }
       }
-    }
+    });
     _profileSizeCache.clear();
   }
 

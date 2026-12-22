@@ -350,13 +350,13 @@ class TmapiBridge(private val context: Context) {
         return result
     }
 
-    fun openLogicalChannel(slotId: String, aids: List<String>): LogicalOpenResult {
+    fun openLogicalChannel(slotId: String, aids: List<String>, ownerUid: Int = -1): LogicalOpenResult {
         ensureAvailable()
         require(aids.isNotEmpty()) { "aids must not be empty" }
         val slot = parseSlot(slotId)
         sendTerminalCapabilities(slot.slotIndex, slot.portIndex)
 
-        aids.firstNotNullOfOrNull { aid -> findReusableConnection(slot.slotIndex, slot.portIndex, aid) }?.let { reusable ->
+        aids.firstNotNullOfOrNull { aid -> findReusableConnection(slot.slotIndex, slot.portIndex, aid, ownerUid) }?.let { reusable ->
             return LogicalOpenResult(
                 connectionId = reusable.connectionId,
                 selectedAid = reusable.aid,
@@ -377,6 +377,7 @@ class TmapiBridge(private val context: Context) {
                         portIndex = slot.portIndex,
                         channelNumber = response.channel,
                         aid = aid,
+                        ownerUid = ownerUid,
                         selectResponse = response.selectResponse?.toHex(),
                     )
                     return LogicalOpenResult(
@@ -435,10 +436,11 @@ class TmapiBridge(private val context: Context) {
         }.sortedBy { it.slotId }
     }
 
-    private fun findReusableConnection(slotIndex: Int, portIndex: Int, aid: String): TmapiConnection? {
+    private fun findReusableConnection(slotIndex: Int, portIndex: Int, aid: String, ownerUid: Int): TmapiConnection? {
         return connections.values.firstOrNull { connection ->
             connection.slotIndex == slotIndex &&
                 connection.portIndex == portIndex &&
+                connection.ownerUid == ownerUid &&
                 connection.aid.equals(aid, ignoreCase = true)
         }
     }
@@ -671,6 +673,7 @@ class TmapiBridge(private val context: Context) {
         val portIndex: Int,
         val channelNumber: Int,
         val aid: String,
+        val ownerUid: Int,
         val selectResponse: String?,
     )
 

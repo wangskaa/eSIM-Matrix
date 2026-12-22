@@ -1429,7 +1429,7 @@ class SettingsPage extends StatelessWidget {
           if (PlatformX.isWindows) {
             await io.Process.run('explorer.exe', [
               dbDirectory,
-            ], runInShell: true);
+            ], runInShell: false);
           } else if (PlatformX.isMacOS) {
             await io.Process.run('open', [dbDirectory], runInShell: false);
           } else if (PlatformX.isLinux) {
@@ -1827,6 +1827,11 @@ class SettingsPage extends StatelessWidget {
             child: Text(AppLocalizations.of(context)!.save),
           ),
         ],
+      ),
+    ).whenComplete(
+      () => Future<void>.delayed(
+        const Duration(milliseconds: 350),
+        controller.dispose,
       ),
     );
   }

@@ -47,6 +47,7 @@ class _SmsRelayPageState extends State<SmsRelayPage>
   int? _lastDeliveryAtMillis;
   String? _lastDeliveryError;
   String? _savedChatId;
+  String? _lastSavedCfKey;
   String? _error;
   List<SmsHistoryEntry> _history = const <SmsHistoryEntry>[];
   List<Map<String, Object?>> _gatewayProfiles = const <Map<String, Object?>>[];
@@ -80,8 +81,16 @@ class _SmsRelayPageState extends State<SmsRelayPage>
     RemoteGatewayService.instance.cardStateChange.addListener(
       _onRemoteCardChanged,
     );
+    _endpointController.addListener(_onFormTextChanged);
+    _cfChannelController.addListener(_onFormTextChanged);
+    _tokenController.addListener(_onFormTextChanged);
+    _chatIdController.addListener(_onFormTextChanged);
     _hydrateLinkage();
     unawaited(_load());
+  }
+
+  void _onFormTextChanged() {
+    if (mounted) setState(() {});
   }
 
   void _onRemoteCardChanged() {
@@ -167,6 +176,11 @@ class _SmsRelayPageState extends State<SmsRelayPage>
       _onRemoteCardChanged,
     );
     WidgetsBinding.instance.removeObserver(this);
+    _endpointController.removeListener(_onFormTextChanged);
+    _cfChannelController.removeListener(_onFormTextChanged);
+    _tokenController.removeListener(_onFormTextChanged);
+    _chatIdController.removeListener(_onFormTextChanged);
+    _lastSavedCfKey = null;
     _endpointController.dispose();
     _tokenController.dispose();
     _cfChannelController.dispose();
@@ -445,12 +459,19 @@ class _SmsRelayPageState extends State<SmsRelayPage>
     });
   }
 
-  String _getLiveWebUrl() {
+  String _getLiveWebUrl({bool masked = false}) {
     final endpoint = _endpointController.text.trim().replaceAll(RegExp(r'/+$'), '');
     final channel = _cfChannelController.text.trim();
-    final key = _tokenController.text.trim();
+    final typedKey = _tokenController.text.trim();
+    final key = typedKey.isNotEmpty ? typedKey : (_lastSavedCfKey ?? '');
     final base = endpoint.isNotEmpty ? endpoint : 'https://nexus-relay.nexus-relay.workers.dev';
     if (key.isNotEmpty) {
+      if (masked) {
+        final preview = key.length > 8
+            ? '${key.substring(0, 4)}••••${key.substring(key.length - 4)}'
+            : '••••';
+        return '$base/?channel=$channel#key=$preview';
+      }
       return '$base/?channel=$channel#key=$key';
     }
     return '$base/?channel=$channel';
@@ -539,6 +560,7 @@ class _SmsRelayPageState extends State<SmsRelayPage>
       _error = null;
     });
     try {
+      final savedToken = _tokenController.text.trim();
       await _service.saveConfiguration(
         mode: _mode,
         endpoint: isTelegram ? null : endpoint,
@@ -548,6 +570,9 @@ class _SmsRelayPageState extends State<SmsRelayPage>
         enabled: _enabled,
       );
       if (!mounted) return;
+      if (isCf && savedToken.isNotEmpty) {
+        _lastSavedCfKey = savedToken;
+      }
       _tokenController.clear();
       await _load();
       if (_enabled) {
@@ -594,6 +619,7 @@ class _SmsRelayPageState extends State<SmsRelayPage>
     try {
       await _service.clearToken();
       if (!mounted) return;
+      _lastSavedCfKey = null;
       _tokenController.clear();
       await _load();
       unawaited(RemoteGatewayService.instance.stop());
@@ -1752,7 +1778,7 @@ class _SmsRelayPageState extends State<SmsRelayPage>
                               ),
                               const SizedBox(height: 8),
                               Text(
-                                _getLiveWebUrl(),
+                                _getLiveWebUrl(masked: true),
                                 style: TextStyle(fontSize: 12, fontFamily: 'monospace', color: Theme.of(context).colorScheme.primary),
                                 maxLines: 2,
                                 overflow: TextOverflow.ellipsis,

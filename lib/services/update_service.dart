@@ -38,10 +38,10 @@ class UpdateService {
 
   final http.Client? _httpClient;
 
-  /// This fork publishes its own feed; upstream's file would advertise
-  /// upstream builds under a different package name.
+  /// This fork publishes its own signed-hash feed as a release asset;
+  /// upstream's file would advertise upstream builds under a different package name.
   static const String _defaultConfigUrl =
-      'https://raw.githubusercontent.com/hg552/eSIM-Matrix/main/update_feed.json';
+      'https://github.com/hg552/eSIM-Matrix/releases/download/update-feed/update_feed.json';
 
   /// Set with `--dart-define=APP_UPDATE_FEED_URL=...` at build time.
   static const String _configuredConfigUrl = String.fromEnvironment(

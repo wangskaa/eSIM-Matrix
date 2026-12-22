@@ -69,7 +69,7 @@ void main() async {
 
 void _runMain() async {
   // Initialize synchronous services up-front so logs from later async work are captured.
-  Logger.root.level = Level.ALL;
+  Logger.root.level = kDebugMode ? Level.ALL : Level.INFO;
   LogBuffer().init(); // Start buffering logs
   LogBuffer().startFileLogging(); // Keep this run's full log on disk
   Logger.root.onRecord.listen((record) {
@@ -122,34 +122,31 @@ class _MyAppState extends State<MyApp> {
     _foregroundNotifSub = LocalNotificationService().foregroundNotificationStream.listen((
       notification,
     ) {
-      if (scaffoldMessengerKey.currentState != null) {
-        scaffoldMessengerKey.currentState!.clearSnackBars();
-        scaffoldMessengerKey.currentState!.showSnackBar(
+      final messenger = scaffoldMessengerKey.currentState;
+      final navContext = navigatorKey.currentContext;
+      if (messenger != null && navContext != null && navContext.mounted) {
+        final theme = Theme.of(navContext);
+        messenger.clearSnackBars();
+        messenger.showSnackBar(
           SnackBar(
             behavior: SnackBarBehavior.floating,
             shape: RoundedRectangleBorder(
               borderRadius: BorderRadius.circular(12),
             ),
             margin: const EdgeInsets.all(16),
-            backgroundColor: Theme.of(
-              navigatorKey.currentContext!,
-            ).colorScheme.surface,
+            backgroundColor: theme.colorScheme.surface,
             duration: const Duration(seconds: 4),
             content: Row(
               children: [
                 Container(
                   padding: const EdgeInsets.all(8),
                   decoration: BoxDecoration(
-                    color: Theme.of(
-                      navigatorKey.currentContext!,
-                    ).colorScheme.primary.withValues(alpha: 0.1),
+                    color: theme.colorScheme.primary.withValues(alpha: 0.1),
                     shape: BoxShape.circle,
                   ),
                   child: Icon(
                     Icons.notifications_active_rounded,
-                    color: Theme.of(
-                      navigatorKey.currentContext!,
-                    ).colorScheme.primary,
+                    color: theme.colorScheme.primary,
                     size: 20,
                   ),
                 ),
@@ -164,9 +161,7 @@ class _MyAppState extends State<MyApp> {
                           notification.title!,
                           style: TextStyle(
                             fontWeight: FontWeight.bold,
-                            color: Theme.of(
-                              navigatorKey.currentContext!,
-                            ).colorScheme.onSurface,
+                            color: theme.colorScheme.onSurface,
                           ),
                         ),
                       if (notification.body != null)
@@ -174,9 +169,7 @@ class _MyAppState extends State<MyApp> {
                           notification.body!,
                           style: TextStyle(
                             fontSize: 12,
-                            color: AppTheme.onSurfaceSubtle(
-                              navigatorKey.currentContext!,
-                            ),
+                            color: AppTheme.onSurfaceSubtle(navContext),
                           ),
                         ),
                     ],
@@ -287,6 +280,7 @@ class _AppSettingsScope extends StatefulWidget {
 class _AppSettingsScopeState extends State<_AppSettingsScope> {
   late ThemeMode _themeMode;
   late AppThemeType _themeType;
+  late bool _enableGlassUi;
   String? _locale;
 
   @override
@@ -295,6 +289,7 @@ class _AppSettingsScopeState extends State<_AppSettingsScope> {
     final s = AppSettings();
     _themeMode = s.themeMode;
     _themeType = s.themeType;
+    _enableGlassUi = s.enableGlassUi;
     _locale = s.locale;
     s.addListener(_onChange);
   }
@@ -309,10 +304,12 @@ class _AppSettingsScopeState extends State<_AppSettingsScope> {
     final s = AppSettings();
     if (s.themeMode != _themeMode ||
         s.themeType != _themeType ||
+        s.enableGlassUi != _enableGlassUi ||
         s.locale != _locale) {
       setState(() {
         _themeMode = s.themeMode;
         _themeType = s.themeType;
+        _enableGlassUi = s.enableGlassUi;
         _locale = s.locale;
       });
     }

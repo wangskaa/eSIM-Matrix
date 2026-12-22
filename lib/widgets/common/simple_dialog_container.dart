@@ -13,6 +13,8 @@ class SimpleDialogContainer extends StatelessWidget {
   final String? primaryActionLabel;
   final VoidCallback? onPrimaryAction;
   final bool isLoading;
+  final bool isPrimaryDestructive;
+  final bool isSecondaryDestructive;
   final Widget? headerAction;
 
   const SimpleDialogContainer({
@@ -24,6 +26,8 @@ class SimpleDialogContainer extends StatelessWidget {
     this.primaryActionLabel,
     this.onPrimaryAction,
     this.isLoading = false,
+    this.isPrimaryDestructive = false,
+    this.isSecondaryDestructive = false,
     this.headerAction,
   });
 
@@ -122,7 +126,9 @@ class SimpleDialogContainer extends StatelessWidget {
                                 secondaryActionLabel!,
                                 style: TextStyle(
                                   fontWeight: FontWeight.w600,
-                                  color: AppTheme.onSurfaceSubtle(context),
+                                  color: isSecondaryDestructive
+                                      ? theme.colorScheme.error
+                                      : AppTheme.onSurfaceSubtle(context),
                                 ),
                               ),
                             ),
@@ -136,11 +142,17 @@ class SimpleDialogContainer extends StatelessWidget {
                           Expanded(
                             child: FilledButton(
                               onPressed: isLoading ? null : onPrimaryAction,
-                              style: isSmallScreen
-                                  ? FilledButton.styleFrom(
-                                      visualDensity: VisualDensity.compact,
-                                    )
-                                  : null,
+                              style: FilledButton.styleFrom(
+                                visualDensity: isSmallScreen
+                                    ? VisualDensity.compact
+                                    : null,
+                                backgroundColor: isPrimaryDestructive
+                                    ? theme.colorScheme.error
+                                    : null,
+                                foregroundColor: isPrimaryDestructive
+                                    ? theme.colorScheme.onError
+                                    : null,
+                              ),
                               child: isLoading
                                   ? const LoadingSpinner(
                                       size: 20,

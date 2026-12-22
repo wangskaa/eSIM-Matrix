@@ -324,8 +324,11 @@ class VoWifiService extends ChangeNotifier {
         callHistoryError = 'Call history could not be saved on this device';
       }
       final lease = _lease;
-      await lease?.close();
-      _lease = null;
+      try {
+        await lease?.close();
+      } finally {
+        _lease = null;
+      }
       readerReady = false;
       simReady = false;
       status = {

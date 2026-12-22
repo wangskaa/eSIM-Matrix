@@ -242,7 +242,9 @@ class _VoWifiPageState extends State<VoWifiPage> with WidgetsBindingObserver {
     });
     try {
       await _service.sendSms(_peer.text.trim(), _message.text);
-      _message.clear();
+      if (mounted) {
+        _message.clear();
+      }
     } catch (error) {
       _showError(error);
     } finally {

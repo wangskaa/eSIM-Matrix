@@ -709,6 +709,11 @@ class _BatchDownloadPageState extends State<BatchDownloadPage> {
           ],
         );
       },
+    ).whenComplete(
+      () => Future<void>.delayed(
+        const Duration(milliseconds: 350),
+        ccController.dispose,
+      ),
     );
   }
 

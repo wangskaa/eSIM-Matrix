@@ -176,6 +176,11 @@ class _ProfileTagManagerPageState extends State<ProfileTagManagerPage> {
             ),
           );
         },
+      ).whenComplete(
+        () => Future<void>.delayed(
+          const Duration(milliseconds: 350),
+          noteController.dispose,
+        ),
       );
 
       if (mounted) {

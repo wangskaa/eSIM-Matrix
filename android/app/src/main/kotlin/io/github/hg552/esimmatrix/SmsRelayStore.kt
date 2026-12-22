@@ -331,6 +331,8 @@ internal object SmsRelayStore {
             .remove(KEY_WEBHOOK_TOKEN_CIPHERTEXT)
             .remove(KEY_TELEGRAM_TOKEN_IV)
             .remove(KEY_TELEGRAM_TOKEN_CIPHERTEXT)
+            .remove(KEY_CF_TOKEN_IV)
+            .remove(KEY_CF_TOKEN_CIPHERTEXT)
             .commit()
         check(committed) { "storage_error" }
         runCatching {

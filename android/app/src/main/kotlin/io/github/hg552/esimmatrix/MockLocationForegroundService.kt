@@ -65,18 +65,20 @@ internal class MockLocationForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
+        if (intent?.action == ACTION_STOP || (intent == null && !running)) {
             // The plugin is the only thing that knows how to tear the test
             // providers down, so it is asked to do it rather than the service
             // guessing at LocationManager state.
-            MockLocationPlugin.requestStopFromNotification()
+            if (intent?.action == ACTION_STOP) {
+                MockLocationPlugin.requestStopFromNotification()
+            }
             running = false
             stopSelf()
             return START_NOT_STICKY
         }
         val manager = getSystemService(NotificationManager::class.java)
         manager?.notify(NOTIFICATION_ID, buildNotification())
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     override fun onDestroy() {

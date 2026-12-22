@@ -91,7 +91,7 @@ func (t *proxyTransport) readLoop() {
 	defer t.wg.Done()
 	buffer := make([]byte, 65535)
 	for {
-		data, _, port, err := t.relay.ReadFrom(buffer)
+		data, srcIP, port, err := t.relay.ReadFrom(buffer)
 		if err != nil {
 			select {
 			case <-t.closed:
@@ -107,7 +107,10 @@ func (t *proxyTransport) readLoop() {
 			}
 			return
 		}
-		if port > 0 {
+		if expectedIP := t.RemoteIP(); expectedIP != nil && srcIP != nil && !expectedIP.Equal(srcIP) {
+			continue
+		}
+		if port > 0 && (port == 500 || port == 4500 || port == t.RemotePort()) {
 			t.SetRemotePort(port)
 		}
 		if len(data) == 0 || (len(data) == 1 && data[0] == 255) {

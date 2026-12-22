@@ -43,6 +43,9 @@ class _AppLogsPageState extends State<AppLogsPage> {
     // where setState() is an error. Buffer the record and repaint on a timer,
     // which also coalesces the bursts logged during card I/O.
     _logs.add(record);
+    if (_logs.length > 1000) {
+      _logs.removeRange(0, _logs.length - 1000);
+    }
     _flushTimer ??= Timer(_flushInterval, _flush);
   }
 

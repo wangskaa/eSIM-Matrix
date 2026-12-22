@@ -240,21 +240,22 @@ func (c *callRuntime) dial(ctx context.Context, peer string) error {
 
 	port, err := c.allocateMedia(callCtx)
 	if err != nil {
-		c.setState("failed", err)
+		c.finish("failed", err)
 		return err
 	}
 	payload, err := c.buildRequest(sip.INVITE, peer, callID, cseq, c.localSDP(port))
 	if err != nil {
-		c.setState("failed", err)
+		c.finish("failed", err)
 		return err
 	}
 	responses, unsubscribe, err := c.service.transportRuntime.subscribeResponses(callID)
 	if err != nil {
+		c.finish("failed", err)
 		return err
 	}
 	if err := c.service.transportRuntime.enqueueWrite(ctx, payload); err != nil {
 		unsubscribe()
-		c.setState("failed", err)
+		c.finish("failed", err)
 		return err
 	}
 	go c.watchInvite(callCtx, peer, callID, cseq, responses, unsubscribe)
@@ -1575,6 +1576,9 @@ func (c *callRuntime) runAudioUplink(audio *net.UDPConn, media net.PacketConn, r
 		}
 		var payload []byte
 		if codec == "AMR" {
+			if amr == nil {
+				continue
+			}
 			payload, err = amr.encode(pcm)
 			if err != nil {
 				c.setState("failed", err)
@@ -1667,6 +1671,9 @@ func (c *callRuntime) runRTPDownlink(media net.PacketConn, audio *net.UDPConn) {
 		}
 		var pcm []byte
 		if codec == "AMR" {
+			if amr == nil {
+				continue
+			}
 			amrPayload := decoded.payload
 			if !amrOctetAligned {
 				amrPayload, err = amrBandwidthEfficientToOctetAligned(amrPayload)

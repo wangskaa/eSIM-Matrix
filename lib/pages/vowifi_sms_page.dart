@@ -28,7 +28,7 @@ class _VowifiSmsPageState extends State<VowifiSmsPage> {
   void initState() {
     super.initState();
     _ticker = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (mounted) {
+      if (mounted && _service.sessions.isNotEmpty) {
         setState(() {});
       }
     });
