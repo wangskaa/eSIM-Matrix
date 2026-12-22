@@ -412,9 +412,9 @@ function renderDashboardHtml() {
   <style>
     :root {
       --bg: #0b0d13;
-      --card-bg: rgba(22, 27, 38, 0.85);
-      --card-border: rgba(56, 189, 248, 0.15);
-      --card-hover: rgba(56, 189, 248, 0.25);
+      --card-bg: rgba(22, 27, 38, 0.88);
+      --card-border: rgba(56, 189, 248, 0.16);
+      --card-hover: rgba(56, 189, 248, 0.3);
       --text-main: #f1f5f9;
       --text-muted: #94a3b8;
       --accent: #38bdf8;
@@ -424,12 +424,12 @@ function renderDashboardHtml() {
       --amber: #f59e0b;
       --rose: #f43f5e;
       --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", Helvetica, Arial, sans-serif;
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
       background-color: var(--bg);
-      background-image: 
+      background-image:
         radial-gradient(circle at 15% 15%, rgba(56, 189, 248, 0.08) 0%, transparent 40%),
         radial-gradient(circle at 85% 85%, rgba(16, 185, 129, 0.06) 0%, transparent 40%);
       color: var(--text-main);
@@ -438,21 +438,23 @@ function renderDashboardHtml() {
       display: flex;
       flex-direction: column;
       align-items: center;
-      padding: 20px 16px 40px;
+      padding: 20px 16px 48px;
     }
-    .container { width: 100%; max-width: 680px; }
-    
+    .container { width: 100%; max-width: 760px; }
+
     /* Top Bar */
     .header {
       display: flex;
       justify-content: space-between;
       align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
       padding: 16px 20px;
       background: var(--card-bg);
       backdrop-filter: blur(12px);
       border: 1px solid var(--card-border);
       border-radius: 16px;
-      margin-bottom: 20px;
+      margin-bottom: 14px;
       box-shadow: 0 4px 24px rgba(0,0,0,0.4);
     }
     .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 1.15rem; letter-spacing: -0.02em; }
@@ -464,81 +466,165 @@ function renderDashboardHtml() {
     }
     .status-badge {
       display: flex; align-items: center; gap: 6px; font-size: 0.82rem; font-weight: 600;
-      padding: 4px 10px; border-radius: 999px; background: rgba(16, 185, 129, 0.12);
-      border: 1px solid rgba(16, 185, 129, 0.3); color: var(--emerald);
+      padding: 5px 11px; border-radius: 999px; background: rgba(16, 185, 129, 0.12);
+      border: 1px solid rgba(16, 185, 129, 0.32); color: var(--emerald);
+      transition: all 0.2s;
+    }
+    .status-badge.warn {
+      background: rgba(245, 158, 11, 0.12); border-color: rgba(245, 158, 11, 0.35); color: #fbbf24;
     }
     .status-badge.offline {
-      background: rgba(244, 63, 94, 0.12); border-color: rgba(244, 63, 94, 0.3); color: var(--rose);
+      background: rgba(244, 63, 94, 0.12); border-color: rgba(244, 63, 94, 0.32); color: var(--rose);
     }
-    .status-dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; box-shadow: 0 0 8px currentColor; }
-    
+    .status-dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; box-shadow: 0 0 8px currentColor; flex-shrink: 0; }
+
     /* Meta strip */
     .meta-bar {
       display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;
-      margin-bottom: 20px; padding: 0 4px; font-size: 0.82rem; color: var(--text-muted);
+      margin-bottom: 14px; padding: 0 2px; font-size: 0.82rem; color: var(--text-muted);
     }
     .chip {
       background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.08);
-      padding: 4px 10px; border-radius: 8px; display: inline-flex; align-items: center; gap: 6px;
+      padding: 5px 10px; border-radius: 8px; display: inline-flex; align-items: center; gap: 6px;
       cursor: pointer; transition: all 0.2s;
     }
     .chip:hover { border-color: var(--accent); color: var(--text-main); }
-    .controls { display: flex; gap: 8px; }
+    .controls { display: flex; flex-wrap: wrap; gap: 6px; }
     .btn-ctrl {
-      background: transparent; border: 1px solid rgba(255,255,255,0.12);
+      background: rgba(255,255,255,0.02); border: 1px solid rgba(255,255,255,0.12);
       color: var(--text-muted); padding: 5px 10px; border-radius: 8px;
-      cursor: pointer; font-size: 0.8rem; display: flex; align-items: center; gap: 4px;
+      cursor: pointer; font-size: 0.79rem; display: inline-flex; align-items: center; gap: 4px;
       transition: all 0.2s;
     }
-    .btn-ctrl:hover, .btn-ctrl.active { border-color: var(--accent); color: var(--accent); }
+    .btn-ctrl:hover, .btn-ctrl.active { border-color: var(--accent); color: var(--accent); background: rgba(56, 189, 248, 0.08); }
+    .btn-ctrl.spinning .spin-icon { display: inline-block; animation: spin 0.7s linear infinite; }
+    @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
 
     /* Security banner */
     .sec-banner {
       background: rgba(16, 185, 129, 0.08); border: 1px solid rgba(16, 185, 129, 0.25);
-      border-radius: 12px; padding: 10px 14px; margin-bottom: 20px; font-size: 0.82rem;
+      border-radius: 12px; padding: 10px 14px; margin-bottom: 14px; font-size: 0.82rem;
       display: flex; align-items: center; justify-content: space-between; gap: 8px; color: #a7f3d0;
     }
     .sec-banner.warn {
       background: rgba(245, 158, 11, 0.08); border-color: rgba(245, 158, 11, 0.3); color: #fde68a;
     }
-    .btn-link { background: none; border: none; color: inherit; font-weight: 700; text-decoration: underline; cursor: pointer; }
+    .btn-link { background: none; border: none; color: inherit; font-weight: 700; text-decoration: underline; cursor: pointer; flex-shrink: 0; }
+
+    /* Search & Filter Toolbar */
+    .toolbar {
+      background: var(--card-bg);
+      border: 1px solid var(--card-border);
+      border-radius: 14px;
+      padding: 12px 14px;
+      margin-bottom: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .search-row { display: flex; gap: 8px; align-items: center; }
+    .search-wrap { position: relative; flex: 1; }
+    .search-input {
+      width: 100%;
+      padding: 8px 32px 8px 34px;
+      background: rgba(11, 13, 19, 0.8);
+      border: 1px solid rgba(255,255,255,0.12);
+      border-radius: 10px;
+      color: var(--text-main);
+      font-size: 0.85rem;
+      outline: none;
+      transition: border-color 0.2s;
+    }
+    .search-input:focus { border-color: var(--accent); }
+    .search-input::placeholder { color: #64748b; }
+    .search-icon {
+      position: absolute; left: 10px; top: 50%; transform: translateY(-50%);
+      font-size: 0.85rem; color: var(--text-muted); pointer-events: none;
+    }
+    .search-clear {
+      position: absolute; right: 6px; top: 50%; transform: translateY(-50%);
+      background: transparent; border: none; color: var(--text-muted);
+      cursor: pointer; font-size: 0.9rem; padding: 2px 6px; display: none;
+    }
+    .search-clear.show { display: inline-block; }
+    .search-clear:hover { color: #fff; }
+    .filter-row {
+      display: flex; align-items: center; justify-content: space-between;
+      flex-wrap: wrap; gap: 8px;
+    }
+    .filter-chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+    .filter-chip {
+      background: rgba(255,255,255,0.04);
+      border: 1px solid rgba(255,255,255,0.1);
+      color: var(--text-muted);
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 0.77rem;
+      cursor: pointer;
+      transition: all 0.2s;
+    }
+    .filter-chip:hover { border-color: var(--accent); color: var(--text-main); }
+    .filter-chip.active {
+      background: rgba(56, 189, 248, 0.16);
+      border-color: var(--accent);
+      color: var(--accent);
+      font-weight: 600;
+    }
+    .toolbar-meta {
+      font-size: 0.76rem; color: var(--text-muted);
+      display: flex; align-items: center; gap: 8px;
+    }
 
     /* SMS Card */
-    .sms-list { display: flex; flex-direction: column; gap: 16px; }
+    .sms-list { display: flex; flex-direction: column; gap: 14px; }
     .card {
       background: var(--card-bg);
       border: 1px solid var(--card-border);
       border-radius: 16px;
-      padding: 20px;
+      padding: 18px 20px;
       backdrop-filter: blur(12px);
       box-shadow: 0 4px 20px rgba(0,0,0,0.3);
       position: relative;
       transition: transform 0.2s, border-color 0.2s;
-      animation: fadeIn 0.3s ease-out;
+      animation: fadeIn 0.25s ease-out;
     }
     .card:hover { border-color: var(--card-hover); }
     @keyframes fadeIn {
-      from { opacity: 0; transform: translateY(-8px); }
+      from { opacity: 0; transform: translateY(-6px); }
       to { opacity: 1; transform: translateY(0); }
     }
     .card-head {
-      display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 12px;
+      display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;
+      margin-bottom: 12px;
     }
-    .sender-group { display: flex; align-items: center; gap: 8px; }
-    .sender { font-size: 1.05rem; font-weight: 700; color: #fff; }
+    .sender-group { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+    .sender { font-size: 1.02rem; font-weight: 700; color: #fff; }
     .slot-tag {
-      font-size: 0.72rem; padding: 2px 6px; border-radius: 4px;
-      background: rgba(56, 189, 248, 0.15); color: var(--accent); border: 1px solid rgba(56, 189, 248, 0.3);
+      font-size: 0.72rem; padding: 2px 7px; border-radius: 5px;
+      background: rgba(56, 189, 248, 0.14); color: var(--accent); border: 1px solid rgba(56, 189, 248, 0.3);
     }
+    .card-head-right { display: flex; align-items: center; gap: 8px; }
     .time { font-size: 0.78rem; color: var(--text-muted); }
+    .btn-copy-body {
+      background: rgba(255,255,255,0.04);
+      border: 1px solid rgba(255,255,255,0.12);
+      color: var(--text-muted);
+      padding: 3px 8px;
+      border-radius: 6px;
+      font-size: 0.74rem;
+      cursor: pointer;
+      transition: all 0.2s;
+    }
+    .btn-copy-body:hover { border-color: var(--accent); color: var(--accent); }
+    .btn-copy-body.copied { border-color: var(--emerald); color: var(--emerald); }
 
     /* Big OTP Highlight Box */
     .otp-box {
-      background: rgba(15, 23, 42, 0.75);
-      border: 1px dashed rgba(56, 189, 248, 0.4);
+      background: rgba(15, 23, 42, 0.78);
+      border: 1px dashed rgba(56, 189, 248, 0.42);
       border-radius: 12px;
-      padding: 14px 18px;
-      margin-bottom: 14px;
+      padding: 13px 16px;
+      margin-bottom: 12px;
       display: flex;
       justify-content: space-between;
       align-items: center;
@@ -546,11 +632,12 @@ function renderDashboardHtml() {
     }
     .otp-code {
       font-family: var(--font-mono);
-      font-size: 1.85rem;
+      font-size: 1.8rem;
       font-weight: 800;
-      letter-spacing: 0.18em;
+      letter-spacing: 0.16em;
       color: #38bdf8;
       text-shadow: 0 0 16px var(--accent-glow);
+      user-select: all;
     }
     .btn-copy {
       background: linear-gradient(135deg, #0284c7, #0ea5e9);
@@ -559,11 +646,12 @@ function renderDashboardHtml() {
       padding: 8px 16px;
       border-radius: 8px;
       font-weight: 700;
-      font-size: 0.88rem;
+      font-size: 0.86rem;
       cursor: pointer;
-      display: flex;
+      display: inline-flex;
       align-items: center;
       gap: 6px;
+      flex-shrink: 0;
       box-shadow: 0 2px 10px rgba(14, 165, 233, 0.3);
       transition: all 0.2s;
     }
@@ -576,9 +664,10 @@ function renderDashboardHtml() {
     .sms-body {
       color: #cbd5e1;
       font-size: 0.92rem;
-      line-height: 1.55;
+      line-height: 1.6;
       word-break: break-word;
-      background: rgba(0,0,0,0.18);
+      white-space: pre-wrap;
+      background: rgba(0,0,0,0.2);
       padding: 10px 12px;
       border-radius: 8px;
       border-left: 3px solid rgba(56, 189, 248, 0.4);
@@ -594,7 +683,7 @@ function renderDashboardHtml() {
     /* Empty state */
     .empty-state {
       text-align: center;
-      padding: 60px 20px;
+      padding: 56px 20px;
       color: var(--text-muted);
     }
     .pulse-ring {
@@ -607,6 +696,13 @@ function renderDashboardHtml() {
     @keyframes pulse {
       0%, 100% { transform: scale(1); opacity: 0.6; }
       50% { transform: scale(1.15); opacity: 1; }
+    }
+
+    .footer-hints {
+      margin-top: 22px;
+      text-align: center;
+      font-size: 0.74rem;
+      color: #64748b;
     }
 
     /* Modal */
@@ -638,7 +734,7 @@ function renderDashboardHtml() {
       position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%) translateY(100px);
       background: #10b981; color: #000; font-weight: 700; padding: 10px 20px; border-radius: 999px;
       box-shadow: 0 4px 20px var(--emerald-glow); opacity: 0; transition: all 0.3s cubic-bezier(0.18, 0.89, 0.32, 1.28);
-      z-index: 999;
+      z-index: 999; pointer-events: none;
     }
     .toast.show { transform: translateX(-50%) translateY(0); opacity: 1; }
   </style>
@@ -651,21 +747,24 @@ function renderDashboardHtml() {
         <div class="brand-icon">⚡</div>
         <span>eSIM-Matrix</span>
       </div>
-      <div id="deviceStatus" class="status-badge offline">
+      <div id="deviceStatus" class="status-badge warn" title="通道实时连接状态">
         <span class="status-dot"></span>
-        <span id="deviceStatusText">备用机离线</span>
+        <span id="deviceStatusText">正在连接...</span>
       </div>
     </header>
 
     <!-- Meta / Controls Bar -->
     <div class="meta-bar">
-      <div class="chip" id="channelChip" title="点击复制完整接码链接">
+      <div class="chip" id="channelChip" title="点击复制完整专属接码链接">
         <span>🔗 通道:</span>
         <strong id="channelName">未配置</strong>
       </div>
       <div class="controls">
-        <button id="btnSound" class="btn-ctrl active" title="提示音">🔊 声音</button>
-        <button id="btnNotify" class="btn-ctrl" title="桌面通知">🔔 桌面提醒</button>
+        <button id="btnRefresh" class="btn-ctrl" title="立即刷新 (快捷键 R)"><span class="spin-icon">🔄</span> 刷新</button>
+        <button id="btnAutoCopy" class="btn-ctrl" title="新验证码到达时自动复制到剪贴板">⚡ 自动复制</button>
+        <button id="btnSound" class="btn-ctrl active" title="新短信提示音">🔊 声音</button>
+        <button id="btnNotify" class="btn-ctrl" title="浏览器桌面通知">🔔 桌面提醒</button>
+        <button id="btnClearView" class="btn-ctrl" title="仅清空当前界面视图（不删云端记录）">🧹 清屏</button>
         <button id="btnKey" class="btn-ctrl" title="配置解密密钥">🔑 密钥</button>
       </div>
     </div>
@@ -679,14 +778,36 @@ function renderDashboardHtml() {
       <button class="btn-link" id="btnChangeKey">更换</button>
     </div>
 
+    <!-- Search & Filter Toolbar -->
+    <section class="toolbar" aria-label="搜索与筛选">
+      <div class="search-row">
+        <div class="search-wrap">
+          <span class="search-icon">🔍</span>
+          <input type="text" id="searchInput" class="search-input" placeholder="搜索号码、验证码、运营商或短信内容... (按 / 聚焦)" autocomplete="off">
+          <button type="button" id="btnSearchClear" class="search-clear" title="清除搜索">✕</button>
+        </div>
+      </div>
+      <div class="filter-row">
+        <div class="filter-chips" id="filterChips"></div>
+        <div class="toolbar-meta">
+          <span id="msgCountMeta">共 0 条</span>
+          <button type="button" class="btn-link" id="btnRestoreView" style="display:none;color:var(--accent);font-size:0.76rem;">恢复全部</button>
+        </div>
+      </div>
+    </section>
+
     <!-- Live SMS Cards -->
     <main class="sms-list" id="smsContainer">
       <div class="empty-state" id="emptyState">
         <div class="pulse-ring">📡</div>
-        <p><strong>等待备用机接码中...</strong></p>
-        <p style="font-size:0.82rem;margin-top:6px;">当实体 eUICC 卡槽收到新短信时，将通过加密隧道秒级推送到此处</p>
+        <p><strong id="emptyTitle">等待新短信送达...</strong></p>
+        <p id="emptyDesc" style="font-size:0.82rem;margin-top:6px;">当手机收到新短信或来电时，将通过加密隧道自动推送并在此实时解密</p>
       </div>
     </main>
+
+    <div class="footer-hints">
+      快捷键：<code>/</code> 搜索 · <code>R</code> 刷新 · <code>Esc</code> 清除/关闭 · 端到端加密，密钥仅保存在本地浏览器
+    </div>
   </div>
 
   <!-- Key Setup Modal -->
@@ -714,19 +835,50 @@ function renderDashboardHtml() {
 
   <script>
     // -------------------------------------------------------------------------
-    // Client-side E2EE Core & Live SSE / Polling Stream
+    // Client-side E2EE Core, Real-time Polling, Search/Filter & UX Helpers
     // -------------------------------------------------------------------------
+    const BASE_TITLE = 'eSIM-Matrix 实时接码看板';
+    const PREF_KEY = 'esim_matrix_sms_prefs_v1';
+
+    function loadPrefs() {
+      try {
+        return JSON.parse(localStorage.getItem(PREF_KEY) || '{}') || {};
+      } catch (_) {
+        return {};
+      }
+    }
+    function savePrefs(patch) {
+      try {
+        const next = { ...loadPrefs(), ...patch };
+        localStorage.setItem(PREF_KEY, JSON.stringify(next));
+      } catch (_) {}
+    }
+
+    const savedPrefs = loadPrefs();
     const state = {
       channel: '',
       keyRaw: '',
       cryptoKey: null,
       tokenHex: '',
-      soundEnabled: true,
-      notifyEnabled: false,
+      soundEnabled: savedPrefs.soundEnabled !== false,
+      autoCopyOtp: savedPrefs.autoCopyOtp === true,
+      notifyEnabled: savedPrefs.notifyEnabled === true && 'Notification' in window && Notification.permission === 'granted',
+      onlyOtp: false,
+      slotFilter: 'all',
+      searchQuery: '',
+      clearedBefore: 0,
+      unreadCount: 0,
+      latestOtp: '',
       seenIds: new Set(),
       items: [],
-      deviceOnline: false,
-      lastHeartbeatTime: 0,
+      byId: new Map(),
+      initialPollDone: false,
+      pollInFlight: false,
+      consecutiveFailures: 0,
+      lastPollOkAt: 0,
+      lastHeartbeat: null,
+      lastHeartbeatMeta: null,
+      pollTimer: null,
     };
 
     // DOM Elements
@@ -739,8 +891,18 @@ function renderDashboardHtml() {
       secBannerText: document.getElementById('secBannerText'),
       smsContainer: document.getElementById('smsContainer'),
       emptyState: document.getElementById('emptyState'),
+      emptyTitle: document.getElementById('emptyTitle'),
+      emptyDesc: document.getElementById('emptyDesc'),
+      searchInput: document.getElementById('searchInput'),
+      btnSearchClear: document.getElementById('btnSearchClear'),
+      filterChips: document.getElementById('filterChips'),
+      msgCountMeta: document.getElementById('msgCountMeta'),
+      btnRestoreView: document.getElementById('btnRestoreView'),
+      btnRefresh: document.getElementById('btnRefresh'),
+      btnAutoCopy: document.getElementById('btnAutoCopy'),
       btnSound: document.getElementById('btnSound'),
       btnNotify: document.getElementById('btnNotify'),
+      btnClearView: document.getElementById('btnClearView'),
       btnKey: document.getElementById('btnKey'),
       btnChangeKey: document.getElementById('btnChangeKey'),
       keyModal: document.getElementById('keyModal'),
@@ -767,8 +929,8 @@ function renderDashboardHtml() {
         const osc = ctx.createOscillator();
         const gain = ctx.createGain();
         osc.type = 'sine';
-        osc.frequency.setValueAtTime(587.33, ctx.currentTime); // D5
-        osc.frequency.exponentialRampToValueAtTime(880, ctx.currentTime + 0.12); // A5
+        osc.frequency.setValueAtTime(587.33, ctx.currentTime);
+        osc.frequency.exponentialRampToValueAtTime(880, ctx.currentTime + 0.12);
         gain.gain.setValueAtTime(0.2, ctx.currentTime);
         gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.4);
         osc.connect(gain);
@@ -778,10 +940,35 @@ function renderDashboardHtml() {
       } catch (_) {}
     }
 
+    let toastTimer = null;
     function showToast(text) {
       dom.toast.textContent = text;
       dom.toast.classList.add('show');
-      setTimeout(() => dom.toast.classList.remove('show'), 2000);
+      if (toastTimer) clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => dom.toast.classList.remove('show'), 2200);
+    }
+
+    async function copyText(text) {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        try {
+          await navigator.clipboard.writeText(text);
+          return true;
+        } catch (_) {}
+      }
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+        return ok;
+      } catch (_) {
+        return false;
+      }
     }
 
     // WebCrypto Helpers
@@ -792,13 +979,11 @@ function renderDashboardHtml() {
 
     function parseKeyBytes(str) {
       const clean = str.trim();
-      // Hex (64 chars)
       if (/^[a-fA-F0-9]{64}$/.test(clean)) {
         const arr = new Uint8Array(32);
         for (let i = 0; i < 32; i++) arr[i] = parseInt(clean.substr(i * 2, 2), 16);
         return arr;
       }
-      // Base64
       try {
         const bin = atob(clean);
         if (bin.length === 32) {
@@ -863,8 +1048,9 @@ function renderDashboardHtml() {
       if (diff < 15) return '刚刚';
       if (diff < 60) return diff + '秒前';
       if (diff < 3600) return Math.floor(diff / 60) + '分钟前';
+      if (diff < 86400) return Math.floor(diff / 3600) + '小时前';
       const d = new Date(epoch);
-      return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      return (d.getMonth() + 1) + '/' + d.getDate() + ' ' + d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     }
 
     function escapeHtml(str) {
@@ -876,176 +1062,353 @@ function renderDashboardHtml() {
         .replace(/'/g, '&#39;');
     }
 
-    function renderCard(msg) {
-      const otp = msg.otp || extractOtp(msg.body);
+    function getSlotLabel(msg) {
+      const slotStr = msg.slot ? \`SIM \${msg.slot}\` : '';
+      const carrierStr = msg.carrier ? \` · \${msg.carrier}\` : '';
+      return (slotStr + carrierStr).trim();
+    }
+
+    function updateDocumentTitle() {
+      if (state.unreadCount > 0) {
+        const otpHint = state.latestOtp ? \` 验证码 \${state.latestOtp}\` : ' 新短信';
+        document.title = \`(\${state.unreadCount})\${otpHint} - eSIM-Matrix\`;
+      } else {
+        document.title = BASE_TITLE;
+      }
+    }
+
+    function updateStatusBadge(kind, text, tooltip) {
+      dom.deviceStatus.className = kind === 'ok'
+        ? 'status-badge'
+        : kind === 'warn'
+          ? 'status-badge warn'
+          : 'status-badge offline';
+      dom.deviceStatusText.textContent = text;
+      if (tooltip) dom.deviceStatus.title = tooltip;
+    }
+
+    function refreshLiveStatus() {
+      if (!state.cryptoKey) {
+        updateStatusBadge('warn', '未配置密钥', '请先配置通道 AES-256 解密密钥');
+        return;
+      }
+      if (state.consecutiveFailures >= 2) {
+        updateStatusBadge('offline', '连接异常 · 重试中', '轮询云端通道失败，正在自动重连');
+        return;
+      }
+      if (state.lastHeartbeat && (Date.now() - (state.lastHeartbeat.timestamp || 0)) < 90000) {
+        let detail = '备用机在线';
+        const meta = state.lastHeartbeatMeta;
+        if (meta && meta.battery) detail += \` · \${meta.battery}%\`;
+        if (meta && meta.carrier) detail += \` · \${meta.carrier}\`;
+        updateStatusBadge('ok', detail, '已收到设备实时心跳');
+        return;
+      }
+      if (state.lastPollOkAt > 0) {
+        const newestTs = state.items.length > 0 ? state.items[0].timestamp : 0;
+        const activeHint = newestTs ? \` · \${formatTime(newestTs)}收信\` : '';
+        updateStatusBadge(
+          'ok',
+          \`实时监听中\${activeHint}\`,
+          \`上次同步：\${new Date(state.lastPollOkAt).toLocaleTimeString()}\`
+        );
+      }
+    }
+
+    function getVisibleItems() {
+      const q = state.searchQuery.trim().toLowerCase();
+      return state.items.filter((msg) => {
+        if (state.clearedBefore && (msg.timestamp || 0) <= state.clearedBefore) return false;
+        if (state.onlyOtp && !msg._otp) return false;
+        if (state.slotFilter !== 'all' && msg._slotLabel !== state.slotFilter) return false;
+        if (q) {
+          const hay = \`\${msg.sender || ''} \${msg.body || ''} \${msg._otp || ''} \${msg._slotLabel || ''}\`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+    }
+
+    function renderFilterChips() {
+      const nonCleared = state.items.filter((m) => !state.clearedBefore || (m.timestamp || 0) > state.clearedBefore);
+      const otpCount = nonCleared.filter((m) => Boolean(m._otp)).length;
+      const slotCounts = new Map();
+      for (const m of nonCleared) {
+        if (m._slotLabel) {
+          slotCounts.set(m._slotLabel, (slotCounts.get(m._slotLabel) || 0) + 1);
+        }
+      }
+      if (state.slotFilter !== 'all' && !slotCounts.has(state.slotFilter)) {
+        state.slotFilter = 'all';
+      }
+
+      const parts = [];
+      parts.push(\`<button type="button" class="filter-chip \${!state.onlyOtp && state.slotFilter === 'all' ? 'active' : ''}" data-filter-type="reset">全部 (\${nonCleared.length})</button>\`);
+      parts.push(\`<button type="button" class="filter-chip \${state.onlyOtp ? 'active' : ''}" data-filter-type="otp">仅验证码 (\${otpCount})</button>\`);
+      for (const [slotLabel, count] of slotCounts.entries()) {
+        const active = state.slotFilter === slotLabel ? 'active' : '';
+        parts.push(\`<button type="button" class="filter-chip \${active}" data-filter-type="slot" data-slot="\${escapeHtml(slotLabel)}">\${escapeHtml(slotLabel)} (\${count})</button>\`);
+      }
+      dom.filterChips.innerHTML = parts.join('');
+    }
+
+    function buildCardHtml(msg) {
+      const otp = msg._otp;
       let bodyHtml = escapeHtml(msg.body);
       if (otp) {
         const escapedOtp = escapeHtml(otp);
         bodyHtml = bodyHtml.split(escapedOtp).join('<span class="highlight-otp">' + escapedOtp + '</span>');
       }
-
-      const card = document.createElement('div');
-      card.className = 'card';
-      card.id = 'card_' + msg.id;
-
-      let otpHtml = '';
-      if (otp) {
-        otpHtml = \`
+      const otpHtml = otp
+        ? \`
           <div class="otp-box">
             <span class="otp-code">\${escapeHtml(otp.split('').join(' '))}</span>
-            <button class="btn-copy" type="button" data-otp="\${escapeHtml(otp)}">
+            <button class="btn-copy" type="button" data-action="copy-otp" data-otp="\${escapeHtml(otp)}">
               <span>📋</span> 复制
             </button>
           </div>
-        \`;
-      }
-
-      const slotStr = msg.slot ? \`SIM \${msg.slot}\` : '';
-      const carrierStr = msg.carrier ? \` · \${msg.carrier}\` : '';
-      const slotTag = (slotStr || carrierStr) ? \`<span class="slot-tag">\${escapeHtml(slotStr + carrierStr)}</span>\` : '';
+        \`
+        : '';
+      const slotTag = msg._slotLabel
+        ? \`<span class="slot-tag">\${escapeHtml(msg._slotLabel)}</span>\`
+        : '';
       const timeTitle = escapeHtml(new Date(msg.timestamp).toLocaleString());
 
-      card.innerHTML = \`
-        <div class="card-head">
-          <div class="sender-group">
-            <span class="sender">\${escapeHtml(msg.sender || '未知号码')}</span>
-            \${slotTag}
+      return \`
+        <article class="card" data-id="\${escapeHtml(msg.id)}">
+          <div class="card-head">
+            <div class="sender-group">
+              <span class="sender">\${escapeHtml(msg.sender || '未知号码')}</span>
+              \${slotTag}
+            </div>
+            <div class="card-head-right">
+              <span class="time" data-ts="\${Number(msg.timestamp) || 0}" title="\${timeTitle}">\${escapeHtml(formatTime(msg.timestamp))}</span>
+              <button class="btn-copy-body" type="button" data-action="copy-body" data-id="\${escapeHtml(msg.id)}" title="复制整条短信内容">📄 复制全文</button>
+            </div>
           </div>
-          <span class="time" title="\${timeTitle}">\${escapeHtml(formatTime(msg.timestamp))}</span>
-        </div>
-        \${otpHtml}
-        <div class="sms-body">\${bodyHtml}</div>
+          \${otpHtml}
+          <div class="sms-body">\${bodyHtml}</div>
+        </article>
       \`;
-
-      return card;
     }
 
-    function copyOtp(code, btn) {
-      navigator.clipboard.writeText(code).then(() => {
-        btn.innerHTML = '<span>✓</span> 已复制';
-        btn.classList.add('copied');
-        showToast('验证码 ' + code + ' 已复制');
-        setTimeout(() => {
-          btn.innerHTML = '<span>📋</span> 复制';
-          btn.classList.remove('copied');
-        }, 2000);
-      });
+    function renderList() {
+      renderFilterChips();
+      const visible = getVisibleItems();
+      const totalNonCleared = state.items.filter((m) => !state.clearedBefore || (m.timestamp || 0) > state.clearedBefore).length;
+      dom.msgCountMeta.textContent = visible.length === totalNonCleared
+        ? \`共 \${visible.length} 条\`
+        : \`显示 \${visible.length} / \${totalNonCleared} 条\`;
+      dom.btnRestoreView.style.display = state.clearedBefore > 0 ? 'inline' : 'none';
+
+      if (visible.length === 0) {
+        const hasFilter = Boolean(state.searchQuery.trim()) || state.onlyOtp || state.slotFilter !== 'all';
+        dom.emptyTitle.textContent = hasFilter
+          ? '没有匹配的短信记录'
+          : state.clearedBefore > 0
+            ? '当前视图已清空'
+            : '等待新短信送达...';
+        dom.emptyDesc.textContent = hasFilter
+          ? '尝试清空关键词或切换筛选条件'
+          : state.clearedBefore > 0
+            ? '新到达的短信会继续实时显示，也可点击右上角「恢复全部」查看历史'
+            : '当手机收到新短信或来电时，将通过加密隧道自动推送并在此实时解密';
+        dom.emptyState.style.display = '';
+        dom.smsContainer.innerHTML = '';
+        dom.smsContainer.appendChild(dom.emptyState);
+        return;
+      }
+
+      dom.emptyState.style.display = 'none';
+      dom.smsContainer.innerHTML = visible.map(buildCardHtml).join('');
     }
-    dom.smsContainer.addEventListener('click', (event) => {
-      const btn = event.target && event.target.closest ? event.target.closest('.btn-copy') : null;
+
+    function refreshRelativeTimes() {
+      const nodes = dom.smsContainer.querySelectorAll('.time[data-ts]');
+      for (const el of nodes) {
+        const ts = Number(el.getAttribute('data-ts'));
+        if (ts > 0) el.textContent = formatTime(ts);
+      }
+      refreshLiveStatus();
+    }
+
+    dom.smsContainer.addEventListener('click', async (event) => {
+      const btn = event.target && event.target.closest ? event.target.closest('button[data-action]') : null;
       if (!btn) return;
-      const code = btn.getAttribute('data-otp');
-      if (code) copyOtp(code, btn);
+      const action = btn.getAttribute('data-action');
+      if (action === 'copy-otp') {
+        const code = btn.getAttribute('data-otp');
+        if (!code) return;
+        const ok = await copyText(code);
+        if (ok) {
+          btn.innerHTML = '<span>✓</span> 已复制';
+          btn.classList.add('copied');
+          showToast('验证码 ' + code + ' 已复制');
+          setTimeout(() => {
+            btn.innerHTML = '<span>📋</span> 复制';
+            btn.classList.remove('copied');
+          }, 2000);
+        }
+      } else if (action === 'copy-body') {
+        const id = btn.getAttribute('data-id');
+        const msg = id ? state.byId.get(id) : null;
+        if (!msg) return;
+        const ok = await copyText(msg.body || '');
+        if (ok) {
+          btn.textContent = '✓ 已复制';
+          btn.classList.add('copied');
+          showToast('已复制整条短信');
+          setTimeout(() => {
+            btn.textContent = '📄 复制全文';
+            btn.classList.remove('copied');
+          }, 1800);
+        }
+      }
     });
 
-    function updateDeviceStatus(online, meta) {
-      state.deviceOnline = online;
-      if (online) {
-        dom.deviceStatus.className = 'status-badge';
-        let detail = '备用机在线';
-        if (meta && meta.battery) detail += \` · \${meta.battery}%\`;
-        if (meta && meta.carrier) detail += \` · \${meta.carrier}\`;
-        dom.deviceStatusText.textContent = detail;
-      } else {
-        dom.deviceStatus.className = 'status-badge offline';
-        dom.deviceStatusText.textContent = '备用机离线';
+    dom.filterChips.addEventListener('click', (event) => {
+      const chip = event.target && event.target.closest ? event.target.closest('.filter-chip') : null;
+      if (!chip) return;
+      const type = chip.getAttribute('data-filter-type');
+      if (type === 'reset') {
+        state.onlyOtp = false;
+        state.slotFilter = 'all';
+      } else if (type === 'otp') {
+        state.onlyOtp = !state.onlyOtp;
+      } else if (type === 'slot') {
+        const slot = chip.getAttribute('data-slot') || 'all';
+        state.slotFilter = state.slotFilter === slot ? 'all' : slot;
       }
-    }
+      renderList();
+    });
 
     // Ingest & Process Encrypted Item
     async function processEncryptedItem(item, isNewArrival = false) {
-      if (!item || !item.id || state.seenIds.has(item.id)) return;
+      if (!item || !item.id || state.seenIds.has(item.id)) return false;
       state.seenIds.add(item.id);
 
       try {
         const decrypted = await decryptPayload(item.iv, item.ciphertext);
         decrypted.id = item.id;
-        decrypted.timestamp = item.timestamp || decrypted.timestamp;
-        
-        dom.emptyState.style.display = 'none';
-        const card = renderCard(decrypted);
-        dom.smsContainer.insertBefore(card, dom.smsContainer.firstChild);
+        decrypted.timestamp = item.timestamp || decrypted.timestamp || Date.now();
+        decrypted._otp = decrypted.otp || extractOtp(decrypted.body);
+        decrypted._slotLabel = getSlotLabel(decrypted);
+
+        state.byId.set(decrypted.id, decrypted);
+        state.items.push(decrypted);
+        state.items.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
 
         if (isNewArrival) {
           playChime();
-          const otp = decrypted.otp || extractOtp(decrypted.body);
-          if (state.notifyEnabled && Notification.permission === 'granted') {
-            new Notification('⚡ 新验证码: ' + (otp || decrypted.sender), {
+          const otp = decrypted._otp;
+          if (document.hidden) {
+            state.unreadCount += 1;
+            if (otp) state.latestOtp = otp;
+            updateDocumentTitle();
+          } else if (state.autoCopyOtp && otp) {
+            const copied = await copyText(otp);
+            if (copied) showToast('⚡ 已自动复制验证码 ' + otp);
+          }
+          if (state.notifyEnabled && 'Notification' in window && Notification.permission === 'granted') {
+            new Notification('⚡ 新验证码: ' + (otp || decrypted.sender || '新短信'), {
               body: decrypted.body,
               icon: 'data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>⚡</text></svg>'
             });
           }
         }
+        return true;
       } catch (e) {
         console.warn('Decryption failed for item', item.id, e);
+        return false;
       }
     }
 
-    // Stream & Polling Pipeline
-    let sseSource = null;
-    function connectSSE() {
-      if (!state.channel || !state.tokenHex) return;
-      if (sseSource) sseSource.close();
-
-      const streamUrl = \`/api/stream?channel=\${encodeURIComponent(state.channel)}&token=\${encodeURIComponent(state.tokenHex)}\`;
-      sseSource = new EventSource(streamUrl);
-
-      sseSource.onmessage = async (e) => {
-        try {
-          const data = JSON.parse(e.data);
-          if (data.type === 'sms' && data.item) {
-            await processEncryptedItem(data.item, true);
-          } else if (data.type === 'heartbeat' && data.data) {
-            try {
-              const hb = await decryptPayload(data.data.iv, data.data.ciphertext);
-              updateDeviceStatus(true, hb);
-            } catch (_) {
-              updateDeviceStatus(true, null);
-            }
-          }
-        } catch (_) {}
-      };
-
-      sseSource.onerror = () => {
-        // SSE disconnected, fallback loop keeps syncing
-      };
+    function scheduleNextPoll() {
+      if (state.pollTimer) clearTimeout(state.pollTimer);
+      if (!state.cryptoKey) return;
+      const delayMs = document.hidden ? 15000 : 5000;
+      state.pollTimer = setTimeout(async () => {
+        await pollRecent(false);
+        scheduleNextPoll();
+      }, delayMs);
     }
 
-    async function pollRecent() {
-      if (!state.channel || !state.tokenHex) return;
+    async function pollRecent(manual = false) {
+      if (!state.channel || !state.tokenHex || state.pollInFlight) return;
+      state.pollInFlight = true;
+      if (manual) dom.btnRefresh.classList.add('spinning');
       try {
         const resp = await fetch(\`/api/poll?channel=\${encodeURIComponent(state.channel)}&token=\${encodeURIComponent(state.tokenHex)}\`);
-        if (!resp.ok) return;
+        if (resp.status === 403) {
+          state.consecutiveFailures = 0;
+          if (state.items.length === 0) {
+            updateStatusBadge('warn', '等待首条短信激活', '尚未收到手机首次推送，或当前通道密钥不匹配');
+          } else {
+            updateStatusBadge('offline', '鉴权失败 (403)', '请核对通道 ID 与解密密钥');
+          }
+          if (manual) showToast('等待手机首次推送或请核对密钥');
+          return;
+        }
+        if (!resp.ok) {
+          state.consecutiveFailures += 1;
+          refreshLiveStatus();
+          if (manual) showToast('刷新失败：HTTP ' + resp.status);
+          return;
+        }
         const res = await resp.json();
+        state.consecutiveFailures = 0;
+        state.lastPollOkAt = Date.now();
+
+        let added = 0;
         if (res.items && Array.isArray(res.items)) {
-          // Process in chronological order (oldest first so newest ends on top)
-          const sorted = [...res.items].sort((a,b) => a.timestamp - b.timestamp);
+          const sorted = [...res.items].sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
           const notifyNew = Boolean(state.initialPollDone);
           for (const item of sorted) {
-            await processEncryptedItem(item, notifyNew);
+            const ok = await processEncryptedItem(item, notifyNew);
+            if (ok) added += 1;
           }
           state.initialPollDone = true;
         }
         if (res.heartbeat) {
-          const isFresh = (Date.now() - (res.heartbeat.timestamp || 0)) < 90000;
+          state.lastHeartbeat = res.heartbeat;
           try {
-            const hb = await decryptPayload(res.heartbeat.iv, res.heartbeat.ciphertext);
-            updateDeviceStatus(isFresh, hb);
+            state.lastHeartbeatMeta = await decryptPayload(res.heartbeat.iv, res.heartbeat.ciphertext);
           } catch (_) {
-            updateDeviceStatus(isFresh, null);
+            state.lastHeartbeatMeta = null;
           }
         } else {
-          updateDeviceStatus(false, null);
+          state.lastHeartbeat = null;
+          state.lastHeartbeatMeta = null;
         }
-      } catch (_) {}
+        if (added > 0 || manual || state.items.length === 0) {
+          renderList();
+        }
+        refreshLiveStatus();
+        if (manual) {
+          showToast(added > 0 ? \`已同步 \${added} 条新短信\` : '已是最新');
+        }
+      } catch (_) {
+        state.consecutiveFailures += 1;
+        refreshLiveStatus();
+        if (manual) showToast('网络异常，请稍后重试');
+      } finally {
+        state.pollInFlight = false;
+        if (manual) dom.btnRefresh.classList.remove('spinning');
+      }
+    }
+
+    function syncToggleButtons() {
+      dom.btnSound.classList.toggle('active', state.soundEnabled);
+      dom.btnSound.textContent = state.soundEnabled ? '🔊 声音' : '🔇 静音';
+      dom.btnAutoCopy.classList.toggle('active', state.autoCopyOtp);
+      dom.btnNotify.classList.toggle('active', state.notifyEnabled);
     }
 
     // Boot & URL Parser
     async function boot() {
       const url = new URL(window.location.href);
       state.channel = url.searchParams.get('channel') || '';
-      
-      // Hash key extraction: #key=... or #...
+
       let hash = window.location.hash.substring(1).trim();
       if (hash.startsWith('key=')) hash = hash.substring(4);
       state.keyRaw = hash;
@@ -1054,9 +1417,10 @@ function renderDashboardHtml() {
         state.channel = 'ch_default';
       }
       dom.channelName.textContent = state.channel;
+      syncToggleButtons();
 
-      dom.channelChip.onclick = () => {
-        navigator.clipboard.writeText(window.location.href).then(() => showToast('已复制完整接码链接'));
+      dom.channelChip.onclick = async () => {
+        if (await copyText(window.location.href)) showToast('已复制完整接码链接');
       };
 
       const keyBytes = parseKeyBytes(state.keyRaw);
@@ -1065,17 +1429,81 @@ function renderDashboardHtml() {
         state.tokenHex = await sha256Hex(keyBytes);
         dom.secBanner.className = 'sec-banner';
         dom.secBannerText.textContent = '端到端零知识解密已激活 (AES-256-GCM)';
-        connectSSE();
-        await pollRecent();
-        // Polling loop as backup
-        setInterval(pollRecent, 5000);
+        await pollRecent(false);
+        scheduleNextPoll();
+        setInterval(refreshRelativeTimes, 15000);
       } else {
         dom.secBanner.className = 'sec-banner warn';
         dom.secBannerText.textContent = '尚未配置解密密钥，无法解密收到的验证码';
+        refreshLiveStatus();
         dom.keyModal.classList.add('show');
       }
 
       // Event listeners
+      dom.btnRefresh.onclick = () => pollRecent(true);
+
+      dom.btnAutoCopy.onclick = () => {
+        state.autoCopyOtp = !state.autoCopyOtp;
+        savePrefs({ autoCopyOtp: state.autoCopyOtp });
+        syncToggleButtons();
+        showToast(state.autoCopyOtp ? '已开启新验证码自动复制' : '已关闭自动复制');
+      };
+
+      dom.btnSound.onclick = () => {
+        state.soundEnabled = !state.soundEnabled;
+        savePrefs({ soundEnabled: state.soundEnabled });
+        syncToggleButtons();
+      };
+
+      dom.btnNotify.onclick = async () => {
+        if (!('Notification' in window)) return alert('当前浏览器不支持桌面通知');
+        if (state.notifyEnabled) {
+          state.notifyEnabled = false;
+          savePrefs({ notifyEnabled: false });
+          syncToggleButtons();
+          showToast('桌面提醒已关闭');
+          return;
+        }
+        const perm = await Notification.requestPermission();
+        if (perm === 'granted') {
+          state.notifyEnabled = true;
+          savePrefs({ notifyEnabled: true });
+          syncToggleButtons();
+          showToast('桌面提醒已开启');
+        } else {
+          state.notifyEnabled = false;
+          savePrefs({ notifyEnabled: false });
+          syncToggleButtons();
+        }
+      };
+
+      dom.btnClearView.onclick = () => {
+        const newestTs = state.items.length > 0 ? (state.items[0].timestamp || Date.now()) : Date.now();
+        state.clearedBefore = newestTs;
+        renderList();
+        showToast('已清空当前视图（云端保留）');
+      };
+
+      dom.btnRestoreView.onclick = () => {
+        state.clearedBefore = 0;
+        renderList();
+        showToast('已恢复全部历史记录');
+      };
+
+      dom.searchInput.addEventListener('input', () => {
+        state.searchQuery = dom.searchInput.value;
+        dom.btnSearchClear.classList.toggle('show', state.searchQuery.length > 0);
+        renderList();
+      });
+
+      dom.btnSearchClear.onclick = () => {
+        state.searchQuery = '';
+        dom.searchInput.value = '';
+        dom.btnSearchClear.classList.remove('show');
+        renderList();
+        dom.searchInput.focus();
+      };
+
       dom.btnKey.onclick = dom.btnChangeKey.onclick = () => {
         dom.inputKey.value = state.keyRaw;
         dom.keyModal.classList.add('show');
@@ -1092,24 +1520,38 @@ function renderDashboardHtml() {
         window.location.reload();
       };
 
-      dom.btnSound.onclick = () => {
-        state.soundEnabled = !state.soundEnabled;
-        dom.btnSound.classList.toggle('active', state.soundEnabled);
-        dom.btnSound.textContent = state.soundEnabled ? '🔊 声音' : '🔇 静音';
-      };
-
-      dom.btnNotify.onclick = async () => {
-        if (!('Notification' in window)) return alert('当前浏览器不支持桌面通知');
-        const perm = await Notification.requestPermission();
-        if (perm === 'granted') {
-          state.notifyEnabled = true;
-          dom.btnNotify.classList.add('active');
-          showToast('桌面提醒已开启');
-        } else {
-          state.notifyEnabled = false;
-          dom.btnNotify.classList.remove('active');
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) {
+          if (state.unreadCount > 0) {
+            state.unreadCount = 0;
+            state.latestOtp = '';
+            updateDocumentTitle();
+          }
+          pollRecent(false);
         }
-      };
+        scheduleNextPoll();
+      });
+
+      document.addEventListener('keydown', (e) => {
+        const activeTag = document.activeElement ? document.activeElement.tagName : '';
+        const typing = activeTag === 'INPUT' || activeTag === 'TEXTAREA';
+        if (e.key === 'Escape') {
+          if (dom.keyModal.classList.contains('show')) {
+            dom.keyModal.classList.remove('show');
+          } else if (state.searchQuery) {
+            dom.btnSearchClear.click();
+          }
+          return;
+        }
+        if (typing) return;
+        if (e.key === '/') {
+          e.preventDefault();
+          dom.searchInput.focus();
+        } else if (e.key === 'r' || e.key === 'R') {
+          e.preventDefault();
+          pollRecent(true);
+        }
+      });
     }
 
     window.addEventListener('DOMContentLoaded', boot);
